@@ -36,3 +36,6 @@ config K230_GSDMA
 
 config DW_AXI_DMAC
     bool
+
+config BCM2712_DMA40
+    bool
