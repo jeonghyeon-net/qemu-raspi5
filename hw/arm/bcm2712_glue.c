@@ -16,10 +16,11 @@
  *  - the two pin-control register files (0x107d504100, 0x107d510700),
  *    which pinctrl-bcm2712 and the raspi-utils "pinctrl" tool (through
  *    /dev/gpiomem3/4) program;
- *  - register stubs for the VideoCore-style IOMMUs and the IOMMU cache
- *    at 0x1000005000 (no translation: none of their clients is modelled),
- *    answering DEBUG_INFO as the hardware does so bcm2712-iommu probes
- *    quietly;
+ *  - the VideoCore-style IOMMUs and the IOMMU cache at 0x1000005000:
+ *    registers answering DEBUG_INFO as the hardware does so bcm2712-iommu
+ *    probes, and for iommu2/4/5 the translation itself (two-level 4 KiB
+ *    tables in RAM, bypass below the aperture), which the masters wired
+ *    through bcm2712_glue_iommu_dma_mr() see;
  *  - the "dma32" legacy DMA channels 0-5 (0x1000010000), which bcm2708_fb
  *    uses to scroll the console; they see the first GiB of RAM at 0, and
  *    again through the VideoCore aliases at 0x40000000 and 0xc0000000.
@@ -48,6 +49,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "system/address-spaces.h"
 #include "system/runstate.h"
 #include "trace.h"
 
@@ -223,6 +225,117 @@ static void bcm2712_glue_iommu_write(void *opaque, hwaddr addr,
     s->iommu_regs[slot][reg] = value;
 }
 
+/* Translation */
+#define MMMU_CTRL_ENABLE        BIT(0)
+#define MMMU_CTRL_BYPASS        BIT(8)
+#define MMMU_CTRL_PT_INVALID    BIT(20)
+#define MMMU_CTRL_WRITE_VIOL    BIT(12)
+#define MMMU_CTRL_CAP_EXCEEDED  BIT(27)
+#define MMMU_PT_PA_BASE         0x04
+#define MMMU_ADDR_CAP           0x14
+#define MMMU_BYPASS_START       0x1c
+#define MMMU_BYPASS_END         0x20
+#define MMMU_ILLEGAL_ADR        0x30
+#define MMMU_REG_ENABLE         BIT(31)
+#define MMMU_PTE_VALID          BIT(28)
+#define MMMU_PTE_WRITEABLE      BIT(29)
+#define MMMU_PTE_PAGE_MASK      0x0fffffffu
+#define MMMU_PAGE_SHIFT         12
+#define MMMU_BYPASS_SHIFT       28          /* DEBUG_INFO has no BYPASS_4M */
+#define MMMU_VA_SIZE            (1ULL << 40)
+#define MMMU_DRAM_SPAN          (64ULL << 30)   /* below the "axi" space */
+
+static const unsigned bcm2712_glue_xlat_slot[BCM2712_GLUE_NUM_XLAT] = {
+    2, 4, 5
+};
+
+static IOMMUTLBEntry bcm2712_glue_iommu_translate(IOMMUMemoryRegion *iommu,
+                                                  hwaddr addr,
+                                                  IOMMUAccessFlags flag,
+                                                  int iommu_idx)
+{
+    BCM2712GlueXlat *x = container_of(iommu, BCM2712GlueXlat, iommu);
+    uint32_t *r = x->glue->iommu_regs[x->slot];
+    uint32_t ctrl = r[0], l1, pte, err = 0;
+    hwaddr page = addr & ~((hwaddr)(1 << MMMU_PAGE_SHIFT) - 1), pa;
+    IOMMUTLBEntry e = {
+        .target_as = &address_space_memory,
+        .iova = page,
+        .translated_addr = page,
+        .addr_mask = (1 << MMMU_PAGE_SHIFT) - 1,
+        .perm = IOMMU_RW,
+    };
+    uint32_t cap = r[MMMU_ADDR_CAP / 4];
+    uint32_t byp_s = r[MMMU_BYPASS_START / 4], byp_e = r[MMMU_BYPASS_END / 4];
+
+    /* Disabled, bypassed, or below the aperture: addresses pass through */
+    if (!(ctrl & MMMU_CTRL_ENABLE) || (ctrl & MMMU_CTRL_BYPASS) ||
+        ((byp_e & MMMU_REG_ENABLE) &&
+         addr < ((hwaddr)(byp_e & ~MMMU_REG_ENABLE) << MMMU_BYPASS_SHIFT) &&
+         addr >= ((byp_s & MMMU_REG_ENABLE) ?
+                  (hwaddr)(byp_s & 0xfffffff) << MMMU_BYPASS_SHIFT : 0))) {
+        e.iova = e.translated_addr = addr & ~((1ULL << MMMU_BYPASS_SHIFT) - 1);
+        e.addr_mask = (1ULL << MMMU_BYPASS_SHIFT) - 1;
+        return e;
+    }
+    if ((cap & MMMU_REG_ENABLE) &&
+        addr >= ((hwaddr)((cap & 0xffff) + 1) << MMMU_BYPASS_SHIFT)) {
+        err = MMMU_CTRL_CAP_EXCEEDED;
+    } else {
+        hwaddr l1a = ((hwaddr)r[MMMU_PT_PA_BASE / 4] << MMMU_PAGE_SHIFT) +
+                     (addr >> 22) * 4;
+
+        l1 = address_space_ldl_le(&address_space_memory, l1a,
+                                  MEMTXATTRS_UNSPECIFIED, NULL);
+        if (!(l1 & MMMU_PTE_VALID)) {
+            err = MMMU_CTRL_PT_INVALID;
+        } else {
+            hwaddr l2a = ((hwaddr)(l1 & MMMU_PTE_PAGE_MASK) << MMMU_PAGE_SHIFT)
+                         + ((addr >> MMMU_PAGE_SHIFT) & 1023) * 4;
+
+            pte = address_space_ldl_le(&address_space_memory, l2a,
+                                       MEMTXATTRS_UNSPECIFIED, NULL);
+            if (!(pte & MMMU_PTE_VALID)) {
+                err = MMMU_CTRL_PT_INVALID;
+            } else {
+                pa = (hwaddr)(pte & MMMU_PTE_PAGE_MASK) << MMMU_PAGE_SHIFT;
+                e.translated_addr = pa;
+                if (!(pte & MMMU_PTE_WRITEABLE)) {
+                    e.perm = IOMMU_RO;
+                    if (flag & IOMMU_WO) {
+                        err = MMMU_CTRL_WRITE_VIOL;
+                    }
+                }
+            }
+        }
+    }
+    if (err) {
+        /* Faults are redirected to the "illegal address" default page */
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "bcm2712-iommu%u: fault 0x%x at 0x%" HWADDR_PRIx "\n",
+                      x->slot, err, addr);
+        r[0] |= err;
+        e.perm = IOMMU_RW;
+        if (r[MMMU_ILLEGAL_ADR / 4] & MMMU_REG_ENABLE) {
+            e.translated_addr = (hwaddr)(r[MMMU_ILLEGAL_ADR / 4] &
+                                         MMMU_PTE_PAGE_MASK) << MMMU_PAGE_SHIFT;
+        } else {
+            e.perm = IOMMU_NONE;
+        }
+    }
+    return e;
+}
+
+MemoryRegion *bcm2712_glue_iommu_dma_mr(BCM2712GlueState *s, unsigned slot)
+{
+    for (int i = 0; i < BCM2712_GLUE_NUM_XLAT; i++) {
+        if (s->xlat[i].slot == slot) {
+            return &s->xlat[i].view;
+        }
+    }
+    return NULL;
+}
+
 static const MemoryRegionOps bcm2712_glue_iommu_ops = {
     .read = bcm2712_glue_iommu_read,
     .write = bcm2712_glue_iommu_write,
@@ -313,6 +426,30 @@ static void bcm2712_glue_init(Object *obj)
 
     memory_region_init(&s->container, obj, "bcm2712-glue",
                        BCM2712_GLUE_SIZE);
+
+    for (int i = 0; i < BCM2712_GLUE_NUM_XLAT; i++) {
+        BCM2712GlueXlat *x = &s->xlat[i];
+        g_autofree char *name = g_strdup_printf("bcm2712-iommu%u",
+                                                bcm2712_glue_xlat_slot[i]);
+        g_autofree char *vname = g_strdup_printf("bcm2712-iommu%u-view",
+                                                 bcm2712_glue_xlat_slot[i]);
+
+        x->glue = s;
+        x->slot = bcm2712_glue_xlat_slot[i];
+        /*
+         * The MMU sits on the path to memory (the low 64 GiB): bus
+         * addresses above, such as the MSI controller's, pass by it.
+         */
+        memory_region_init_iommu(&x->iommu, sizeof(x->iommu),
+                                 TYPE_BCM2712_IOMMU_MEMORY_REGION, obj,
+                                 name, MMMU_DRAM_SPAN);
+        memory_region_init_alias(&x->sys_alias, obj, vname,
+                                 get_system_memory(), 0, MMMU_VA_SIZE);
+        memory_region_init(&x->view, obj, vname, MMMU_VA_SIZE);
+        memory_region_add_subregion_overlap(&x->view, 0, &x->sys_alias, 0);
+        memory_region_add_subregion_overlap(&x->view, 0,
+                                            MEMORY_REGION(&x->iommu), 1);
+    }
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->container);
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->rp1_run, "rp1-run", 1);
@@ -512,7 +649,20 @@ static void bcm2712_glue_class_init(ObjectClass *oc, const void *data)
     device_class_set_props(dc, bcm2712_glue_props);
 }
 
+static void bcm2712_glue_iommu_mr_class_init(ObjectClass *oc,
+                                             const void *data)
+{
+    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
+
+    imrc->translate = bcm2712_glue_iommu_translate;
+}
+
 static const TypeInfo bcm2712_glue_types[] = {
+    {
+        .name = TYPE_BCM2712_IOMMU_MEMORY_REGION,
+        .parent = TYPE_IOMMU_MEMORY_REGION,
+        .class_init = bcm2712_glue_iommu_mr_class_init,
+    },
     {
         .name = TYPE_BCM2712_GLUE,
         .parent = TYPE_SYS_BUS_DEVICE,

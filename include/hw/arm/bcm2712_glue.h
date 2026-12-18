@@ -31,6 +31,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712GlueState, BCM2712_GLUE)
 #define BCM2712_GLUE_IOMMU_SLOTS    32      /* 0x80-byte slots in 4 KiB */
 #define BCM2712_GLUE_IOMMU_REGS     32
 #define BCM2712_GLUE_PINCTRL_REGS   16
+#define BCM2712_GLUE_NUM_XLAT       3       /* translating IOMMUs */
 #define BCM2712_GLUE_DMA32_CHANS    6
 
 /* Board wiring of the SoC GPIOs (Raspberry Pi 5 Model B) */
@@ -42,6 +43,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712GlueState, BCM2712_GLUE)
 #define BCM2712_AON_SD_FLG_N        6       /* gio_aon, active low */
 #define BCM2712_AON_STAT_LED        9       /* gio_aon, ACT LED, active low */
 #define BCM2712_AON_PMIC_INT        12      /* gio_aon, active low */
+
+/*
+ * A VideoCore-style IOMMU (iommu2/4/5, slot = (address & 0xfff) / 0x80)
+ * as its clients see it: "view" is the address space they master, in
+ * which the IOMMU translates through its page tables in RAM.
+ */
+typedef struct BCM2712GlueXlat {
+    IOMMUMemoryRegion iommu;    /* DRAM addresses: translated */
+    MemoryRegion sys_alias;     /* the rest (e.g. MSIs to the MIP) */
+    MemoryRegion view;
+    struct BCM2712GlueState *glue;
+    unsigned slot;
+} BCM2712GlueXlat;
+
+#define TYPE_BCM2712_IOMMU_MEMORY_REGION "bcm2712-iommu-memory-region"
 
 struct BCM2712GlueState {
     /*< private >*/
@@ -59,6 +75,7 @@ struct BCM2712GlueState {
 
     MemoryRegion iommu_mr;
     uint32_t iommu_regs[BCM2712_GLUE_IOMMU_SLOTS][BCM2712_GLUE_IOMMU_REGS];
+    BCM2712GlueXlat xlat[BCM2712_GLUE_NUM_XLAT];
 
     BCM2835DMAState dma32;
     MemoryRegion dma32_regs;    /* channels 0-5 of the legacy DMA block */
@@ -80,5 +97,12 @@ struct BCM2712GlueState {
     MemoryRegion *ram;
     DeviceState *gic;
 };
+
+/*
+ * The address space a bus master behind IOMMU @slot (2: iommu2 at
+ * 0x1000005100, the ISP back end and HEVC decoder; 4: iommu4, V3D;
+ * 5: iommu5, RP1's masters behind PCIe2) masters; NULL for other slots.
+ */
+MemoryRegion *bcm2712_glue_iommu_dma_mr(BCM2712GlueState *s, unsigned slot);
 
 #endif /* HW_ARM_BCM2712_GLUE_H */
