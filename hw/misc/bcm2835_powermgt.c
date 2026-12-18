@@ -23,6 +23,9 @@
 #define V_RSTC_FULL_RESET 0x20
 #define R_RSTS 0x20
 #define V_RSTS_POWEROFF 0x555 /* Linux uses partition 63 to indicate halt. */
+#define V_RSTS_PARTITION 0x555 /* partition number, in the even bits */
+#define V_RSTS_HADWRF 0x20 /* had a watchdog full reset */
+#define V_RSTS_HADPOR 0x1000 /* had a power-on reset */
 #define R_WDOG 0x24
 #define V_WDOG_TIME_MASK 0xfffff
 #define WDOG_TICKS_PER_SECOND 65536
@@ -68,7 +71,17 @@ static uint64_t bcm2835_powermgt_read(void *opaque, hwaddr offset,
         res = s->rsts;
         break;
     case R_WDOG:
-        res = s->wdog;
+        /* The watchdog counts down while it runs */
+        if (timer_pending(s->wdog_timer)) {
+            int64_t left = timer_expire_time_ns(s->wdog_timer) -
+                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+            res = left <= 0 ? 0 :
+                  muldiv64(left, WDOG_TICKS_PER_SECOND,
+                           NANOSECONDS_PER_SECOND) & V_WDOG_TIME_MASK;
+        } else {
+            res = s->wdog;
+        }
         break;
 
     default:
@@ -165,7 +178,18 @@ static void bcm2835_powermgt_reset(DeviceState *dev)
 
     /* https://elinux.org/BCM2835_registers#PM */
     s->rstc = 0x00000102;
-    s->rsts = 0x00001000;
+    /*
+     * RSTS lives in the always-on domain: a reset of the running system
+     * (the watchdog, which is how the firmware and Linux reboot) keeps
+     * the partition the OS asked for (tryboot, halt) and records the
+     * watchdog reset; only power-on starts from scratch.
+     */
+    if (s->powered_on) {
+        s->rsts = (s->rsts & V_RSTS_PARTITION) | V_RSTS_HADWRF;
+    } else {
+        s->rsts = V_RSTS_HADPOR;
+        s->powered_on = true;
+    }
     s->wdog = 0x00000000;
     timer_del(s->wdog_timer);
 }

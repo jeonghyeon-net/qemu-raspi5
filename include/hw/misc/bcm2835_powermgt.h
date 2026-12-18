@@ -26,6 +26,7 @@ struct BCM2835PowerMgtState {
     uint32_t rsts;
     uint32_t wdog;
     QEMUTimer *wdog_timer;
+    bool powered_on;    /* not the first (power-on) reset any more */
 };
 
 #endif
