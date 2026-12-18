@@ -19,7 +19,7 @@
  * - a simple-framebuffer in /chosen when no bcm2708-fb node is enabled
  *   (dtoverlay=vc4-kms-v3d), with the KMS nodes disabled since QEMU has
  *   no HVS/HDMI (Raspi5FwDtInfo.kms_fallback);
- * - the HEVC decoder and the Bluetooth controller, which are not
+ * - the HEVC decoder, which is not
  *   modelled, disabled.
  */
 
@@ -317,11 +317,10 @@ static bool raspi5_fw_display(void *fdt, const Raspi5FwDtInfo *fi)
 
 /*
  * Devices of the board that QEMU does not model and whose drivers would
- * fail noisily: the HEVC decoder (probe checks its version register) and
- * the CYW43455's Bluetooth half on uarta (HCI commands time out).
+ * fail noisily: the HEVC decoder (probe checks its version register).
  */
 static const char *const raspi5_fw_absent_compat[] = {
-    "raspberrypi,hevc-dec", "brcm,bcm43438-bt",
+    "raspberrypi,hevc-dec",
 };
 
 static void raspi5_fw_absent(void *fdt)

@@ -88,6 +88,9 @@ static void bcm2712_init(Object *obj)
 
     object_property_add_alias(obj, "sd-bus", OBJECT(&s->sdio1), "sd-bus");
 
+    /* fw: BCM2712 GPIO, pinctrl, L2 intcs, IOMMU stubs, legacy DMA */
+    object_initialize_child(obj, "glue", &s->glue, TYPE_BCM2712_GLUE);
+
     object_initialize_child(obj, "reset", &s->reset, TYPE_BRCMSTB_RESET);
     object_initialize_child(obj, "pcie-rescal", &s->rescal,
                             TYPE_BRCMSTB_RESCAL);
@@ -495,6 +498,26 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     }
     if (!bcm2712_realize_sdhci(&s->sdio2, BCM2712_SDIO2_BASE,
                                BCM2712_SPI_SDIO2, gicdev, errp)) {
+        return;
+    }
+
+    /* fw: GPIO, pinctrl, L2 interrupt controllers, IOMMU stubs, DMA */
+    object_property_set_uint(OBJECT(&s->glue), "stepping", s->stepping,
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->glue), "ram", OBJECT(ram),
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->glue), "gic", OBJECT(gicdev),
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->glue), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->glue), 0, BCM2712_GLUE_BASE,
+                            1);
+
+    /* PCIe, the MSI controllers and RP1 */
+    if (!bcm2712_realize_mips(s, gicdev, errp) ||
+        !bcm2712_realize_pcie(s, gicdev, errp) ||
+        !bcm2712_realize_rp1(s, errp)) {
         return;
     }
 

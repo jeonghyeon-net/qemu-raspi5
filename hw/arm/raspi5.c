@@ -204,9 +204,14 @@ static void raspi5_init(MachineState *machine)
     object_property_set_str(OBJECT(&s->soc), "command-line",
                             machine->kernel_cmdline, &error_abort);
 
-    /* CYW43455 Bluetooth behind uarta: 2nd -serial if given, else emulated */
-    qdev_prop_set_chr(DEVICE(&s->soc.uarta), "chardev", serial_hd(1) ?:
-                      bcm43xx_bt_chardev_new("bcm43455-bt", &error_fatal));
+    /*
+     * fw: the VideoCore carve-out at the top of the first GiB holds the
+     * firmware frame buffer (at +1 MiB); at least the 4 MiB of a real Pi 5
+     */
+    {
+        uint64_t fb_size = (uint64_t)s->fb_width * s->fb_height *
+                           (s->fb_bpp / 8);
+        uint32_t vc_size = MAX(4 * MiB, ROUND_UP(1 * MiB + fb_size, 4 * MiB));
 
         if (s->fb_bpp != 16 && s->fb_bpp != 32) {
             error_report("raspi5b: fb-bpp must be 16 or 32");
@@ -235,6 +240,15 @@ static void raspi5_init(MachineState *machine)
         s->fw.fb_bpp = s->fb_bpp;
         s->fw.kms_fallback = s->kms_fallback;
     }
+
+    /*
+     * CYW43455 Bluetooth behind uarta: emulated, unless an 8th -serial is
+     * given (0 is UART10, 1..6 are RP1 UART0..5)
+     */
+    qdev_prop_set_chr(DEVICE(&s->soc.uarta), "chardev",
+                      serial_hd(1 + RP1_NUM_UARTS) ?:
+                      bcm43xx_bt_chardev_new("bcm43455-bt", &error_fatal));
+
     if (machine->audiodev) {
         object_property_set_str(OBJECT(&s->soc), "audiodev",
                                 machine->audiodev, &error_abort);
@@ -259,7 +273,8 @@ static void raspi5_init(MachineState *machine)
     bcm43455_wlan_create(qdev_get_child_bus(DEVICE(&s->soc.sdio2), "sd-bus"),
                          &error_fatal);
 
-    s->binfo.ram_size = machine->ram_size;
+    /* fw: Linux gets the RAM below the VideoCore carve-out first */
+    s->binfo.ram_size = raspi5_fw_first_bank(&s->fw);
     s->binfo.loader_start = 0;
     s->binfo.board_id = 0xffffffff;
     s->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
