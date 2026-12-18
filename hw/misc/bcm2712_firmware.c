@@ -1459,6 +1459,9 @@ static void bcm2712_fw_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->mbox_irq);
     s->rtc_timer = timer_new_ns(rtc_clock, bcm2712_fw_rtc_alarm, s);
+    /* for an external boot loop (-action reboot=shutdown): tryboot etc. */
+    object_property_add_uint32_ptr(obj, "reboot-flags", &s->reboot_flags,
+                                   OBJ_PROP_FLAG_READ);
 }
 
 static void bcm2712_fw_finalize(Object *obj)
