@@ -24,7 +24,8 @@
  *                         lock at once, the frequency counter is done
  *   0x030000 UART0..5     PL011
  *   0x070000 I2C0..6      DesignWare I2C
- *   0x098000 PWM0/1       read/write storage
+ *   0x098000 PWM0/1       rp1-pwm (rp1_pwm.c): PWM0 channels on GPIO12-15
+ *                         and 18/19, PWM1 channel 3 on GPIO45 (the fan)
  *   0x0c8000 ADC          rp1-adc: four inputs and the temperature sensor
  *   0x0d0000 GPIO         IO_BANK0..2, SYS_RIO0..2, PADS_BANK0..2
  *   0x100000 ETH          Cadence GEM, PHY at MDIO address 1
@@ -37,6 +38,8 @@
  *   0x0a0000 I2S0..2      DesignWare I2S (I2S0 clock producer, clocked
  *                         by clk_i2s; I2S1/2 clock consumers)
  *   0x150000 XOSC         reports a stable crystal
+ *   0x178000 PIO          rp1-pio (rp1_pio.c) FIFO window; the PIO itself
+ *                         is driven through the firmware (feature "PIO ")
  *   0x188000 DMA          DesignWare AXI DMAC, 8 channels, 64 handshakes
  *   0x200000 USBHOST0     DWC3 / xHCI
  *   0x300000 USBHOST1     DWC3 / xHCI
@@ -109,6 +112,22 @@
 #define RP1_FW_GET_FIRMWARE_VERSION 0x0001
 #define RP1_FW_GET_FEATURE      0x0002
 #define RP1_FW_EOPNOTSUPP       95
+#define RP1_FW_EINVAL           22
+#define RP1_FOURCC(a, b, c, d)  (((a) << 24) | ((b) << 16) | ((c) << 8) | (d))
+#define RP1_FW_PIO_BASE         0x1000  /* op_base of feature "PIO " */
+
+/* PWM channel outputs on GPIO pins (datasheet 3.1.1 function table) */
+static const struct {
+    uint8_t pwm, ch, pin, funcsel;
+} rp1_pwm_pins[] = {
+    { 0, 0, 12, 0 }, { 0, 1, 13, 0 }, { 0, 2, 14, 0 }, { 0, 3, 15, 0 },
+    { 0, 2, 18, 3 }, { 0, 3, 19, 3 },
+    { 1, 3, 45, 0 },    /* FAN_PWM (DT: pwms = <&rp1_pwm1 3 ...>) */
+};
+
+#define RP1_FAN_PWM_GPIO        45
+#define RP1_FAN_TACH_GPIO       29
+#define RP1_FAN_RPM_REG_CH      2       /* PWM1 CHAN2_PHASE = 0x3c */
 
 /* CLOCKS (clk-rp1.c), offsets from the clock manager's base */
 #define CLK_PLL_SYS_CS          0x08000
@@ -411,6 +430,35 @@ static void rp1_syscfg_update(RP1State *s)
     rp1_set_source(s, RP1_INT_SYSCFG, pending != 0);
 }
 
+static void rp1_fw_respond(RP1State *s, const uint32_t *resp,
+                           uint32_t resp_len)
+{
+    uint8_t *shmem = memory_region_get_ram_ptr(&s->sram) + RP1_FW_SHMEM_OFFSET;
+
+    stl_le_p(shmem, resp_len);
+    if (!(resp_len & 0x80000000)) {
+        resp_len = MIN(resp_len, RP1_FW_SHMEM_SIZE - 4);
+        for (unsigned i = 0; i < resp_len / 4; i++) {
+            stl_le_p(shmem + 4 + 4 * i, resp[i]);
+        }
+    }
+    memory_region_set_dirty(&s->sram, RP1_FW_SHMEM_OFFSET, RP1_FW_SHMEM_SIZE);
+}
+
+/* A deferred PIO request has completed: answer and ring the doorbell */
+static void rp1_fw_pio_done(void *opaque, const uint32_t *resp, uint32_t len)
+{
+    RP1State *s = opaque;
+
+    rp1_fw_respond(s, resp, len);
+    s->fw_busy = false;
+    s->syscfg[SYSCFG_HOST_EVENTS / 4] |= 1;
+    rp1_syscfg_update(s);
+    if (s->syscfg[SYSCFG_PROC_EVENTS / 4]) {
+        qemu_bh_schedule(s->fw_bh);
+    }
+}
+
 static void rp1_fw_bh(void *opaque)
 {
     RP1State *s = RP1(opaque);
@@ -419,7 +467,7 @@ static void rp1_fw_bh(void *opaque)
     uint32_t hdr, op, len, resp_len = 0;
     uint32_t resp[RP1_FW_SHMEM_SIZE / 4 - 1] = { 0 };
 
-    if (!events) {
+    if (!events || s->fw_busy) {
         return;
     }
     s->syscfg[SYSCFG_PROC_EVENTS / 4] = 0;
@@ -428,7 +476,7 @@ static void rp1_fw_bh(void *opaque)
     if (events & 1) {
         hdr = ldl_le_p(shmem);
         op = hdr >> 16;
-        len = hdr & 0xffff;
+        len = MIN(hdr & 0xffff, RP1_FW_SHMEM_SIZE - 4);
         trace_rp1_mbox(hdr, op);
 
         switch (op) {
@@ -438,30 +486,41 @@ static void rp1_fw_bh(void *opaque)
             resp[1] = RP1_C0_CHIP_ID;
             resp[2] = 0;
             resp[3] = 0;
-            resp[4] = 0x00000001;
+            resp[4] = 0x00000002;
             resp_len = 20;
             break;
         case RP1_FW_GET_FEATURE:
-            /*
-             * No firmware features (PIO, ...) are emulated: op_base 0
-             * tells the client the feature is not supported.
-             */
             if (len < 4) {
-                resp_len = (uint32_t)-EINVAL;
+                resp_len = (uint32_t)-RP1_FW_EINVAL;
                 break;
             }
-            resp[0] = 0;
-            resp[1] = 0;
+            /* op_base 0 tells the client a feature is not supported */
+            if (ldl_le_p(shmem + 4) == RP1_FOURCC('P', 'I', 'O', ' ')) {
+                resp[0] = RP1_FW_PIO_BASE;
+                resp[1] = RP1_PIO_FW_OP_COUNT;
+            } else {
+                resp[0] = 0;
+                resp[1] = 0;
+            }
             resp_len = 8;
             break;
         default:
+            if (op >= RP1_FW_PIO_BASE &&
+                op < RP1_FW_PIO_BASE + RP1_PIO_FW_OP_COUNT) {
+                if (!rp1_pio_fw_call(&s->pio, op - RP1_FW_PIO_BASE,
+                                     shmem + 4, len, resp, &resp_len)) {
+                    /* answered later by rp1_fw_pio_done() */
+                    s->fw_busy = true;
+                    events &= ~1;
+                }
+                break;
+            }
             qemu_log_mask(LOG_UNIMP, "rp1-fw: unsupported op 0x%x\n", op);
             resp_len = (uint32_t)-RP1_FW_EOPNOTSUPP;
             break;
         }
-        stl_le_p(shmem, resp_len);
-        if (!(resp_len & 0x80000000)) {
-            memcpy(shmem + 4, resp, resp_len);
+        if (events & 1) {
+            rp1_fw_respond(s, resp, resp_len);
         }
     }
 
@@ -721,7 +780,7 @@ static const MemoryRegionOps rp1_xosc_ops = {
 };
 
 /*
- * Plain read/write storage with atomic aliases (RESETS, PWM, ETH_CFG)
+ * Plain read/write storage with atomic aliases (RESETS, ETH_CFG)
  */
 
 static uint64_t rp1_storage_read(void *opaque, hwaddr addr, unsigned size)
@@ -753,10 +812,8 @@ static const MemoryRegionOps rp1_storage_ops = {
 static const struct {
     const char *name;
     hwaddr base;
-} rp1_storage_blocks[4] = {
+} rp1_storage_blocks[] = {
     { "rp1-resets", RP1_RESETS_BASE },
-    { "rp1-pwm0", RP1_PWM0_BASE },
-    { "rp1-pwm1", RP1_PWM1_BASE },
     { "rp1-eth-cfg", RP1_ETH_CFG_BASE },
 };
 
@@ -907,6 +964,90 @@ static void rp1_machine_done(Notifier *n, void *opaque)
             rp1_spi_cs_update(c);
         }
     }
+}
+
+/*
+ * PWM outputs on the pads
+ */
+static void rp1_pwm_out(void *opaque, int n, int level)
+{
+    RP1State *s = opaque;
+
+    for (int i = 0; i < ARRAY_SIZE(rp1_pwm_pins); i++) {
+        if (rp1_pwm_pins[i].pwm * RP1_PWM_NUM_CHANNELS +
+            rp1_pwm_pins[i].ch == n) {
+            uint64_t bit = BIT_ULL(rp1_pwm_pins[i].pin);
+
+            rp1_gpio_set_peri(&s->gpio, rp1_pwm_pins[i].funcsel, bit,
+                              level ? bit : 0, bit);
+        }
+    }
+}
+
+/*
+ * The fan: how hard the board drives it (the PWM line is inverted on the
+ * board, so the fan runs while GPIO45 is low; an undriven, pulled-down
+ * pin runs it at full speed), in 1/65536
+ */
+static uint32_t rp1_fan_drive(RP1State *s)
+{
+    if ((s->gpio.ctrl[RP1_FAN_PWM_GPIO] & 0x1f) == 0 &&
+        !(s->gpio.pads[RP1_FAN_PWM_GPIO] & BIT(7) /* OD */)) {
+        /* a disabled channel outputs its INVERT level: high stops the fan */
+        return 65536 - rp1_pwm_high_fraction(&s->pwm[1], 3);
+    }
+    return (s->gpio.pad_level >> RP1_FAN_PWM_GPIO) & 1 ? 0 : 65536;
+}
+
+#define RP1_FAN_PERIOD_NS       (100 * SCALE_MS)
+
+static void rp1_tach_tick(void *opaque)
+{
+    RP1State *s = opaque;
+
+    if (!s->fan_rpm) {
+        return;
+    }
+    s->fan_tach = !s->fan_tach;
+    if (!s->fan_tach) {
+        s->fan_pulses++;
+    }
+    qemu_set_irq(rp1_gpio_in(s, RP1_FAN_TACH_GPIO), s->fan_tach);
+    /* two pulses a turn: an edge every 15 / rpm seconds */
+    s->tach_next += 15 * NANOSECONDS_PER_SECOND / s->fan_rpm;
+    s->tach_next = MAX(s->tach_next,
+                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - SCALE_MS);
+    timer_mod(s->tach_timer, s->tach_next);
+}
+
+static void rp1_fan_tick(void *opaque)
+{
+    RP1State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t drive = rp1_fan_drive(s);
+    int64_t target = drive < 6554 ? 0 :
+                     (int64_t)s->fan_max_rpm * drive / 65536;
+    int64_t delta = target - s->fan_rpm;
+    bool was_stopped = !s->fan_rpm;
+
+    /* spin up/down with a time constant of about 0.8 s */
+    s->fan_rpm = (delta > -8 && delta < 8) ? target : s->fan_rpm + delta / 8;
+    if (s->fan_rpm && was_stopped) {
+        s->tach_next = now + 15 * NANOSECONDS_PER_SECOND / s->fan_rpm;
+        timer_mod(s->tach_timer, s->tach_next);
+    }
+
+    /* the firmware's tach measurement, once a second */
+    if (now - s->fan_window_start >= NANOSECONDS_PER_SECOND) {
+        s->fan_measured_rpm = (uint64_t)s->fan_pulses * 30 *
+                              NANOSECONDS_PER_SECOND /
+                              (now - s->fan_window_start);
+        s->pwm[1].ch[RP1_FAN_RPM_REG_CH].phase = s->fan_measured_rpm;
+        trace_rp1_fan(drive, s->fan_rpm, s->fan_measured_rpm);
+        s->fan_pulses = 0;
+        s->fan_window_start = now;
+    }
+    timer_mod(s->fan_timer, now + RP1_FAN_PERIOD_NS);
 }
 
 static void rp1_connect_dreq(RP1State *s, DeviceState *dev,
@@ -1069,6 +1210,56 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
         rp1_connect_dreq(s, dev, DW_APB_SSI_DMA_RX_REQ,
                          rp1_spi_info[i].dreq_rx);
     }
+
+    /* PIO: its pins, IRQs (sources 50/51), DMA requests 0x38..0x3f */
+    object_property_set_link(OBJECT(&s->pio), "gpio", OBJECT(&s->gpio),
+                             &error_abort);
+    sbd = SYS_BUS_DEVICE(&s->pio);
+    if (!sysbus_realize(sbd, errp)) {
+        return false;
+    }
+    rp1_map_peripheral(s, RP1_PIO_BASE, sysbus_mmio_get_region(sbd, 0), 0);
+    for (i = 0; i < RP1_PIO_NUM_IRQ_LINES; i++) {
+        sysbus_connect_irq(sbd, i, rp1_get_source_irq(s, RP1_INT_PIO(i)));
+    }
+    for (i = 0; i < 2 * RP1_PIO_NUM_SM; i++) {
+        qdev_connect_gpio_out_named(DEVICE(&s->pio), RP1_PIO_DREQ, i,
+            qdev_get_gpio_in_named(DEVICE(&s->dmac), DW_AXI_DMAC_DREQ,
+                                   0x38 + i));
+        qdev_connect_gpio_out_named(DEVICE(&s->pio), RP1_PIO_DREQ_SINGLE, i,
+            qdev_get_gpio_in_named(DEVICE(&s->dmac), DW_AXI_DMAC_DREQ_SINGLE,
+                                   0x38 + i));
+    }
+    rp1_pio_set_fw_callback(&s->pio, rp1_fw_pio_done, s);
+
+    /* PWM0/1 */
+    {
+        qemu_irq *pwm_out = qemu_allocate_irqs(rp1_pwm_out, s,
+                                               2 * RP1_PWM_NUM_CHANNELS);
+
+        for (i = 0; i < 2; i++) {
+            sbd = SYS_BUS_DEVICE(&s->pwm[i]);
+            if (!sysbus_realize(sbd, errp)) {
+                return false;
+            }
+            rp1_map_peripheral(s, i ? RP1_PWM1_BASE : RP1_PWM0_BASE,
+                               sysbus_mmio_get_region(sbd, 0), 0);
+            sysbus_connect_irq(sbd, 0, rp1_get_source_irq(s,
+                               i ? RP1_INT_PWM1 : RP1_INT_PWM0));
+            for (int k = 0; k < RP1_PWM_NUM_CHANNELS; k++) {
+                qdev_connect_gpio_out_named(DEVICE(sbd), RP1_PWM_OUT, k,
+                    pwm_out[i * RP1_PWM_NUM_CHANNELS + k]);
+            }
+        }
+        /* a PWM function always drives its pin */
+        for (i = 0; i < ARRAY_SIZE(rp1_pwm_pins); i++) {
+            uint64_t bit = BIT_ULL(rp1_pwm_pins[i].pin);
+
+            rp1_gpio_set_peri(&s->gpio, rp1_pwm_pins[i].funcsel, bit, 0, bit);
+        }
+    }
+    s->fan_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rp1_fan_tick, s);
+    s->tach_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rp1_tach_tick, s);
     return true;
 }
 
@@ -1175,6 +1366,8 @@ static void rp1_exit(PCIDevice *pdev)
     RP1State *s = RP1(pdev);
 
     qemu_bh_delete(s->fw_bh);
+    timer_free(s->fan_timer);
+    timer_free(s->tach_timer);
     msix_uninit(pdev, &s->bar0, &s->bar0);
 }
 
@@ -1197,7 +1390,15 @@ static void rp1_reset_hold(Object *obj, ResetType type)
     s->adc_result = 0;
     memory_region_set_enabled(&s->bar0, true);
     s->intx = false;
+    s->fw_busy = false;
     pci_set_irq(PCI_DEVICE(s), 0);
+
+    /* the fan keeps spinning across a reset: only restart the sampling */
+    if (s->fan_max_rpm) {
+        s->fan_window_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->fan_pulses = 0;
+        timer_mod(s->fan_timer, s->fan_window_start + RP1_FAN_PERIOD_NS);
+    }
 }
 
 static void rp1_init(Object *obj)
@@ -1225,6 +1426,9 @@ static void rp1_init(Object *obj)
     }
     object_initialize_child(obj, "gpio", &s->gpio, TYPE_RP1_GPIO);
     object_initialize_child(obj, "dmac", &s->dmac, TYPE_DW_AXI_DMAC);
+    object_initialize_child(obj, "pio", &s->pio, TYPE_RP1_PIO);
+    object_initialize_child(obj, "pwm0", &s->pwm[0], TYPE_RP1_PWM);
+    object_initialize_child(obj, "pwm1", &s->pwm[1], TYPE_RP1_PWM);
     for (i = 0; i < RP1_NUM_I2S; i++) {
         g_autofree char *name = g_strdup_printf("i2s%d", i);
 
@@ -1242,6 +1446,11 @@ static void rp1_init(Object *obj)
                             RP1_NUM_IRQS);
     qdev_pass_gpios(DEVICE(&s->gpio), DEVICE(s), RP1_GPIO_IN_NAME);
     qdev_pass_gpios(DEVICE(&s->gpio), DEVICE(s), RP1_GPIO_OUT_NAME);
+
+    object_property_add_uint32_ptr(obj, "fan-rpm", &s->fan_rpm,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "fan-measured-rpm",
+                                   &s->fan_measured_rpm, OBJ_PROP_FLAG_READ);
 }
 
 static int rp1_post_load(void *opaque, int version_id)
@@ -1252,7 +1461,7 @@ static int rp1_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_rp1 = {
     .name = TYPE_RP1,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = rp1_post_load,
     .fields = (const VMStateField[]) {
@@ -1270,12 +1479,16 @@ static const VMStateDescription vmstate_rp1 = {
         VMSTATE_UINT32_ARRAY(xosc, RP1State, 0x20 / 4),
         VMSTATE_UINT64(i2s_sclk, RP1State),
         VMSTATE_UINT32_2DARRAY(storage, RP1State, 4, 0x100 / 4),
+        VMSTATE_UINT32_V(fan_rpm, RP1State, 2),
+        VMSTATE_UINT32_V(fan_measured_rpm, RP1State, 2),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property rp1_properties[] = {
     DEFINE_PROP_STRING("audiodev", RP1State, audiodev),
+    /* the Raspberry Pi 5 Active Cooler; 0: nothing on the fan connector */
+    DEFINE_PROP_UINT32("fan-max-rpm", RP1State, fan_max_rpm, 8000),
 };
 
 static void rp1_class_init(ObjectClass *oc, const void *data)

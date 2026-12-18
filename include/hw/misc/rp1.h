@@ -16,6 +16,8 @@
 #include "hw/dma/dw_axi_dmac.h"
 #include "hw/audio/dw_i2s.h"
 #include "hw/ssi/dw_apb_ssi.h"
+#include "hw/misc/rp1_pio.h"
+#include "hw/misc/rp1_pwm.h"
 #include "hw/misc/unimp.h"
 #include "qom/object.h"
 
@@ -54,6 +56,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 #define RP1_PWM1_BASE           0x09c000
 #define RP1_I2S_BASE(n)         (0x0a0000 + (n) * 0x4000)
 #define RP1_ADC_BASE            0x0c8000
+#define RP1_PIO_BASE            0x178000
 #define RP1_IO_BANK_BASE        0x0d0000
 #define RP1_SYS_RIO_BASE        0x0e0000
 #define RP1_PADS_BASE           0x0f0000
@@ -83,6 +86,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 #define RP1_INT_UART(n)         ((n) ? 41 + (n) : RP1_INT_UART0)
 #define RP1_INT_MIPI0           47
 #define RP1_INT_MIPI1           48
+#define RP1_INT_PIO(n)          (50 + (n))
 #define RP1_INT_ADC_FIFO        52
 #define RP1_INT_SPI6            54
 #define RP1_INT_SPI7            55
@@ -143,7 +147,7 @@ struct RP1State {
     MemoryRegion apbs_mr;
     MemoryRegion adc_mr;
     MemoryRegion xosc_mr;
-    MemoryRegion storage_mr[4]; /* RESETS, PWM0, PWM1, ETH_CFG */
+    MemoryRegion storage_mr[4]; /* RESETS, ETH_CFG */
 
     UnimplementedDeviceState periph;
     PL011State uart[RP1_NUM_UARTS];
@@ -154,6 +158,8 @@ struct RP1State {
     DWAxiDMACState dmac;
     DWI2SState i2s[RP1_NUM_I2S];
     DWApbSSIState spi[RP1_NUM_SPI];     /* master instances only */
+    RP1PIOState pio;
+    RP1PWMState pwm[2];
 
     RP1SPIChipSelect spi_cs[RP1_NUM_SPI][RP1_SPI_MAX_CS];
     Notifier machine_done;
@@ -162,6 +168,23 @@ struct RP1State {
     uint64_t i2s_sclk;          /* clk_i2s rate last given to I2S0 */
 
     QEMUBH *fw_bh;
+    bool fw_busy;               /* a request is waiting for the PIO */
+
+    /*
+     * The Raspberry Pi 5 fan connector: PWM on GPIO45 (PWM1 channel 3),
+     * tachometer on GPIO29 (two pulses a turn). The RP1 firmware counts
+     * the tach pulses and leaves the speed in PWM1's CHAN2_PHASE, where
+     * pwm-fan reads it (rpm-regmap/rpm-offset in the DT).
+     */
+    uint32_t fan_max_rpm;       /* property, 0 = no fan */
+    uint32_t fan_rpm;           /* current speed of the rotor */
+    uint32_t fan_measured_rpm;  /* what the firmware last measured */
+    uint32_t fan_pulses;        /* tach pulses in this window */
+    bool fan_tach;              /* tach line level */
+    int64_t fan_window_start;
+    int64_t tach_next;
+    QEMUTimer *fan_timer;       /* speed / measurement, every 100 ms */
+    QEMUTimer *tach_timer;      /* tach edges */
 
     /* interrupt sources / MSI-X configuration (PCIE_APBS) */
     uint32_t msix_cfg[RP1_NUM_IRQS];

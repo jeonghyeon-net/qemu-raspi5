@@ -499,3 +499,13 @@ rp1_intx(int level) "INTA %d"
 rp1_source(int src, int level) "source %d level %d"
 rp1_cfg(unsigned src, uint32_t cfg) "source %u cfg 0x%x"
 rp1_mbox(uint32_t msg, uint32_t op) "msg 0x%x op 0x%x"
+
+# rp1_pio.c
+rp1_pio_pins(int64_t ns, uint32_t out, uint32_t oe) "t %" PRId64 " ns out 0x%08x oe 0x%08x"
+rp1_pio_enable(uint32_t mask) "state machines enabled 0x%x"
+rp1_pio_fw(unsigned op, unsigned arg0, int rc) "op %u arg0 0x%x rc %d"
+
+# rp1_pwm.c
+rp1_pwm_out(unsigned ch, int64_t ns, int level) "ch%u t %" PRId64 " ns level %d"
+rp1_pwm_channel(unsigned ch, int en, uint32_t ctrl, uint64_t range, uint32_t duty, uint32_t frac) "ch%u en %d ctrl 0x%x range %" PRIu64 " duty %u high %u/65536"
+rp1_fan(uint32_t drive, uint32_t rpm, uint32_t measured) "drive %u/65536 rpm %u measured %u"
