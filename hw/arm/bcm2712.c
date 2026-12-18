@@ -84,6 +84,7 @@ static void bcm2712_init(Object *obj)
     object_initialize_child(obj, "thermal", &s->thermal, TYPE_BCM2838_THERMAL);
     object_initialize_child(obj, "sdio1", &s->sdio1, TYPE_SYSBUS_SDHCI);
     object_initialize_child(obj, "sdio2", &s->sdio2, TYPE_SYSBUS_SDHCI);
+    object_initialize_child(obj, "uarta", &s->uarta, TYPE_SERIAL_MM);
 
     object_property_add_alias(obj, "sd-bus", OBJECT(&s->sdio1), "sd-bus");
 
@@ -494,12 +495,17 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    /* PCIe, the MSI controllers and RP1 */
-    if (!bcm2712_realize_mips(s, gicdev, errp) ||
-        !bcm2712_realize_pcie(s, gicdev, errp) ||
-        !bcm2712_realize_rp1(s, errp)) {
+    /* uarta: 8250 (brcm,bcm7271-uart) for Bluetooth, 32-bit spaced regs */
+    qdev_prop_set_uint8(DEVICE(&s->uarta), "regshift", 2);
+    qdev_prop_set_uint32(DEVICE(&s->uarta), "baudbase", 96000000 / 16);
+    qdev_prop_set_uint8(DEVICE(&s->uarta), "endianness", DEVICE_LITTLE_ENDIAN);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->uarta), errp)) {
         return;
     }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->uarta), 0, BCM2712_UARTA_BASE,
+                            1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->uarta), 0,
+                       qdev_get_gpio_in(gicdev, BCM2712_SPI_UARTA));
 }
 
 static const Property bcm2712_props[] = {

@@ -21,6 +21,7 @@
 #include "hw/misc/bcm2835_powermgt.h"
 #include "hw/misc/bcm2838_thermal.h"
 #include "hw/sd/sdhci.h"
+#include "hw/char/serial-mm.h"
 #include "hw/core/split-irq.h"
 #include "hw/misc/unimp.h"
 #include "hw/pci-host/brcmstb_pcie.h"
@@ -51,6 +52,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SDIO2_BASE      0x1001100000ULL
 #define BCM2712_SDIO2_CFG       0x1001100400ULL
 #define BCM2712_STEPPING_REG    0x1001504004ULL
+#define BCM2712_UARTA_BASE      0x107d50c000ULL /* BT UART (8250, bcm7271) */
 
 /* PCIe root complexes: registers, and their outbound apertures */
 #define BCM2712_NUM_PCIE        3
@@ -76,13 +78,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SPI_UART10_C1   121
 #define BCM2712_SPI_SDIO1       273
 #define BCM2712_SPI_SDIO2       274
-#define BCM2712_SPI_MIP0_BASE   128     /* 128..191: MSIs from PCIe2 */
-#define BCM2712_SPI_MIP1_BASE   247     /* + vector 8..15: from PCIe1 */
-#define BCM2712_MIP1_FIRST_VECTOR 8
-/* PCIe n: INTA..INTD, then "pcie" and "msi" */
-#define BCM2712_SPI_PCIE_INTA(n) (209 + (n) * 10)
-#define BCM2712_SPI_PCIE(n)     (213 + (n) * 10)
-#define BCM2712_SPI_PCIE_MSI(n) (214 + (n) * 10)
+#define BCM2712_SPI_UARTA       276
 
 /* PPIs */
 #define BCM2712_PPI_MAINT       9
@@ -111,11 +107,7 @@ struct BCM2712State {
     Bcm2838ThermalState thermal;
     SDHCIState sdio1;
     SDHCIState sdio2;
-    BrcmstbPCIeHostState pcie[BCM2712_NUM_PCIE];
-    BCM2712MIPState mip[BCM2712_NUM_MIP];
-    BrcmstbResetState reset;
-    BrcmstbRescalState rescal;
-    RP1State *rp1;             /* the south bridge, on PCIe2's bus */
+    SerialMM uarta;            /* Bluetooth HCI UART */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */
