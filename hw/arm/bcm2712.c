@@ -90,6 +90,9 @@ static void bcm2712_init(Object *obj)
 
     /* fw: BCM2712 GPIO, pinctrl, L2 intcs, IOMMU stubs, legacy DMA */
     object_initialize_child(obj, "glue", &s->glue, TYPE_BCM2712_GLUE);
+    object_initialize_child(obj, "csi0", &s->cfe[0], TYPE_RP1_CFE);
+    object_initialize_child(obj, "csi1", &s->cfe[1], TYPE_RP1_CFE);
+    object_initialize_child(obj, "pispbe", &s->pispbe, TYPE_PISP_BE);
 
     object_initialize_child(obj, "reset", &s->reset, TYPE_BRCMSTB_RESET);
     object_initialize_child(obj, "pcie-rescal", &s->rescal,
@@ -269,6 +272,7 @@ static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *gicdev,
         { 4, false, true },
     };
     SysBusDevice *reset = SYS_BUS_DEVICE(&s->reset);
+    MemoryRegion *dma;
     int i, n;
 
     qdev_prop_set_uint32(DEVICE(reset), "num-banks",
@@ -294,8 +298,11 @@ static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *gicdev,
         qdev_prop_set_bit(dev, "aspm-l0s", cfg[i].aspm_l0s);
         qdev_prop_set_bit(dev, "l1ss", cfg[i].l1ss);
         qdev_prop_set_bit(dev, "preinit", i == 2 && s->rp1_preinit);
-        object_property_set_link(OBJECT(dev), "dma-memory",
-                                 OBJECT(get_system_memory()), &error_abort);
+        /* RP1's masters reach memory through iommu5 (CFE, DSI, ...) */
+        dma = i == 2 ? bcm2712_glue_iommu_dma_mr(&s->glue, 5) :
+                       get_system_memory();
+        object_property_set_link(OBJECT(dev), "dma-memory", OBJECT(dma),
+                                 &error_abort);
         if (!sysbus_realize(sbd, errp)) {
             return false;
         }
@@ -340,6 +347,22 @@ static bool bcm2712_realize_rp1(BCM2712State *s, Error **errp)
     }
     if (!pci_realize_and_unref(pdev, bus, errp)) {
         return false;
+    }
+
+    /* csi@110000, csi@128000: the camera receivers */
+    for (i = 0; i < 2; i++) {
+        SysBusDevice *sbd = SYS_BUS_DEVICE(&s->cfe[i]);
+
+        object_property_set_link(OBJECT(sbd), "dma",
+                                 OBJECT(rp1_get_dma_mr(s->rp1)), &error_abort);
+        if (!sysbus_realize(sbd, errp)) {
+            return false;
+        }
+        rp1_map_peripheral(s->rp1, i ? RP1_CSI1_BASE : RP1_CSI0_BASE,
+                           sysbus_mmio_get_region(sbd, 0), 1);
+        sysbus_connect_irq(sbd, 0,
+                           rp1_get_source_irq(s->rp1, i ? RP1_INT_MIPI1 :
+                                                          RP1_INT_MIPI0));
     }
     return true;
 }
@@ -520,6 +543,20 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
         !bcm2712_realize_rp1(s, errp)) {
         return;
     }
+
+    /* ISP back end, behind iommu2 */
+    object_property_set_link(OBJECT(&s->pispbe), "dma",
+                             OBJECT(bcm2712_glue_iommu_dma_mr(&s->glue, 2)),
+                             &error_abort);
+    qdev_prop_set_uint32(DEVICE(&s->pispbe), "version",
+                         s->stepping >= 0xd0 ? 0x02252701 : 0x02252700);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pispbe), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->pispbe), 0,
+                            BCM2712_PISPBE_BASE, 2);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->pispbe), 0,
+                       qdev_get_gpio_in(gicdev, BCM2712_SPI_PISPBE));
 
     /* uarta: 8250 (brcm,bcm7271-uart) for Bluetooth, 32-bit spaced regs */
     qdev_prop_set_uint8(DEVICE(&s->uarta), "regshift", 2);

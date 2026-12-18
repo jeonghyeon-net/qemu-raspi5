@@ -368,6 +368,9 @@ config RASPI5
     select DW_I2S # RP1 I2S0-2
     select DW_APB_SSI # RP1 SPI0-8
     select PISOUND # Pisound HAT
+    select IMX219 # camera module v2
+    select RP1_CFE # RP1 CSI-2 receivers + PiSP FE
+    select PISP_BE # BCM2712 ISP back end
 
     select BRCMSTB_PCIE
     select BCM2712_MIP

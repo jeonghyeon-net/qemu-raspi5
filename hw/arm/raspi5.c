@@ -20,6 +20,8 @@
 #include "hw/arm/bcm2712.h"
 #include "hw/arm/raspi5_fw.h"
 #include "hw/audio/pisound.h"
+#include "hw/i2c/i2c.h"
+#include "hw/media/rp1_cfe.h"
 #include "chardev/char.h"
 #include "hw/sd/sd.h"
 #include "hw/char/bcm43xx_bt.h"
@@ -52,6 +54,8 @@ struct Raspi5bMachineState {
     bool kms_fallback;
     char *hat;                  /* HAT on the 40-pin header */
     char *midi;                 /* chardev id for the HAT's MIDI port */
+    char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
+    char *cam_image;            /* PPM scene for the camera(s) */
 };
 
 /* New-style revision code, see Raspberry Pi docs "Revision codes" */
@@ -164,6 +168,38 @@ static void raspi5_attach_hat(Raspi5bMachineState *s)
     exit(1);
 }
 
+/*
+ * Camera modules on the two CAM/DISP connectors: CAM1 (the overlays'
+ * default) is wired to RP1 I2C4 and csi1, CAM0 to I2C6 and csi0.
+ */
+static void raspi5_attach_cameras(Raspi5bMachineState *s)
+{
+    static const int i2c_bus[2] = { 6, 4 };
+    RP1State *rp1 = s->soc.rp1;
+
+    for (int i = 0; i < 2; i++) {
+        I2CSlave *sensor;
+
+        if (!s->cam[i] || !strcmp(s->cam[i], "none")) {
+            continue;
+        }
+        if (strcmp(s->cam[i], "imx219")) {
+            error_report("raspi5b: cam%d: unknown camera '%s' (supported: "
+                         "none, imx219)", i, s->cam[i]);
+            exit(1);
+        }
+        sensor = i2c_slave_new("imx219", 0x10);
+        if (s->cam_image) {
+            qdev_prop_set_string(DEVICE(sensor), "image", s->cam_image);
+        }
+        object_property_add_child(OBJECT(s), i ? "camera1" : "camera0",
+                                  OBJECT(sensor));
+        i2c_slave_realize_and_unref(sensor, rp1->i2c[i2c_bus[i]].bus,
+                                    &error_fatal);
+        rp1_cfe_connect_sensor(&s->soc.cfe[i], OBJECT(sensor));
+    }
+}
+
 static void raspi5_init(MachineState *machine)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
@@ -255,6 +291,7 @@ static void raspi5_init(MachineState *machine)
     }
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
     raspi5_attach_hat(s);
+    raspi5_attach_cameras(s);
     s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
 
     /* microSD card on sdio1 */
@@ -338,6 +375,50 @@ static void raspi5_set_midi(Object *obj, const char *v, Error **errp)
     s->midi = g_strdup(v);
 }
 
+static char *raspi5_get_cam(Raspi5bMachineState *s, int i)
+{
+    return g_strdup(s->cam[i] ?: "none");
+}
+
+static void raspi5_set_cam(Raspi5bMachineState *s, int i, const char *v)
+{
+    g_free(s->cam[i]);
+    s->cam[i] = g_strdup(v);
+}
+
+static char *raspi5_get_cam0(Object *obj, Error **errp)
+{
+    return raspi5_get_cam(RASPI5B_MACHINE(obj), 0);
+}
+
+static void raspi5_set_cam0(Object *obj, const char *v, Error **errp)
+{
+    raspi5_set_cam(RASPI5B_MACHINE(obj), 0, v);
+}
+
+static char *raspi5_get_cam1(Object *obj, Error **errp)
+{
+    return raspi5_get_cam(RASPI5B_MACHINE(obj), 1);
+}
+
+static void raspi5_set_cam1(Object *obj, const char *v, Error **errp)
+{
+    raspi5_set_cam(RASPI5B_MACHINE(obj), 1, v);
+}
+
+static char *raspi5_get_cam_image(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->cam_image);
+}
+
+static void raspi5_set_cam_image(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->cam_image);
+    s->cam_image = g_strdup(v);
+}
+
 static void raspi5_instance_init(Object *obj)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
@@ -407,6 +488,21 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
                                   raspi5_set_midi);
     object_class_property_set_description(oc, "midi",
         "Chardev id for the HAT's MIDI port (raw MIDI bytes)");
+    object_class_property_add_str(oc, "cam0", raspi5_get_cam0,
+                                  raspi5_set_cam0);
+    object_class_property_set_description(oc, "cam0",
+        "Camera on CAM/DISP 0: none (default) or imx219 (I2C6, csi0; use "
+        "with dtoverlay=imx219,cam0)");
+    object_class_property_add_str(oc, "cam1", raspi5_get_cam1,
+                                  raspi5_set_cam1);
+    object_class_property_set_description(oc, "cam1",
+        "Camera on CAM/DISP 1: none (default) or imx219 (I2C4, csi1; use "
+        "with dtoverlay=imx219)");
+    object_class_property_add_str(oc, "cam-image", raspi5_get_cam_image,
+                                  raspi5_set_cam_image);
+    object_class_property_set_description(oc, "cam-image",
+        "Binary PPM (P6) image the cameras see instead of the built-in "
+        "test scene");
     /* audio backend for RP1's I2S blocks and the HAT */
     machine_add_audiodev_property(mc);
 }

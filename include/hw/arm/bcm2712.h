@@ -28,6 +28,8 @@
 #include "hw/intc/bcm2712_mip.h"
 #include "hw/misc/brcmstb_reset.h"
 #include "hw/misc/rp1.h"
+#include "hw/media/rp1_cfe.h"
+#include "hw/media/pisp_be.h"
 #include "qom/object.h"
 
 #define TYPE_BCM2712 "bcm2712"
@@ -53,6 +55,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SDIO2_CFG       0x1001100400ULL
 #define BCM2712_STEPPING_REG    0x1001504004ULL
 #define BCM2712_UARTA_BASE      0x107d50c000ULL /* BT UART (8250, bcm7271) */
+#define BCM2712_PISPBE_BASE     0x1000880000ULL /* ISP back end */
 
 /* PCIe root complexes: registers, and their outbound apertures */
 #define BCM2712_NUM_PCIE        3
@@ -86,6 +89,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SPI_PCIE(n)     (213 + (n) * 10)
 #define BCM2712_SPI_PCIE_MSI(n) (214 + (n) * 10)
 #define BCM2712_SPI_UARTA       276
+#define BCM2712_SPI_PISPBE      72
 
 /* PPIs */
 #define BCM2712_PPI_MAINT       9
@@ -121,6 +125,8 @@ struct BCM2712State {
     BrcmstbRescalState rescal;
     RP1State *rp1;             /* the south bridge, on PCIe2's bus */
     SerialMM uarta;            /* Bluetooth HCI UART */
+    RP1CFEState cfe[2];        /* RP1 csi0/csi1 (CSI-2 + PiSP FE) */
+    PispBeState pispbe;        /* ISP back end */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */
