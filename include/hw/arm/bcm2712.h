@@ -23,6 +23,10 @@
 #include "hw/sd/sdhci.h"
 #include "hw/core/split-irq.h"
 #include "hw/misc/unimp.h"
+#include "hw/pci-host/brcmstb_pcie.h"
+#include "hw/intc/bcm2712_mip.h"
+#include "hw/misc/brcmstb_reset.h"
+#include "hw/misc/rp1.h"
 #include "qom/object.h"
 
 #define TYPE_BCM2712 "bcm2712"
@@ -48,6 +52,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SDIO2_CFG       0x1001100400ULL
 #define BCM2712_STEPPING_REG    0x1001504004ULL
 
+/* PCIe root complexes: registers, and their outbound apertures */
+#define BCM2712_NUM_PCIE        3
+#define BCM2712_PCIE_BASE(n)    (0x1000100000ULL + (n) * 0x10000)
+#define BCM2712_PCIE_MEM(n)     (0x1400000000ULL + (n) * 0x400000000ULL)
+#define BCM2712_PCIE_MEM_SIZE   0x400000000ULL  /* 16 GiB */
+#define BCM2712_PCIE_RESCAL     0x1000119500ULL
+#define BCM2712_NUM_MIP         2
+#define BCM2712_MIP_BASE(n)     (0x1000130000ULL + (n) * 0x1000)
+#define BCM2712_RESET_BASE      0x1001504318ULL
+#define BCM2712_RESET_SIZE      0x30
+/* brcmstb-reset lines of the PCIe bridges ("bridge" resets in the DT) */
+#define BCM2712_RESET_PCIE_BRIDGE(n) (42 + (n))
+
 /* GIC-400: 32 internal + SPIs. Highest SPI used by the DT is 276. */
 #define BCM2712_GIC_NUM_SPIS    320
 
@@ -59,6 +76,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SPI_UART10_C1   121
 #define BCM2712_SPI_SDIO1       273
 #define BCM2712_SPI_SDIO2       274
+#define BCM2712_SPI_MIP0_BASE   128     /* 128..191: MSIs from PCIe2 */
+#define BCM2712_SPI_MIP1_BASE   247     /* + vector 8..15: from PCIe1 */
+#define BCM2712_MIP1_FIRST_VECTOR 8
+/* PCIe n: INTA..INTD, then "pcie" and "msi" */
+#define BCM2712_SPI_PCIE_INTA(n) (209 + (n) * 10)
+#define BCM2712_SPI_PCIE(n)     (213 + (n) * 10)
+#define BCM2712_SPI_PCIE_MSI(n) (214 + (n) * 10)
 
 /* PPIs */
 #define BCM2712_PPI_MAINT       9
@@ -87,7 +111,11 @@ struct BCM2712State {
     Bcm2838ThermalState thermal;
     SDHCIState sdio1;
     SDHCIState sdio2;
-    BCM2712GlueState glue;          /* fw: GPIO/pinctrl/L2 intc/IOMMU/DMA */
+    BrcmstbPCIeHostState pcie[BCM2712_NUM_PCIE];
+    BCM2712MIPState mip[BCM2712_NUM_MIP];
+    BrcmstbResetState reset;
+    BrcmstbRescalState rescal;
+    RP1State *rp1;             /* the south bridge, on PCIe2's bus */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */
@@ -102,6 +130,7 @@ struct BCM2712State {
     char *command_line;
     uint32_t vcram_base;
     uint32_t vcram_size;
+    bool rp1_preinit;          /* PCIe2 + RP1 as the firmware leaves them */
 };
 
 #endif /* HW_ARM_BCM2712_H */

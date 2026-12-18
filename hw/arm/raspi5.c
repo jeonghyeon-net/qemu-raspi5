@@ -301,6 +301,8 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = 1 * GiB;
     mc->default_ram_id = "ram";
     mc->auto_create_sdcard = true;
+    /* Linux puts RP1's peripheral BAR at PCIe address 0 */
+    mc->pci_allow_0_address = true;
 
     object_class_property_add_str(oc, "stepping", raspi5_get_stepping,
                                   raspi5_set_stepping);

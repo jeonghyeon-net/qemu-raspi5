@@ -18,6 +18,9 @@
 #include "hw/arm/raspi_platform.h"
 #include "target/arm/gtimer.h"
 #include "system/system.h"
+#include "system/address-spaces.h"
+#include "hw/pci/pci_bridge.h"
+#include "net/net.h"
 
 #define GIC_DIST_OFS            0x1000
 #define GIC_CPU_OFS             0x2000
@@ -84,8 +87,20 @@ static void bcm2712_init(Object *obj)
 
     object_property_add_alias(obj, "sd-bus", OBJECT(&s->sdio1), "sd-bus");
 
-    /* fw: BCM2712 GPIO, pinctrl, L2 intcs, IOMMU stubs, legacy DMA */
-    object_initialize_child(obj, "glue", &s->glue, TYPE_BCM2712_GLUE);
+    object_initialize_child(obj, "reset", &s->reset, TYPE_BRCMSTB_RESET);
+    object_initialize_child(obj, "pcie-rescal", &s->rescal,
+                            TYPE_BRCMSTB_RESCAL);
+    for (n = 0; n < BCM2712_NUM_MIP; n++) {
+        g_autofree char *name = g_strdup_printf("mip%d", n);
+
+        object_initialize_child(obj, name, &s->mip[n], TYPE_BCM2712_MIP);
+    }
+    for (n = 0; n < BCM2712_NUM_PCIE; n++) {
+        g_autofree char *name = g_strdup_printf("pcie%d", n);
+
+        object_initialize_child(obj, name, &s->pcie[n],
+                                TYPE_BRCMSTB_PCIE_HOST);
+    }
 }
 
 static uint64_t bcm2712_stepping_read(void *opaque, hwaddr addr, unsigned sz)
@@ -200,6 +215,125 @@ static bool bcm2712_realize_sdhci(SDHCIState *sd, hwaddr base, int spi,
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(sd), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gicdev, spi));
+    return true;
+}
+
+/*
+ * The MSI controllers: an MSI from PCIe2 (MIP0) or PCIe1 (MIP1) is a write
+ * of the vector number to INT_RAISE, which raises SPI base + vector.
+ */
+static bool bcm2712_realize_mips(BCM2712State *s, DeviceState *gicdev,
+                                 Error **errp)
+{
+    int i, n;
+
+    for (i = 0; i < BCM2712_NUM_MIP; i++) {
+        if (!sysbus_realize(SYS_BUS_DEVICE(&s->mip[i]), errp)) {
+            return false;
+        }
+        sysbus_mmio_map(SYS_BUS_DEVICE(&s->mip[i]), 0, BCM2712_MIP_BASE(i));
+    }
+    for (n = 0; n < BCM2712_MIP_NUM_IRQS; n++) {
+        qdev_connect_gpio_out(DEVICE(&s->mip[0]), n,
+                              qdev_get_gpio_in(gicdev,
+                                               BCM2712_SPI_MIP0_BASE + n));
+    }
+    for (n = BCM2712_MIP1_FIRST_VECTOR; n < 16; n++) {
+        qdev_connect_gpio_out(DEVICE(&s->mip[1]), n,
+                              qdev_get_gpio_in(gicdev,
+                                               BCM2712_SPI_MIP1_BASE + n));
+    }
+    return true;
+}
+
+/*
+ * The three PCIe root complexes, with the reset controller that drives
+ * their bridge resets and the PHY calibration. Each root port's secondary
+ * bus is "pcie<n>.0". PCIe1 is the FPC connector (empty unless a device
+ * is put on pcie1.0), PCIe2 is RP1's x4 link.
+ */
+static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *gicdev,
+                                 Error **errp)
+{
+    static const struct {
+        uint32_t lanes;
+        bool aspm_l0s;
+        bool l1ss;
+    } cfg[BCM2712_NUM_PCIE] = {
+        { 1, true, false },
+        { 1, true, false },
+        { 4, false, true },
+    };
+    SysBusDevice *reset = SYS_BUS_DEVICE(&s->reset);
+    int i, n;
+
+    qdev_prop_set_uint32(DEVICE(reset), "num-banks",
+                         BCM2712_RESET_SIZE / BRCMSTB_RESET_BANK_SIZE);
+    if (!sysbus_realize(reset, errp) ||
+        !sysbus_realize(SYS_BUS_DEVICE(&s->rescal), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(reset, 0, BCM2712_RESET_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->rescal), 0, BCM2712_PCIE_RESCAL);
+
+    for (i = 0; i < BCM2712_NUM_PCIE; i++) {
+        SysBusDevice *sbd = SYS_BUS_DEVICE(&s->pcie[i]);
+        DeviceState *dev = DEVICE(sbd);
+        g_autofree char *bus_name = g_strdup_printf("pcie%d.0", i);
+
+        qdev_prop_set_uint32(dev, "domain", i);
+        qdev_prop_set_string(dev, "bus-name", bus_name);
+        qdev_prop_set_uint64(dev, "outbound-base", BCM2712_PCIE_MEM(i));
+        qdev_prop_set_uint64(dev, "outbound-size", BCM2712_PCIE_MEM_SIZE);
+        qdev_prop_set_uint32(dev, "num-lanes", cfg[i].lanes);
+        qdev_prop_set_uint32(dev, "max-link-speed", 2);
+        qdev_prop_set_bit(dev, "aspm-l0s", cfg[i].aspm_l0s);
+        qdev_prop_set_bit(dev, "l1ss", cfg[i].l1ss);
+        qdev_prop_set_bit(dev, "preinit", i == 2 && s->rp1_preinit);
+        object_property_set_link(OBJECT(dev), "dma-memory",
+                                 OBJECT(get_system_memory()), &error_abort);
+        if (!sysbus_realize(sbd, errp)) {
+            return false;
+        }
+        sysbus_mmio_map(sbd, 0, BCM2712_PCIE_BASE(i));
+        sysbus_mmio_map(sbd, 1, BCM2712_PCIE_MEM(i));
+        for (n = 0; n < BRCMSTB_PCIE_NUM_INTX; n++) {
+            sysbus_connect_irq(sbd, BRCMSTB_PCIE_IRQ_INTA + n,
+                               qdev_get_gpio_in(gicdev,
+                                                BCM2712_SPI_PCIE_INTA(i) + n));
+        }
+        sysbus_connect_irq(sbd, BRCMSTB_PCIE_IRQ_PCIE,
+                           qdev_get_gpio_in(gicdev, BCM2712_SPI_PCIE(i)));
+        sysbus_connect_irq(sbd, BRCMSTB_PCIE_IRQ_MSI,
+                           qdev_get_gpio_in(gicdev, BCM2712_SPI_PCIE_MSI(i)));
+        qdev_connect_gpio_out_named(DEVICE(reset), "reset",
+                                    BCM2712_RESET_PCIE_BRIDGE(i),
+                                    qdev_get_gpio_in_named(dev,
+                                                           "bridge-reset", 0));
+    }
+    return true;
+}
+
+/*
+ * RP1 at 0000:01:00.0 of PCIe2 (domain 2). Its UARTs take the serial
+ * ports after the BCM2712's debug UART, its Ethernet the first NIC.
+ */
+static bool bcm2712_realize_rp1(BCM2712State *s, Error **errp)
+{
+    PCIBus *bus = pci_bridge_get_sec_bus(PCI_BRIDGE(&s->pcie[2].root));
+    PCIDevice *pdev = pci_new(PCI_DEVFN(0, 0), TYPE_RP1);
+    int i;
+
+    s->rp1 = RP1(pdev);
+    object_property_add_child(OBJECT(s), "rp1", OBJECT(pdev));
+    for (i = 0; i < RP1_NUM_UARTS; i++) {
+        qdev_prop_set_chr(DEVICE(&s->rp1->uart[i]), "chardev",
+                          serial_hd(1 + i));
+    }
+    qemu_configure_nic_device(DEVICE(&s->rp1->gem), true, "rp1-gem");
+    if (!pci_realize_and_unref(pdev, bus, errp)) {
+        return false;
+    }
     return true;
 }
 
@@ -360,18 +494,12 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    /* fw: GPIO, pinctrl, L2 interrupt controllers, IOMMU stubs, DMA */
-    object_property_set_uint(OBJECT(&s->glue), "stepping", s->stepping,
-                             &error_abort);
-    object_property_set_link(OBJECT(&s->glue), "ram", OBJECT(ram),
-                             &error_abort);
-    object_property_set_link(OBJECT(&s->glue), "gic", OBJECT(gicdev),
-                             &error_abort);
-    if (!sysbus_realize(SYS_BUS_DEVICE(&s->glue), errp)) {
+    /* PCIe, the MSI controllers and RP1 */
+    if (!bcm2712_realize_mips(s, gicdev, errp) ||
+        !bcm2712_realize_pcie(s, gicdev, errp) ||
+        !bcm2712_realize_rp1(s, errp)) {
         return;
     }
-    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->glue), 0, BCM2712_GLUE_BASE,
-                            1);
 }
 
 static const Property bcm2712_props[] = {
@@ -382,6 +510,7 @@ static const Property bcm2712_props[] = {
     DEFINE_PROP_STRING("command-line", BCM2712State, command_line),
     DEFINE_PROP_UINT32("vcram-base", BCM2712State, vcram_base, 0),
     DEFINE_PROP_UINT32("vcram-size", BCM2712State, vcram_size, 8 * MiB),
+    DEFINE_PROP_BOOL("rp1-preinit", BCM2712State, rp1_preinit, true),
 };
 
 static void bcm2712_class_init(ObjectClass *oc, const void *data)
