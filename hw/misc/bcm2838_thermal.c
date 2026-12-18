@@ -10,6 +10,7 @@
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/misc/bcm2838_thermal.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/registerfields.h"
 #include "migration/vmstate.h"
 #include "qemu/error-report.h"
@@ -21,23 +22,34 @@ FIELD(STAT, VALID_2, 16, 1)
 
 #define BCM2838_THERMAL_SIZE 0xf00
 
+/* BCM2711 calibration (bcm2711-thermal driver defaults) */
 #define THERMAL_OFFSET_C 410040
-#define THERMAL_COEFF  (-487.0f)
-#define MILLIDEGREE_COEFF 1000
+#define THERMAL_COEFF  (-487)
 
-static uint16_t bcm2838_thermal_temp2adc(int temp_C)
+static uint16_t bcm2838_thermal_temp2adc(Bcm2838ThermalState *s)
 {
-    return (temp_C * MILLIDEGREE_COEFF - THERMAL_OFFSET_C) / THERMAL_COEFF;
+    int32_t adc;
+
+    if (s->slope == 0) {
+        return 0;
+    }
+    adc = (s->temperature - s->offset) / s->slope;
+    return MIN(MAX(adc, 0), 0x3ff);
+}
+
+int32_t bcm2838_thermal_get_temperature(Bcm2838ThermalState *s)
+{
+    return s->slope * bcm2838_thermal_temp2adc(s) + s->offset;
 }
 
 static uint64_t bcm2838_thermal_read(void *opaque, hwaddr addr, unsigned size)
 {
+    Bcm2838ThermalState *s = opaque;
     uint32_t val = 0;
 
     switch (addr) {
     case A_STAT:
-        /* Temperature is always 25°C */
-        val = FIELD_DP32(val, STAT, DATA, bcm2838_thermal_temp2adc(25));
+        val = FIELD_DP32(val, STAT, DATA, bcm2838_thermal_temp2adc(s));
         val = FIELD_DP32(val, STAT, VALID_1, 1);
         val = FIELD_DP32(val, STAT, VALID_2, 1);
 
@@ -74,11 +86,19 @@ static void bcm2838_thermal_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
 }
 
+static const Property bcm2838_thermal_props[] = {
+    /* Defaults: 25 degC with the BCM2711 calibration */
+    DEFINE_PROP_INT32("temperature", Bcm2838ThermalState, temperature, 25000),
+    DEFINE_PROP_INT32("slope", Bcm2838ThermalState, slope, THERMAL_COEFF),
+    DEFINE_PROP_INT32("offset", Bcm2838ThermalState, offset, THERMAL_OFFSET_C),
+};
+
 static void bcm2838_thermal_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = bcm2838_thermal_realize;
+    device_class_set_props(dc, bcm2838_thermal_props);
 
     /* This device has no state: no need for vmstate or reset */
 }
