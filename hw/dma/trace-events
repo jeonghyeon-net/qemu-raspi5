@@ -53,3 +53,13 @@ k230_gsdma_read(uint64_t addr, unsigned int size, uint64_t data) "K230 GSDMA rea
 k230_gsdma_write(uint64_t addr, unsigned int size, uint64_t data) "K230 GSDMA write: [0x%"PRIx64"] size %u <- 0x%"PRIx64
 k230_gsdma_read_sdma_llt(uint64_t addr, uint32_t cfg, uint32_t src_addr, uint32_t line_size, uint32_t line_cfg, uint32_t dst_addr, uint32_t next_llt_addr) "K230 GSDMA read SDMA LLT: addr=0x%"PRIx64" cfg=0x%"PRIx32" src=0x%"PRIx32" line_size=0x%"PRIx32" line_cfg=0x%"PRIx32" dst=0x%"PRIx32" next=0x%"PRIx32
 k230_gsdma_read_sdma_llt_failed(uint64_t addr) "K230 GSDMA read SDMA LLT failed: addr=0x%"PRIx64
+
+# dw_axi_dmac.c
+dw_axi_dmac_read(uint64_t addr, uint64_t val, unsigned size) "addr 0x%" PRIx64 " val 0x%" PRIx64 " size %u"
+dw_axi_dmac_write(uint64_t addr, uint64_t val, unsigned size) "addr 0x%" PRIx64 " val 0x%" PRIx64 " size %u"
+dw_axi_dmac_enable(unsigned ch, uint64_t llp, uint64_t cfg) "ch%u enable llp 0x%" PRIx64 " cfg 0x%" PRIx64
+dw_axi_dmac_stop(unsigned ch, uint32_t bits) "ch%u stop status 0x%08x"
+dw_axi_dmac_block(unsigned ch, uint64_t sar, uint64_t dar, uint64_t bytes, uint64_t ctl, uint64_t cfg) "ch%u block sar 0x%" PRIx64 " dar 0x%" PRIx64 " bytes %" PRIu64 " ctl 0x%" PRIx64 " cfg 0x%" PRIx64
+dw_axi_dmac_block_done(unsigned ch, uint64_t sar, uint64_t dar, uint64_t llp) "ch%u block done sar 0x%" PRIx64 " dar 0x%" PRIx64 " llp 0x%" PRIx64
+dw_axi_dmac_dreq(int hs, int level) "handshake %d level %d"
+dw_axi_dmac_reset(void) ""
