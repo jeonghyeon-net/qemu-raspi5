@@ -113,3 +113,10 @@ config GT64120
     select PCI
     select EMPTY_SLOT
     select I8259
+
+config BRCMSTB_PCIE
+    bool
+    select PCI_EXPRESS
+    select MSI_NONBROKEN
+    select PCIE_PORT
+    select BRCMSTB_L2_INTC

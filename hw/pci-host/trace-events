@@ -80,3 +80,12 @@ elroy_pci_config_data_read(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx
 elroy_pci_config_data_write(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
 iosapic_reg_write(uint64_t reg_select, int size, uint64_t val) "reg_select 0x%"PRIx64" size %d val 0x%"PRIx64
 iosapic_reg_read(uint64_t reg_select, int size, uint64_t val) "reg_select 0x%"PRIx64" size %d val 0x%"PRIx64
+
+# brcmstb_pcie.c
+brcmstb_pcie_read(uint32_t domain, uint64_t offset, unsigned size, uint64_t data) "pcie%u: read 0x%04"PRIx64" size %u = 0x%"PRIx64
+brcmstb_pcie_write(uint32_t domain, uint64_t offset, unsigned size, uint64_t data) "pcie%u: write 0x%04"PRIx64" size %u = 0x%"PRIx64
+brcmstb_pcie_outbound(uint32_t domain, unsigned n, uint64_t base, uint64_t pci, uint64_t size) "pcie%u: outbound %u aperture+0x%"PRIx64" -> pci 0x%"PRIx64" size 0x%"PRIx64
+brcmstb_pcie_inbound(uint32_t domain, unsigned bar, uint64_t pci, uint64_t cpu, uint64_t size) "pcie%u: inbound RC_BAR%u pci 0x%"PRIx64" -> cpu 0x%"PRIx64" size 0x%"PRIx64
+brcmstb_pcie_perst(uint32_t domain, bool perst) "pcie%u: PERST# %d"
+brcmstb_pcie_bridge_reset(uint32_t domain) "pcie%u: bridge reset"
+brcmstb_pcie_msi(uint32_t domain, uint32_t vector) "pcie%u: MSI vector %u"
