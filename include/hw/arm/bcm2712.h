@@ -14,6 +14,7 @@
 #include "hw/timer/bcm2835_systmr.h"
 #include "hw/misc/bcm2835_mbox.h"
 #include "hw/misc/bcm2712_firmware.h"         /* fw */
+#include "hw/arm/bcm2712_glue.h"             /* fw */
 #include "hw/display/bcm2835_fb.h"
 #include "hw/nvram/bcm2835_otp.h"
 #include "hw/misc/bcm2838_rng200.h"
@@ -86,6 +87,7 @@ struct BCM2712State {
     Bcm2838ThermalState thermal;
     SDHCIState sdio1;
     SDHCIState sdio2;
+    BCM2712GlueState glue;          /* fw: GPIO/pinctrl/L2 intc/IOMMU/DMA */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */

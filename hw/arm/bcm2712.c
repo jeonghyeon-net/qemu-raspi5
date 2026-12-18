@@ -83,6 +83,9 @@ static void bcm2712_init(Object *obj)
     object_initialize_child(obj, "sdio2", &s->sdio2, TYPE_SYSBUS_SDHCI);
 
     object_property_add_alias(obj, "sd-bus", OBJECT(&s->sdio1), "sd-bus");
+
+    /* fw: BCM2712 GPIO, pinctrl, L2 intcs, IOMMU stubs, legacy DMA */
+    object_initialize_child(obj, "glue", &s->glue, TYPE_BCM2712_GLUE);
 }
 
 static uint64_t bcm2712_stepping_read(void *opaque, hwaddr addr, unsigned sz)
@@ -356,6 +359,19 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                                BCM2712_SPI_SDIO2, gicdev, errp)) {
         return;
     }
+
+    /* fw: GPIO, pinctrl, L2 interrupt controllers, IOMMU stubs, DMA */
+    object_property_set_uint(OBJECT(&s->glue), "stepping", s->stepping,
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->glue), "ram", OBJECT(ram),
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->glue), "gic", OBJECT(gicdev),
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->glue), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->glue), 0, BCM2712_GLUE_BASE,
+                            1);
 }
 
 static const Property bcm2712_props[] = {
