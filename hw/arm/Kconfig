@@ -362,8 +362,20 @@ config RASPI5
     select SDHCI
     select UNIMP
     select SPLIT_IRQ
-    select BRCMSTB_GPIO
-    select BRCMSTB_L2_INTC
+    select DW_AXI_DMAC # RP1 DMA
+    select DW_I2S # RP1 I2S0-2
+    select DW_APB_SSI # RP1 SPI0-8
+    select PISOUND # Pisound HAT
+
+config RP1_AUDIO_TESTBENCH
+    bool
+    default y
+    depends on RASPI5
+    select DW_AXI_DMAC
+    select DW_I2S
+    select DW_APB_SSI
+    select PISOUND
+    select SSI_M25P80
 
 config STM32F100_SOC
     bool
