@@ -366,6 +366,7 @@ config RASPI5
     select BRCMSTB_L2_INTC
     select BRCMSTB_I2C # ddc0/ddc1
     select BCM2712_DISPLAY # HVS, pixel valves, HDMI
+    select BCM2712_DMA40 # DMA channels 6-11 (HDMI audio)
     select DW_AXI_DMAC # RP1 DMA
     select DW_I2S # RP1 I2S0-2
     select DW_APB_SSI # RP1 SPI0-8

@@ -104,6 +104,7 @@ static void bcm2712_init(Object *obj)
         object_initialize_child(obj, ddc, &s->ddc[n], TYPE_BRCMSTB_I2C);
     }
     object_initialize_child(obj, "hdmi-hd", &s->hdmi_hd, TYPE_BCM2712_HDMI_HD);
+    object_initialize_child(obj, "dma40", &s->dma40, TYPE_BCM2712_DMA40);
 
     object_initialize_child(obj, "reset", &s->reset, TYPE_BRCMSTB_RESET);
     object_initialize_child(obj, "pcie-rescal", &s->rescal,
@@ -400,6 +401,9 @@ static const int bcm2712_hdmi_aon_irq[2][BCM2712_HDMI_NUM_IRQ] = {
 #define BCM2712_DDC1_ADDR       0x7d508280
 #define BCM2712_SPI_PV0         101
 #define BCM2712_SPI_PV1         110
+#define BCM2712_DMA40_BASE      0x1000010600ULL /* channels 6-11 */
+#define BCM2712_SPI_DMA6        86
+#define BCM2712_DREQ_HDMI0      12              /* dmas = <&dma40 0x..0c> */
 
 static void bcm2712_soc_map(SysBusDevice *sbd, int n, hwaddr soc_addr)
 {
@@ -420,6 +424,17 @@ static bool bcm2712_realize_display(BCM2712State *s, DeviceState *gicdev,
         [BCM2712_HVS_IRQ_MOPLET] = 0,
     };
 
+    /* 40-bit DMA channels: the HDMI MAI FIFOs are their DREQ sources */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->dma40), errp)) {
+        return false;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->dma40), 0, BCM2712_DMA40_BASE,
+                            2);
+    for (int i = 0; i < BCM2712_DMA40_NCHANS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->dma40), i,
+                           qdev_get_gpio_in(gicdev, BCM2712_SPI_DMA6 + i));
+    }
+
     for (int n = 0; n < 2; n++) {
         SysBusDevice *sbd = SYS_BUS_DEVICE(&s->hdmi[n]);
 
@@ -433,6 +448,11 @@ static bool bcm2712_realize_display(BCM2712State *s, DeviceState *gicdev,
                            qdev_get_gpio_in(bsc, 1 + n));
 
         qdev_prop_set_uint32(DEVICE(sbd), "port", n);
+        if (s->audiodev &&
+            !object_property_set_str(OBJECT(sbd), "audiodev", s->audiodev,
+                                     errp)) {
+            return false;
+        }
         if (!sysbus_realize(sbd, errp)) {
             return false;
         }
@@ -444,6 +464,9 @@ static bool bcm2712_realize_display(BCM2712State *s, DeviceState *gicdev,
                 qdev_get_gpio_in(aon, bcm2712_hdmi_aon_irq[n][i]));
         }
         bcm2712_hdmi_attach_ddc(&s->hdmi[n], s->ddc[n].bus);
+        qdev_connect_gpio_out_named(DEVICE(sbd), "dreq", 0,
+            qdev_get_gpio_in_named(DEVICE(&s->dma40), "dreq",
+                                   BCM2712_DREQ_HDMI0 + n));
     }
 
     object_property_set_link(OBJECT(&s->hdmi_hd), "hdmi0",

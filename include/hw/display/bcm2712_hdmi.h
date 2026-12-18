@@ -12,6 +12,8 @@
 #include "hw/core/sysbus.h"
 #include "hw/i2c/i2c.h"
 #include "qemu/fifo32.h"
+#include "qemu/audio.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_BCM2712_HDMI "bcm2712-hdmi"
@@ -65,6 +67,13 @@ struct BCM2712HDMIState {
     uint32_t mai_smp;
     uint32_t vid_ctl;
     Fifo32 mai_fifo;
+    AudioBackend *audio_be;
+    SWVoiceOut *voice;
+    uint32_t voice_rate;
+    uint32_t voice_channels;
+    bool voice_on;
+    QEMUTimer *drain_timer;     /* paces the MAI without an audio backend */
+    int64_t drain_last;
 
     /* properties */
     uint32_t port;

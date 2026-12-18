@@ -20,7 +20,10 @@
  *    (RM_OFFSET and PLL_VCOCLK_DIV) so the pixel valve can pace vblanks;
  *  - an EDID responder on the port's DDC bus: a 1920x1080@60 HDMI monitor
  *    (or "xres" x "yres") with the usual lower modes, LPCM 2.0 audio, and
- *    CEC physical address 1.0.0.0 / 2.0.0.0.
+ *    CEC physical address 1.0.0.0 / 2.0.0.0;
+ *  - audio: the MAI FIFO (in the shared "hd" block) raises DREQ to the
+ *    40-bit DMA while it has room and drains at the sample rate into the
+ *    "audiodev" backend (16 bits per sample, MAI_CTL's channel count).
  *
  * TYPE_BCM2712_HDMI_HD is the "hd" block both ports share (DVP_CTL, the
  * MAI audio FIFOs, VID_CTL, frame counters) and the DVP clock/reset
@@ -34,6 +37,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/i2c/i2c.h"
+#include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
 
 static const uint32_t bcm2712_hdmi_mr_size[BCM2712_HDMI_NUM_MR] = {
@@ -386,6 +390,9 @@ void bcm2712_hdmi_attach_ddc(BCM2712HDMIState *s, I2CBus *bus)
 /* ---------------------------------------------------------------------- */
 /* Transmitter */
 
+static void bcm2712_hdmi_audio_update(BCM2712HDMIState *s);
+static void bcm2712_hdmi_drain(void *opaque);
+
 uint64_t bcm2712_hdmi_pixel_rate(BCM2712HDMIState *s)
 {
     uint64_t offset = s->regs[BCM2712_HDMI_MR_RM][RM_OFFSET / 4] &
@@ -530,6 +537,11 @@ static void bcm2712_hdmi_reset(DeviceState *dev)
     s->vid_ctl = 0;
     fifo32_reset(&s->mai_fifo);
     qemu_set_irq(s->dreq, 0);
+    timer_del(s->drain_timer);
+    if (s->voice && s->voice_on) {
+        audio_be_set_active_out(s->audio_be, s->voice, false);
+    }
+    s->voice_on = false;
 }
 
 static void bcm2712_hdmi_init(Object *obj)
@@ -569,12 +581,18 @@ static void bcm2712_hdmi_finalize(Object *obj)
 
 static void bcm2712_hdmi_realize(DeviceState *dev, Error **errp)
 {
-    bcm2712_hdmi_build_edid(BCM2712_HDMI(dev));
+    BCM2712HDMIState *s = BCM2712_HDMI(dev);
+
+    bcm2712_hdmi_build_edid(s);
+    s->drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcm2712_hdmi_drain, s);
 }
 
 static int bcm2712_hdmi_post_load(void *opaque, int version_id)
 {
-    bcm2712_hdmi_build_edid(opaque);
+    BCM2712HDMIState *s = opaque;
+
+    bcm2712_hdmi_build_edid(s);
+    bcm2712_hdmi_audio_update(s);
     return 0;
 }
 
@@ -599,6 +617,7 @@ static const Property bcm2712_hdmi_props[] = {
     DEFINE_PROP_UINT32("port", BCM2712HDMIState, port, 0),
     DEFINE_PROP_UINT32("xres", BCM2712HDMIState, xres, 1920),
     DEFINE_PROP_UINT32("yres", BCM2712HDMIState, yres, 1080),
+    DEFINE_AUDIO_PROPERTIES(BCM2712HDMIState, audio_be),
 };
 
 static void bcm2712_hdmi_class_init(ObjectClass *oc, const void *data)
@@ -615,6 +634,22 @@ static void bcm2712_hdmi_class_init(ObjectClass *oc, const void *data)
 /* ---------------------------------------------------------------------- */
 /* MAI (audio) FIFO */
 
+/*
+ * The MAI takes IEC 60958 subframes (ALSA's IEC958_SUBFRAME_LE): the
+ * 24-bit sample sits in bits 27:4.  The FIFO drains at the sample rate
+ * into the audio backend, or into nothing when there is none; as it
+ * empties it raises DREQ and the DMA refills it on the spot.
+ */
+#define MAI_CTL_CHNUM(v)            extract32(v, 4, 4)
+#define MAI_FMT_SAMPLE_RATE(v)      extract32(v, 8, 8)
+#define MAI_DRAIN_PERIOD_NS         (10 * SCALE_MS)
+#define MAI_MAX_FRAMES              4096
+
+static const uint32_t mai_rates[16] = {
+    0, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+    64000, 88200, 96000, 128000, 176400, 192000,
+};
+
 static void bcm2712_hdmi_mai_update(BCM2712HDMIState *s)
 {
     s->mai_ctl &= ~MAI_CTL_STATUS;
@@ -628,6 +663,119 @@ static void bcm2712_hdmi_mai_update(BCM2712HDMIState *s)
                           !fifo32_is_full(&s->mai_fifo));
 }
 
+static uint32_t bcm2712_hdmi_mai_channels(BCM2712HDMIState *s)
+{
+    return MAI_CTL_CHNUM(s->mai_ctl) ?: 2;
+}
+
+/*
+ * Take up to @frames frames out of the FIFO (refilled by the DMA as it
+ * goes) into @pcm as signed 16-bit; returns the frames taken.
+ */
+static uint32_t bcm2712_hdmi_mai_pull(BCM2712HDMIState *s, int16_t *pcm,
+                                      uint32_t frames)
+{
+    uint32_t ch = bcm2712_hdmi_mai_channels(s);
+    uint32_t done = 0;
+
+    while (done < frames) {
+        if (fifo32_num_used(&s->mai_fifo) < ch) {
+            /* Let the DMA top the FIFO up, then see whether it did */
+            bcm2712_hdmi_mai_update(s);
+            if (fifo32_num_used(&s->mai_fifo) < ch) {
+                break;
+            }
+        }
+        for (uint32_t c = 0; c < ch; c++) {
+            uint32_t sub = fifo32_pop(&s->mai_fifo);
+
+            if (pcm) {
+                pcm[done * ch + c] = (int16_t)(sub >> 12);
+            }
+        }
+        done++;
+    }
+    bcm2712_hdmi_mai_update(s);
+    return done;
+}
+
+static void bcm2712_hdmi_audio_out(void *opaque, int avail)
+{
+    BCM2712HDMIState *s = opaque;
+    uint32_t ch = bcm2712_hdmi_mai_channels(s);
+    uint32_t frames = MIN(avail / (2 * ch), MAI_MAX_FRAMES);
+    g_autofree int16_t *pcm = g_new(int16_t, frames * ch);
+    uint32_t got;
+
+    if (!s->voice_on || !frames) {
+        return;
+    }
+    got = bcm2712_hdmi_mai_pull(s, pcm, frames);
+    if (got) {
+        audio_be_write(s->audio_be, s->voice, pcm, got * ch * 2);
+    }
+}
+
+static void bcm2712_hdmi_drain(void *opaque)
+{
+    BCM2712HDMIState *s = opaque;
+    uint32_t rate = mai_rates[MAI_FMT_SAMPLE_RATE(s->mai_fmt)];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t frames;
+
+    if (!(s->mai_ctl & MAI_CTL_ENABLE) || !rate || s->voice) {
+        return;
+    }
+    frames = (uint64_t)(now - s->drain_last) * rate / NANOSECONDS_PER_SECOND;
+    if (frames) {
+        bcm2712_hdmi_mai_pull(s, NULL, MIN(frames, MAI_MAX_FRAMES));
+        s->drain_last += frames * NANOSECONDS_PER_SECOND / rate;
+    }
+    if (now - s->drain_last > 10 * MAI_DRAIN_PERIOD_NS) {
+        s->drain_last = now;
+    }
+    timer_mod(s->drain_timer, now + MAI_DRAIN_PERIOD_NS);
+}
+
+/* Follow MAI_CTL/MAI_FMT: open, start and stop the audio voice */
+static void bcm2712_hdmi_audio_update(BCM2712HDMIState *s)
+{
+    uint32_t rate = mai_rates[MAI_FMT_SAMPLE_RATE(s->mai_fmt)];
+    uint32_t ch = bcm2712_hdmi_mai_channels(s);
+    bool on = (s->mai_ctl & MAI_CTL_ENABLE) && rate;
+
+    if (on && (!s->voice || s->voice_rate != rate ||
+               s->voice_channels != ch)) {
+        Error *err = NULL;
+
+        if (s->audio_be || audio_be_check(&s->audio_be, &err)) {
+            struct audsettings as = {
+                .freq = rate,
+                .nchannels = ch,
+                .fmt = AUDIO_FORMAT_S16,
+                .big_endian = HOST_BIG_ENDIAN,
+            };
+            g_autofree char *name = g_strdup_printf("vc4-hdmi-%u", s->port);
+
+            s->voice = audio_be_open_out(s->audio_be, s->voice, name, s,
+                                         bcm2712_hdmi_audio_out, &as);
+            s->voice_rate = rate;
+            s->voice_channels = ch;
+            s->voice_on = false;
+        } else {
+            error_free(err);
+        }
+    }
+    if (s->voice && on != s->voice_on) {
+        s->voice_on = on;
+        audio_be_set_active_out(s->audio_be, s->voice, on);
+    }
+    if (on && !s->voice && !timer_pending(s->drain_timer)) {
+        s->drain_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        timer_mod(s->drain_timer, s->drain_last + MAI_DRAIN_PERIOD_NS);
+    }
+}
+
 static void bcm2712_hdmi_mai_write(BCM2712HDMIState *s, hwaddr reg,
                                    uint32_t value)
 {
@@ -639,15 +787,21 @@ static void bcm2712_hdmi_mai_write(BCM2712HDMIState *s, hwaddr reg,
         s->mai_ctl = (s->mai_ctl & MAI_CTL_W1C & ~value) |
                      (value & ~(MAI_CTL_W1C | MAI_CTL_STATUS |
                                 MAI_CTL_RESET | MAI_CTL_FLUSH));
+        bcm2712_hdmi_audio_update(s);
         break;
     case HD_MAI_THR:
         s->mai_thr = value;
         break;
     case HD_MAI_FMT:
         s->mai_fmt = value;
+        bcm2712_hdmi_audio_update(s);
         break;
     case HD_MAI_DATA:
-        /* No audio backend yet: samples are consumed at once */
+        if (fifo32_is_full(&s->mai_fifo)) {
+            s->mai_ctl |= MAI_CTL_ERRORF;
+        } else {
+            fifo32_push(&s->mai_fifo, value);
+        }
         break;
     case HD_MAI_SMP:
         s->mai_smp = value;
