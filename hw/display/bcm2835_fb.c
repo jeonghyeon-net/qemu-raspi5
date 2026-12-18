@@ -391,6 +391,20 @@ static const GraphicHwOps vgafb_ops = {
     .gfx_update  = fb_update_display,
 };
 
+/*
+ * Give the console back to the frame buffer after another scan-out engine
+ * (the BCM2712 HVS) drove it with qemu_graphic_console_set_hwops().
+ */
+void bcm2835_fb_reclaim_console(BCM2835FBState *s)
+{
+    if (!s->con) {
+        return;
+    }
+    qemu_graphic_console_set_hwops(s->con, &vgafb_ops, s);
+    s->invalidate = true;
+    qemu_console_resize(s->con, s->config.xres, s->config.yres);
+}
+
 static void bcm2835_fb_init(Object *obj)
 {
     BCM2835FBState *s = BCM2835_FB(obj);

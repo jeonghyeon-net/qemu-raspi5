@@ -87,4 +87,6 @@ static inline uint32_t bcm2835_fb_get_size(BCM2835FBConfig *config)
  */
 void bcm2835_fb_validate_config(BCM2835FBConfig *config);
 
+void bcm2835_fb_reclaim_console(BCM2835FBState *s);
+
 #endif
