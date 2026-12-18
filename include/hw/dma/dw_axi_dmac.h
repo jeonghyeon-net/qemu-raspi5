@@ -28,6 +28,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(DWAxiDMACState, DW_AXI_DMAC)
  */
 #define DW_AXI_DMAC_DREQ "dreq"
 
+/*
+ * Named GPIO inputs: single-transfer requests ("dma_single"), one per
+ * handshake interface.  When less than a burst is left in a block (the
+ * "single transaction region") the controller serves either request line
+ * one item at a time: a peripheral whose burst request needs a full burst
+ * worth of FIFO data or space (e.g. RP1 PIO) raises dma_single as soon as
+ * one item can move.  Peripherals that leave it unconnected get the tail
+ * moved in one go on their burst request, as before.
+ */
+#define DW_AXI_DMAC_DREQ_SINGLE "dreq-single"
+
 typedef struct DWAxiDMAChannel {
     /* architectural registers */
     uint64_t sar;
@@ -84,6 +95,7 @@ struct DWAxiDMACState {
 
     /* hardware handshake request levels, bit n = handshake n */
     uint64_t dreq;
+    uint64_t dreq_single;
 
     bool running;
     DWAxiDMAChannel ch[DW_AXI_DMAC_MAX_CHANNELS];

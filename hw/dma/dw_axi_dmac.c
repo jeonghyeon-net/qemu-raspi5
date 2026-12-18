@@ -17,7 +17,8 @@
  *
  * Transfers never run inside an MMIO access: they are executed from a
  * (re-entrancy guarded) bottom half.  Hardware handshake requests are
- * level-sensitive GPIO inputs; see dw_axi_dmac_request().
+ * level-sensitive GPIO inputs, burst ("dreq") and single ("dreq-single");
+ * see dw_axi_dmac_request().
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -398,8 +399,13 @@ static void ch_block_done(DWAxiDMACState *s, unsigned n)
     ch_stop(s, n, bits | INT_DMA_TRF);
 }
 
+/*
+ * Is the request for the source (@src) or destination side asserted?
+ * @single: in the single transaction region, where a single request
+ * (dma_single) is good enough
+ */
 static bool ch_hs_active(DWAxiDMACState *s, DWAxiDMAChannel *c, bool src,
-                         bool consume)
+                         bool consume, bool single, bool *is_single)
 {
     bool sw = c->cfg & (src ? CFG_HS_SEL_SRC : CFG_HS_SEL_DST);
 
@@ -418,7 +424,14 @@ static bool ch_hs_active(DWAxiDMACState *s, DWAxiDMAChannel *c, bool src,
         if (hs >= s->num_hs) {
             return false;
         }
-        return !!(s->dreq & BIT_ULL(hs)) ^ pol;
+        if (!!(s->dreq & BIT_ULL(hs)) ^ pol) {
+            return true;
+        }
+        if (single && (!!(s->dreq_single & BIT_ULL(hs)) ^ pol)) {
+            *is_single = true;
+            return true;
+        }
+        return false;
     }
 }
 
@@ -434,7 +447,7 @@ static uint64_t msize_items(unsigned msize)
 static bool ch_step(DWAxiDMACState *s, unsigned n, uint64_t *moved)
 {
     DWAxiDMAChannel *c = &s->ch[n];
-    bool src_per, dst_per;
+    bool src_per, dst_per, single = false, is_single = false;
     uint64_t len, rem;
 
     if (!c->enabled || !(s->cfg & DMAC_CFG_EN)) {
@@ -479,21 +492,34 @@ static bool ch_step(DWAxiDMACState *s, unsigned n, uint64_t *moved)
 
     rem = c->block_bytes - c->bytes_done;
     if (src_per) {
-        if (!ch_hs_active(s, c, true, false) ||
-            (dst_per && !ch_hs_active(s, c, false, false))) {
+        uint64_t item = 1ULL << CTL_SRC_TR_WIDTH(c->ctl);
+
+        len = msize_items(CTL_SRC_MSIZE(c->ctl)) * item;
+        single = rem < len;
+        if (!ch_hs_active(s, c, true, false, single, &is_single) ||
+            (dst_per && !ch_hs_active(s, c, false, false, single,
+                                      &is_single))) {
             return false;
         }
-        len = msize_items(CTL_SRC_MSIZE(c->ctl)) << CTL_SRC_TR_WIDTH(c->ctl);
-        ch_hs_active(s, c, true, true);
+        ch_hs_active(s, c, true, true, single, &is_single);
         if (dst_per) {
-            ch_hs_active(s, c, false, true);
+            ch_hs_active(s, c, false, true, single, &is_single);
+        }
+        if (is_single) {
+            len = item;
         }
     } else if (dst_per) {
-        if (!ch_hs_active(s, c, false, false)) {
+        uint64_t item = 1ULL << CTL_DST_TR_WIDTH(c->ctl);
+
+        len = msize_items(CTL_DST_MSIZE(c->ctl)) * item;
+        single = rem < len;
+        if (!ch_hs_active(s, c, false, false, single, &is_single)) {
             return false;
         }
-        len = msize_items(CTL_DST_MSIZE(c->ctl)) << CTL_DST_TR_WIDTH(c->ctl);
-        ch_hs_active(s, c, false, true);
+        ch_hs_active(s, c, false, true, single, &is_single);
+        if (is_single) {
+            len = item;
+        }
     } else {
         len = M2M_CHUNK;
     }
@@ -551,6 +577,17 @@ static void dmac_dreq_set(void *opaque, int n, int level)
     s->dreq = deposit64(s->dreq, n, 1, !!level);
     if (old != s->dreq) {
         trace_dw_axi_dmac_dreq(n, level);
+        dmac_kick(s);
+    }
+}
+
+static void dmac_dreq_single_set(void *opaque, int n, int level)
+{
+    DWAxiDMACState *s = opaque;
+    uint64_t old = s->dreq_single;
+
+    s->dreq_single = deposit64(s->dreq_single, n, 1, !!level);
+    if (old != s->dreq_single && level) {
         dmac_kick(s);
     }
 }
@@ -1000,6 +1037,8 @@ static void dmac_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), dmac_dreq_set, DW_AXI_DMAC_DREQ,
                             DW_AXI_DMAC_MAX_HS);
+    qdev_init_gpio_in_named(DEVICE(obj), dmac_dreq_single_set,
+                            DW_AXI_DMAC_DREQ_SINGLE, DW_AXI_DMAC_MAX_HS);
 }
 
 static int dmac_post_load(void *opaque, int version_id)
@@ -1047,7 +1086,7 @@ static const VMStateDescription vmstate_dw_axi_dmac_channel = {
 
 static const VMStateDescription vmstate_dw_axi_dmac = {
     .name = TYPE_DW_AXI_DMAC,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = dmac_post_load,
     .fields = (const VMStateField[]) {
@@ -1056,6 +1095,7 @@ static const VMStateDescription vmstate_dw_axi_dmac = {
         VMSTATE_UINT64(common_intsignal_ena, DWAxiDMACState),
         VMSTATE_UINT64(common_intstatus, DWAxiDMACState),
         VMSTATE_UINT64(dreq, DWAxiDMACState),
+        VMSTATE_UINT64_V(dreq_single, DWAxiDMACState, 2),
         VMSTATE_STRUCT_ARRAY(ch, DWAxiDMACState, DW_AXI_DMAC_MAX_CHANNELS, 1,
                              vmstate_dw_axi_dmac_channel, DWAxiDMAChannel),
         VMSTATE_END_OF_LIST()
