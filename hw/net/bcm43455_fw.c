@@ -908,15 +908,26 @@ static int fw_get_var(BCM43455WlanState *s, const char *name,
         return BCME_OK;
     }
     if (!strcmp(name, "chanspecs")) {
-        uint32_t n = 13, i;
+        /* the query may carry a chanspec selecting the bandwidth */
+        bool bw40 = plen >= 2 && (lduw_le_p(params) & 0x3800) == 0x1800;
+        uint32_t n = 0, c;
 
-        if (outlen < 4 + 4 * n) {
+        if (outlen < 4 + 4 * 18) {
             return BCME_BUFTOOSHORT;
         }
-        stl_le_p(out, n);
-        for (i = 0; i < n; i++) {
-            stl_le_p(out + 4 + 4 * i, CHSPEC_2G_20(i + 1));
+        for (c = 1; c <= 13; c++) {
+            if (!bw40) {
+                stl_le_p(out + 4 + 4 * n++, CHSPEC_2G_20(c));
+                continue;
+            }
+            if (c <= 9) {           /* 40 MHz, control on lower 20 */
+                stl_le_p(out + 4 + 4 * n++, 0x1800 | (c + 2));
+            }
+            if (c >= 5) {           /* 40 MHz, control on upper 20 */
+                stl_le_p(out + 4 + 4 * n++, 0x1900 | (c - 2));
+            }
         }
+        stl_le_p(out, n);
         return BCME_OK;
     }
     if (!strcmp(name, "chanspec")) {
@@ -1306,6 +1317,15 @@ static int fw_dcmd(BCM43455WlanState *s, uint32_t cmd, bool set,
         }
         return BCME_OK;
     }
+    case WLC_GET_ASSOCLIST:
+        if (outlen < 10) {
+            return BCME_BUFTOOSHORT;
+        }
+        stl_le_p(buf, fw->assoc_ap >= 0);
+        if (fw->assoc_ap >= 0) {
+            memcpy(buf + 4, fw->aps[fw->assoc_ap].bssid, 6);
+        }
+        return BCME_OK;
     case WLC_GET_REGULATORY:
         return fw_int_result(buf, outlen, 0);
     case WLC_GET_KEY_PRIMARY:
@@ -1320,6 +1340,7 @@ static int fw_dcmd(BCM43455WlanState *s, uint32_t cmd, bool set,
     case 55: case 57:           /* roam trigger / delta */
     case 76: case 78:           /* beacon / DTIM period */
     case 185: case 187: case 258:   /* scan channel times */
+    case 121:                   /* SCB authorize */
     case 205:                   /* assoc prefer */
     case 219:                   /* fakefrag */
     case 236:                   /* key primary */
