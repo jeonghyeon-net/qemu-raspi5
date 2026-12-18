@@ -89,6 +89,13 @@ void v3d_report_ct_progress(BCM2712V3DState *s, int ct, uint32_t ca)
     qatomic_set(&CORE(V3D_CLE_CT0CA + 4 * ct), ca);
 }
 
+/* Signal progress inside a long-running list (the kernel also watches RA) */
+void v3d_report_ct_tick(BCM2712V3DState *s, int ct)
+{
+    qatomic_set(&CORE(V3D_CLE_CT0RA + 4 * ct),
+                qatomic_read(&CORE(V3D_CLE_CT0RA + 4 * ct)) + 4);
+}
+
 void v3d_report_csd_progress(BCM2712V3DState *s, uint32_t batches_left)
 {
     qatomic_set(&CORE(V3D_CSD_CURRENT_CFG4), batches_left);

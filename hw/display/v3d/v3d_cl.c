@@ -1,0 +1,857 @@
+/*
+ * Broadcom V3D 7.1 GPU: control list execution (binning and rendering)
+ *
+ * Copyright (c) 2026 raspi5b QEMU contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The binning job is not emulated literally: instead of running the
+ * coordinate shaders and writing tile lists into the tile allocation
+ * memory, the binning control list is walked to record every draw call
+ * together with a snapshot of the state that applies to it.  The record
+ * is keyed by the tile allocation address (CT0QMA), which the render
+ * control list names again in MULTICORE_RENDERING_TILE_LIST_SET_BASE.
+ * BRANCH_TO_IMPLICIT_TILE_LIST in the render list then rasterises the
+ * recorded draws clipped to the current tile, which gives the same result
+ * as replaying the per-tile lists the hardware would have built.
+ *
+ * Packet layouts are Mesa's src/broadcom/cle/v3d_packet.xml (V3D 7.1).
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "v3d_render.h"
+#include "v3d_tiling.h"
+
+#define V3D_BIN_SLOTS       8
+#define V3D_CL_MAX_PACKETS  (1u << 24)
+#define V3D_CL_STACK        8
+
+struct V3DBinCache {
+    V3DBinList list[V3D_BIN_SLOTS];
+    uint64_t seq;
+};
+
+/* Packet lengths in bytes, including the opcode; 0 = invalid */
+static const uint8_t v3d_pkt_len[256] = {
+    [0] = 1, [1] = 1, [4] = 1, [5] = 1, [6] = 1, [7] = 1, [8] = 1,
+    [9] = 1, [10] = 1, [11] = 1, [12] = 1, [13] = 1, [14] = 2,
+    [15] = 5, [16] = 5, [17] = 5, [18] = 1, [19] = 1, [20] = 9,
+    [21] = 2, [22] = 8, [23] = 3, [25] = 1, [26] = 1, [27] = 1,
+    [29] = 13, [30] = 13, [31] = 1, [32] = 10, [33] = 11, [34] = 14,
+    [36] = 10, [37] = 11, [38] = 14, [39] = 14, [43] = 9, [44] = 9,
+    [54] = 5, [55] = 5, [56] = 2, [57] = 5, [64] = 5, [65] = 5,
+    [66] = 5, [67] = 5, [71] = 2, [72] = 5, [73] = 9, [74] = 2,
+    [75] = 1, [76] = 3, [77] = 10, [80] = 6, [83] = 2, [84] = 5,
+    [86] = 9, [87] = 5, [88] = 1, [89] = 5, [91] = 5, [92] = 5,
+    [93] = 9, [96] = 4, [97] = 1, [98] = 5, [99] = 1, [100] = 5,
+    [104] = 5, [105] = 5, [106] = 9, [107] = 9, [108] = 9, [109] = 9,
+    [110] = 9, [111] = 9, [112] = 9, [119] = 2, [120] = 9, [121] = 9,
+    [122] = 9, [123] = 5, [124] = 4, [125] = 1, [126] = 2,
+};
+
+enum {
+    OP_HALT = 0, OP_NOP = 1, OP_FLUSH = 4, OP_START_TILE_BINNING = 6,
+    OP_END_OF_RENDERING = 13, OP_BRANCH = 16, OP_BRANCH_TO_SUB_LIST = 17,
+    OP_RETURN = 18, OP_START_GENERIC_TILE_LIST = 20,
+    OP_BRANCH_TO_IMPLICIT_TILE_LIST = 21, OP_SUPERTILE_COORDINATES = 23,
+    OP_CLEAR_RENDER_TARGETS = 25, OP_END_OF_LOADS = 26,
+    OP_END_OF_TILE_MARKER = 27, OP_STORE = 29, OP_LOAD = 30,
+    OP_INDEXED_PRIM_LIST = 32, OP_INDIRECT_INDEXED = 33,
+    OP_INDEXED_INSTANCED = 34, OP_VERTEX_ARRAY_PRIMS = 36,
+    OP_INDIRECT_VERTEX_ARRAY = 37, OP_VERTEX_ARRAY_INSTANCED = 38,
+    OP_VERTEX_ARRAY_SINGLE_INSTANCE = 39, OP_BASE_VERTEX_BASE_INSTANCE = 43,
+    OP_INDEX_BUFFER_SETUP = 44, OP_GL_SHADER_STATE = 64,
+    OP_GL_SHADER_STATE_TS_GS = 67, OP_TF_SPECS = 74,
+    OP_STENCIL_CFG = 80, OP_BLEND_ENABLES = 83, OP_BLEND_CFG = 84,
+    OP_BLEND_CONSTANT_COLOR = 86, OP_COLOR_WRITE_MASKS = 87,
+    OP_ZERO_ALL_CENTROID = 88, OP_CENTROID_FLAGS = 89,
+    OP_SAMPLE_STATE = 91, OP_OCCLUSION_QUERY_COUNTER = 92,
+    OP_DEPTH_BOUNDS = 93, OP_CFG_BITS = 96, OP_ZERO_ALL_FLAT = 97,
+    OP_FLAT_SHADE_FLAGS = 98, OP_ZERO_ALL_NONPERSP = 99,
+    OP_NON_PERSPECTIVE_FLAGS = 100, OP_POINT_SIZE = 104,
+    OP_LINE_WIDTH = 105, OP_DEPTH_OFFSET = 106, OP_CLIP_WINDOW = 107,
+    OP_VIEWPORT_OFFSET = 108, OP_CLIPPER_Z_MIN_MAX = 109,
+    OP_CLIPPER_XY_SCALING = 110, OP_CLIPPER_Z_SCALE_OFFSET = 111,
+    OP_CLIPPER_Z_SCALE_OFFSET_NG = 112, OP_NUMBER_OF_LAYERS = 119,
+    OP_TILE_BINNING_MODE_CFG = 120, OP_TILE_RENDERING_MODE_CFG = 121,
+    OP_SUPERTILE_CFG = 122, OP_TILE_LIST_SET_BASE = 123,
+    OP_TILE_COORDINATES = 124, OP_TILE_COORDINATES_IMPLICIT = 125,
+};
+
+/* A control list reader with sub-list calls */
+typedef struct CLReader {
+    BCM2712V3DState *s;
+    V3DMem *mem;
+    int ct;
+    uint32_t addr, end;
+    uint32_t stack[V3D_CL_STACK];
+    int sp;
+    uint32_t count;
+    uint8_t pkt[16];
+} CLReader;
+
+/* Fetch the next packet; false at the end of the list or on error */
+static bool cl_next(CLReader *r)
+{
+    uint8_t op;
+    uint32_t len;
+
+    if (r->addr == r->end && r->sp == 0) {
+        return false;
+    }
+    if (++r->count > V3D_CL_MAX_PACKETS) {
+        qemu_log_mask(LOG_GUEST_ERROR, "v3d: CL%d too long, aborting\n",
+                      r->ct);
+        return false;
+    }
+    v3d_mem_read(r->mem, r->addr, &op, 1);
+    len = v3d_pkt_len[op];
+    if (!len) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "v3d: CL%d unknown packet %u at 0x%08x\n",
+                      r->ct, op, r->addr);
+        return false;
+    }
+    memset(r->pkt, 0, sizeof(r->pkt));
+    v3d_mem_read(r->mem, r->addr, r->pkt, len);
+    v3d_dbg(r->s, V3D_DBG_CL, "CL%d %08x: op %u\n", r->ct, r->addr, op);
+    r->addr += len;
+    if ((r->count & 0xfff) == 0) {
+        v3d_report_ct_progress(r->s, r->ct, r->addr);
+    }
+    return true;
+}
+
+/* Control flow packets common to all lists; true if handled */
+static bool cl_flow(CLReader *r)
+{
+    uint32_t target = ldl_le_p(r->pkt + 1);
+
+    switch (r->pkt[0]) {
+    case OP_BRANCH:
+        r->addr = target;
+        return true;
+    case OP_BRANCH_TO_SUB_LIST:
+        if (r->sp >= V3D_CL_STACK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "v3d: CL sub-list overflow\n");
+            return true;
+        }
+        r->stack[r->sp++] = r->addr;
+        r->addr = target;
+        return true;
+    case OP_RETURN:
+        if (r->sp > 0) {
+            r->addr = r->stack[--r->sp];
+        }
+        return true;
+    case OP_NOP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Binning */
+
+static V3DBinCache *bin_cache(BCM2712V3DState *s)
+{
+    if (!s->bins) {
+        s->bins = g_new0(V3DBinCache, 1);
+    }
+    return s->bins;
+}
+
+static V3DBinList *bin_new(BCM2712V3DState *s, uint32_t key)
+{
+    V3DBinCache *c = bin_cache(s);
+    V3DBinList *victim = NULL;
+
+    for (int i = 0; i < V3D_BIN_SLOTS; i++) {
+        V3DBinList *b = &c->list[i];
+        if (b->valid && b->key == key) {
+            victim = b;
+            break;
+        }
+        if (!victim || !b->valid || (victim->valid && b->seq < victim->seq)) {
+            victim = b;
+        }
+    }
+    if (!victim->draws) {
+        victim->draws = g_array_new(false, false, sizeof(V3DDraw));
+    }
+    g_array_set_size(victim->draws, 0);
+    victim->key = key;
+    victim->valid = true;
+    victim->width = victim->height = 0;
+    victim->layers = 1;
+    victim->seq = ++c->seq;
+    return victim;
+}
+
+V3DBinList *v3d_bin_lookup(BCM2712V3DState *s, uint32_t key)
+{
+    V3DBinCache *c = bin_cache(s);
+
+    for (int i = 0; i < V3D_BIN_SLOTS; i++) {
+        if (c->list[i].valid && c->list[i].key == key) {
+            return &c->list[i];
+        }
+    }
+    return NULL;
+}
+
+static void apply_flag_packet(uint32_t *bits, const uint8_t *p)
+{
+    unsigned group = p[1] & 0xf;
+    unsigned lower = (p[1] >> 4) & 3;
+    unsigned higher = (p[1] >> 6) & 3;
+    uint32_t flags = p[2] | p[3] << 8 | p[4] << 16;
+
+    for (unsigned i = 0; i < V3D_MAX_VARYINGS; i++) {
+        unsigned g = i / 24;
+        bool set;
+        if (g == group) {
+            set = flags & (1u << (i % 24));
+        } else {
+            unsigned act = g < group ? lower : higher;
+            if (act == 0) {
+                continue;
+            }
+            set = act == 2;
+        }
+        if (set) {
+            bits[i / 32] |= 1u << (i % 32);
+        } else {
+            bits[i / 32] &= ~(1u << (i % 32));
+        }
+    }
+}
+
+static void draw_state_init(V3DDrawState *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->color_mask = 0;
+    st->point_size = 1.0f;
+    st->line_width = 1.0f;
+    st->sample_mask = 0xf;
+    st->zmax = 1.0f;
+    st->vp_zscale = 1.0f;
+    for (int i = 0; i < 2; i++) {
+        st->stencil[i].func = 7;
+        st->stencil[i].sfail = st->stencil[i].zfail = st->stencil[i].pass = 1;
+        st->stencil[i].mask = st->stencil[i].wmask = 0xff;
+    }
+}
+
+static void bin_state(V3DDrawState *st, const uint8_t *p)
+{
+    switch (p[0]) {
+    case OP_STENCIL_CFG: {
+        struct V3D71_STENCIL_CFG v;
+        V3D71_STENCIL_CFG_unpack(p, &v);
+        for (int i = 0; i < 2; i++) {
+            if (i == 0 ? !v.front_config : !v.back_config) {
+                continue;
+            }
+            st->stencil[i].func = v.stencil_test_function;
+            st->stencil[i].sfail = v.stencil_test_fail_op;
+            st->stencil[i].zfail = v.depth_test_fail_op;
+            st->stencil[i].pass = v.stencil_pass_op;
+            st->stencil[i].ref = v.stencil_ref_value;
+            st->stencil[i].mask = v.stencil_test_mask;
+            st->stencil[i].wmask = v.stencil_write_mask;
+        }
+        break;
+    }
+    case OP_BLEND_ENABLES:
+        st->blend_enables = p[1];
+        break;
+    case OP_BLEND_CFG: {
+        struct V3D71_BLEND_CFG v;
+        V3D71_BLEND_CFG_unpack(p, &v);
+        for (int rt = 0; rt < V3D_MAX_RT; rt++) {
+            if (v.render_target_mask & (1u << rt)) {
+                V3DBlendCfg *b = &st->blend[rt];
+                b->cmode = v.color_blend_mode;
+                b->csrc = v.color_blend_src_factor;
+                b->cdst = v.color_blend_dst_factor;
+                b->amode = v.alpha_blend_mode;
+                b->asrc = v.alpha_blend_src_factor;
+                b->adst = v.alpha_blend_dst_factor;
+            }
+        }
+        break;
+    }
+    case OP_BLEND_CONSTANT_COLOR:
+        for (int i = 0; i < 4; i++) {
+            st->blend_color[i] = v3d_f16_to_f32(lduw_le_p(p + 1 + i * 2));
+        }
+        break;
+    case OP_COLOR_WRITE_MASKS:
+        st->color_mask = ldl_le_p(p + 1);
+        break;
+    case OP_ZERO_ALL_CENTROID:
+        memset(st->centroid, 0, sizeof(st->centroid));
+        break;
+    case OP_CENTROID_FLAGS:
+        apply_flag_packet(st->centroid, p);
+        break;
+    case OP_ZERO_ALL_FLAT:
+        memset(st->flat, 0, sizeof(st->flat));
+        break;
+    case OP_FLAT_SHADE_FLAGS:
+        apply_flag_packet(st->flat, p);
+        break;
+    case OP_ZERO_ALL_NONPERSP:
+        memset(st->noperspective, 0, sizeof(st->noperspective));
+        break;
+    case OP_NON_PERSPECTIVE_FLAGS:
+        apply_flag_packet(st->noperspective, p);
+        break;
+    case OP_SAMPLE_STATE:
+        st->sample_mask = p[1] & 0xf;
+        break;
+    case OP_OCCLUSION_QUERY_COUNTER:
+        st->occlusion_addr = ldl_le_p(p + 1);
+        break;
+    case OP_DEPTH_BOUNDS:
+        st->depth_bounds[0] = v3d_uif(ldl_le_p(p + 1));
+        st->depth_bounds[1] = v3d_uif(ldl_le_p(p + 5));
+        break;
+    case OP_CFG_BITS:
+        st->cfg = ldl_le_p(p);
+        break;
+    case OP_POINT_SIZE:
+        st->point_size = v3d_uif(ldl_le_p(p + 1));
+        break;
+    case OP_LINE_WIDTH:
+        st->line_width = v3d_uif(ldl_le_p(p + 1));
+        break;
+    case OP_DEPTH_OFFSET: {
+        struct V3D71_DEPTH_OFFSET v;
+        V3D71_DEPTH_OFFSET_unpack(p, &v);
+        st->depth_offset_factor = v.depth_offset_factor;
+        st->depth_offset_units = v.depth_offset_units;
+        st->depth_offset_limit = v.limit;
+        break;
+    }
+    case OP_CLIP_WINDOW: {
+        struct V3D71_CLIP_WINDOW v;
+        V3D71_CLIP_WINDOW_unpack(p, &v);
+        st->clip_x = v.clip_window_left_pixel_coordinate;
+        st->clip_y = v.clip_window_bottom_pixel_coordinate;
+        st->clip_w = v.clip_window_width_in_pixels;
+        st->clip_h = v.clip_window_height_in_pixels;
+        st->clip_set = true;
+        break;
+    }
+    case OP_VIEWPORT_OFFSET: {
+        struct V3D71_VIEWPORT_OFFSET v;
+        V3D71_VIEWPORT_OFFSET_unpack(p, &v);
+        st->vp_x = v.coarse_x * 64.0f + v.fine_x;
+        st->vp_y = v.coarse_y * 64.0f + v.fine_y;
+        break;
+    }
+    case OP_CLIPPER_Z_MIN_MAX:
+        st->zmin = v3d_uif(ldl_le_p(p + 1));
+        st->zmax = v3d_uif(ldl_le_p(p + 5));
+        break;
+    case OP_CLIPPER_XY_SCALING:
+        st->vp_half_w = v3d_uif(ldl_le_p(p + 1));
+        st->vp_half_h = v3d_uif(ldl_le_p(p + 5));
+        break;
+    case OP_CLIPPER_Z_SCALE_OFFSET:
+    case OP_CLIPPER_Z_SCALE_OFFSET_NG:
+        st->vp_zscale = v3d_uif(ldl_le_p(p + 1));
+        st->vp_zoff = v3d_uif(ldl_le_p(p + 5));
+        break;
+    case OP_BASE_VERTEX_BASE_INSTANCE:
+        st->base_vertex = (int32_t)ldl_le_p(p + 1);
+        st->base_instance = ldl_le_p(p + 5);
+        break;
+    case OP_INDEX_BUFFER_SETUP:
+        st->index_addr = ldl_le_p(p + 1);
+        st->index_size = ldl_le_p(p + 5);
+        break;
+    default:
+        break;
+    }
+}
+
+static void bin_add_draw(CLReader *r, V3DBinList *bl, V3DDrawState *st,
+                         uint8_t mode, bool indexed, bool restart,
+                         uint8_t index_type, uint32_t count, uint32_t first,
+                         uint32_t instances, uint32_t iid0)
+{
+    V3DDraw d;
+
+    if (!st->shader_rec || !count || !instances) {
+        return;
+    }
+    memset(&d, 0, sizeof(d));
+    d.st = *st;
+    v3d_mem_read(r->mem, st->shader_rec, d.rec,
+                 V3D_SHADER_REC_LEN +
+                 MIN(st->num_attrs, V3D_MAX_ATTRS) * V3D_ATTR_REC_LEN);
+    d.mode = mode & 0xf;
+    d.indexed = indexed;
+    d.restart = restart;
+    d.index_size = index_type == 0 ? 1 : index_type == 1 ? 2 : 4;
+    d.count = count;
+    d.first = first;
+    d.instances = instances;
+    d.first_instance_id = iid0;
+    g_array_append_val(bl->draws, d);
+    v3d_dbg(r->s, V3D_DBG_CL, "draw mode %u count %u first %u inst %u%s\n",
+            d.mode, count, first, instances, indexed ? " indexed" : "");
+}
+
+void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
+{
+    V3DMem mem;
+    CLReader r = { .s = s, .mem = &mem, .ct = 0 };
+    V3DBinList *bl;
+    V3DDrawState *st = g_new(V3DDrawState, 1);
+
+    v3d_mem_init(&mem, s, job);
+    r.addr = job->r[0];
+    r.end = job->r[1];
+    bl = bin_new(s, job->r[2]);
+    draw_state_init(st);
+
+    v3d_dbg(s, V3D_DBG_JOBS, "bin %08x..%08x qma %08x\n", r.addr, r.end,
+            job->r[2]);
+
+    while (cl_next(&r)) {
+        const uint8_t *p = r.pkt;
+
+        if (cl_flow(&r)) {
+            continue;
+        }
+        if (v3d_job_aborted(s, job)) {
+            break;
+        }
+        switch (p[0]) {
+        case OP_HALT:
+            goto out;
+        case OP_TILE_BINNING_MODE_CFG: {
+            struct V3D71_TILE_BINNING_MODE_CFG v;
+            V3D71_TILE_BINNING_MODE_CFG_unpack(p, &v);
+            bl->width = v.width_in_pixels;
+            bl->height = v.height_in_pixels;
+            break;
+        }
+        case OP_NUMBER_OF_LAYERS:
+            bl->layers = p[1] + 1;
+            break;
+        case OP_GL_SHADER_STATE:
+        case OP_GL_SHADER_STATE + 1:
+        case OP_GL_SHADER_STATE + 2:
+        case OP_GL_SHADER_STATE_TS_GS: {
+            struct V3D71_GL_SHADER_STATE v;
+            V3D71_GL_SHADER_STATE_unpack(p, &v);
+            if (p[0] != OP_GL_SHADER_STATE) {
+                qemu_log_mask(LOG_UNIMP,
+                              "v3d: geometry/tessellation shaders not "
+                              "supported\n");
+                st->shader_rec = 0;
+                break;
+            }
+            st->shader_rec = v.address;
+            st->num_attrs = v.number_of_attribute_arrays;
+            break;
+        }
+        case OP_VERTEX_ARRAY_PRIMS: {
+            struct V3D71_VERTEX_ARRAY_PRIMS v;
+            V3D71_VERTEX_ARRAY_PRIMS_unpack(p, &v);
+            bin_add_draw(&r, bl, st, v.mode, false, false, 0, v.length,
+                         v.index_of_first_vertex, 1, 0);
+            break;
+        }
+        case OP_VERTEX_ARRAY_INSTANCED: {
+            struct V3D71_VERTEX_ARRAY_INSTANCED_PRIMS v;
+            V3D71_VERTEX_ARRAY_INSTANCED_PRIMS_unpack(p, &v);
+            bin_add_draw(&r, bl, st, v.mode, false, false, 0,
+                         v.instance_length, v.index_of_first_vertex,
+                         v.number_of_instances, 0);
+            break;
+        }
+        case OP_VERTEX_ARRAY_SINGLE_INSTANCE: {
+            struct V3D71_VERTEX_ARRAY_SINGLE_INSTANCE_PRIMS v;
+            V3D71_VERTEX_ARRAY_SINGLE_INSTANCE_PRIMS_unpack(p, &v);
+            bin_add_draw(&r, bl, st, v.mode, false, false, 0,
+                         v.instance_length, v.index_of_first_vertex,
+                         1, v.instance_id);
+            break;
+        }
+        case OP_INDEXED_PRIM_LIST: {
+            struct V3D71_INDEXED_PRIM_LIST v;
+            V3D71_INDEXED_PRIM_LIST_unpack(p, &v);
+            bin_add_draw(&r, bl, st, v.mode, true,
+                         v.enable_primitive_restarts, v.index_type,
+                         v.length, v.index_offset, 1, 0);
+            break;
+        }
+        case OP_INDEXED_INSTANCED: {
+            struct V3D71_INDEXED_INSTANCED_PRIM_LIST v;
+            V3D71_INDEXED_INSTANCED_PRIM_LIST_unpack(p, &v);
+            bin_add_draw(&r, bl, st, v.mode, true,
+                         v.enable_primitive_restarts, v.index_type,
+                         v.instance_length, v.index_offset,
+                         v.number_of_instances, 0);
+            break;
+        }
+        case OP_INDIRECT_VERTEX_ARRAY: {
+            struct V3D71_INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS v;
+            V3D71_INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS_unpack(p, &v);
+            uint32_t stride = v.stride_in_multiples_of_4_bytes * 4;
+            for (uint32_t i = 0;
+                 i < v.number_of_draw_indirect_array_records; i++) {
+                uint32_t rec[4];
+                v3d_mem_read(&mem, v.address + i * stride, rec, 16);
+                V3DDrawState tmp = *st;
+                tmp.base_instance = le32_to_cpu(rec[3]);
+                bin_add_draw(&r, bl, &tmp, v.mode, false, false, 0,
+                             le32_to_cpu(rec[0]), le32_to_cpu(rec[2]),
+                             le32_to_cpu(rec[1]), 0);
+            }
+            break;
+        }
+        case OP_INDIRECT_INDEXED: {
+            struct V3D71_INDIRECT_INDEXED_INSTANCED_PRIM_LIST v;
+            V3D71_INDIRECT_INDEXED_INSTANCED_PRIM_LIST_unpack(p, &v);
+            uint32_t stride = v.stride_in_multiples_of_4_bytes * 4;
+            uint32_t isz = v.index_type == 0 ? 1 : v.index_type == 1 ? 2 : 4;
+            for (uint32_t i = 0;
+                 i < v.number_of_draw_indirect_indexed_records; i++) {
+                uint32_t rec[5];
+                v3d_mem_read(&mem, v.address + i * stride, rec, 20);
+                V3DDrawState tmp = *st;
+                tmp.base_vertex = (int32_t)le32_to_cpu(rec[3]);
+                tmp.base_instance = le32_to_cpu(rec[4]);
+                bin_add_draw(&r, bl, &tmp, v.mode, true,
+                             v.enable_primitive_restarts, v.index_type,
+                             le32_to_cpu(rec[0]), le32_to_cpu(rec[2]) * isz,
+                             le32_to_cpu(rec[1]), 0);
+            }
+            break;
+        }
+        case OP_TF_SPECS:
+            if (p[1] & 0x80) {
+                qemu_log_mask(LOG_UNIMP,
+                              "v3d: transform feedback not supported\n");
+            }
+            break;
+        default:
+            bin_state(st, p);
+            break;
+        }
+    }
+out:
+    v3d_dbg(s, V3D_DBG_JOBS, "bin done: %u draws\n", bl->draws->len);
+    g_free(st);
+    v3d_mem_finish(&mem);
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering */
+
+typedef struct RenderCtx {
+    BCM2712V3DState *s;
+    V3DJob *job;
+    V3DMem *mem;
+    V3DFrame f;
+    V3DTile *tile;
+    bool cfg_done;
+    uint32_t log2_tw, log2_th;
+    uint32_t st_w, st_h;        /* supertile size in tiles */
+    uint32_t frame_tw, frame_th;
+    uint32_t gtl_start, gtl_end;
+    V3DBinList *bin;
+    V3DRender *render;
+    bool layer0;
+    int tx, ty;
+} RenderCtx;
+
+static void render_finish_cfg(RenderCtx *c)
+{
+    if (c->cfg_done) {
+        return;
+    }
+    c->cfg_done = true;
+    for (unsigned i = 0; i < V3D_MAX_RT; i++) {
+        if (c->f.rt[i].used) {
+            v3d_tlb_rt_setup(&c->f.rt[i]);
+        }
+    }
+}
+
+static void render_cfg(RenderCtx *c, const uint8_t *p)
+{
+    unsigned sub = p[1] & 7;
+
+    c->cfg_done = false;
+    switch (sub) {
+    case 0: {
+        struct V3D71_TILE_RENDERING_MODE_CFG_COMMON v;
+        V3D71_TILE_RENDERING_MODE_CFG_COMMON_unpack(p, &v);
+        c->f.width = v.image_width_pixels;
+        c->f.height = v.image_height_pixels;
+        c->f.num_rts = v.number_of_render_targets;
+        c->f.tile_w = 8u << v.log2_tile_width;
+        c->f.tile_h = 8u << v.log2_tile_height;
+        if (c->f.tile_w > V3D_MAX_TILE_DIM) {
+            c->f.tile_w = V3D_MAX_TILE_DIM;
+        }
+        if (c->f.tile_h > V3D_MAX_TILE_DIM) {
+            c->f.tile_h = V3D_MAX_TILE_DIM;
+        }
+        c->f.depth_type = v.internal_depth_type;
+        c->f.early_ds_clear = v.early_depth_stencil_clear;
+        c->f.msaa = v.multisample_mode_4x;
+        if (c->f.msaa) {
+            qemu_log_mask(LOG_UNIMP, "v3d: 4x MSAA rendered single-sampled\n");
+        }
+        break;
+    }
+    case 1: {
+        struct V3D71_TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES v;
+        V3D71_TILE_RENDERING_MODE_CFG_ZS_CLEAR_VALUES_unpack(p, &v);
+        c->f.z_clear = v.z_clear_value;
+        c->f.s_clear = v.stencil_clear_value;
+        break;
+    }
+    case 2: {
+        struct V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1 v;
+        V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART1_unpack(p, &v);
+        V3DRTConfig *rt = &c->f.rt[v.render_target_number];
+        rt->used = true;
+        rt->type = v.internal_type_and_clamping;
+        rt->bpp = v.internal_bpp;
+        memset(rt->clear_raw, 0, sizeof(rt->clear_raw));
+        rt->clear_raw[0] = v.clear_color_low_bits;
+        break;
+    }
+    case 3: {
+        struct V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART2 v;
+        V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART2_unpack(p, &v);
+        V3DRTConfig *rt = &c->f.rt[v.render_target_number];
+        rt->clear_raw[1] = v.clear_color_mid_bits;
+        rt->clear_raw[2] = (rt->clear_raw[2] & ~0xffu) |
+                           (uint32_t)(v.clear_color_mid_bits >> 32);
+        break;
+    }
+    case 4: {
+        struct V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART3 v;
+        V3D71_TILE_RENDERING_MODE_CFG_RENDER_TARGET_PART3_unpack(p, &v);
+        V3DRTConfig *rt = &c->f.rt[v.render_target_number];
+        uint64_t top = v.clear_color_top_bits;
+        rt->clear_raw[2] = (rt->clear_raw[2] & 0xffu) |
+                           (uint32_t)(top << 8);
+        rt->clear_raw[3] = (uint32_t)(top >> 24);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void tile_begin(RenderCtx *c, int tx, int ty)
+{
+    c->tx = tx;
+    c->ty = ty;
+    c->tile->x0 = tx * c->f.tile_w;
+    c->tile->y0 = ty * c->f.tile_h;
+    if (c->f.early_ds_clear) {
+        v3d_tlb_clear(c->tile, &c->f, false, true);
+    }
+}
+
+/* Packets valid inside a tile (explicit or generic tile list) */
+static bool tile_packet(RenderCtx *c, const uint8_t *p)
+{
+    switch (p[0]) {
+    case OP_TILE_COORDINATES: {
+        struct V3D71_TILE_COORDINATES v;
+        V3D71_TILE_COORDINATES_unpack(p, &v);
+        render_finish_cfg(c);
+        tile_begin(c, v.tile_column_number, v.tile_row_number);
+        return true;
+    }
+    case OP_TILE_COORDINATES_IMPLICIT:
+        render_finish_cfg(c);
+        tile_begin(c, c->tx, c->ty);
+        return true;
+    case OP_LOAD:
+        render_finish_cfg(c);
+        v3d_tlb_load(c->mem, c->tile, &c->f, p);
+        return true;
+    case OP_STORE:
+        render_finish_cfg(c);
+        v3d_tlb_store(c->mem, c->tile, &c->f, p);
+        return true;
+    case OP_CLEAR_RENDER_TARGETS:
+        render_finish_cfg(c);
+        v3d_tlb_clear(c->tile, &c->f, true, true);
+        return true;
+    case OP_BRANCH_TO_IMPLICIT_TILE_LIST:
+        render_finish_cfg(c);
+        if (c->bin && c->layer0 && c->bin->draws->len) {
+            if (!c->render) {
+                c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile,
+                                           c->bin);
+            }
+            v3d_render_tile(c->render, c->tx, c->ty);
+        }
+        return true;
+    case OP_END_OF_LOADS:
+    case OP_END_OF_TILE_MARKER:
+    case 56:    /* PRIM_LIST_FORMAT */
+    case 54:    /* SET_INSTANCEID */
+    case 55:    /* SET_PRIMITIVEID */
+    case 19:    /* FLUSH_VCD_CACHE */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void run_generic_tile_list(RenderCtx *c, int tx, int ty)
+{
+    CLReader r = { .s = c->s, .mem = c->mem, .ct = 1 };
+
+    if (!c->gtl_start) {
+        return;
+    }
+    r.addr = c->gtl_start;
+    r.end = c->gtl_end;
+    c->tx = tx;
+    c->ty = ty;
+    while (cl_next(&r)) {
+        if (r.pkt[0] == OP_RETURN && r.sp == 0) {
+            break;
+        }
+        if (cl_flow(&r)) {
+            continue;
+        }
+        if (!tile_packet(c, r.pkt)) {
+            qemu_log_mask(LOG_UNIMP, "v3d: tile list packet %u ignored\n",
+                          r.pkt[0]);
+        }
+    }
+}
+
+void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
+{
+    V3DMem mem;
+    RenderCtx *c = g_new0(RenderCtx, 1);
+    CLReader r = { .s = s, .mem = &mem, .ct = 1 };
+    V3DBinList *used_bin = NULL;
+
+    v3d_mem_init(&mem, s, job);
+    c->s = s;
+    c->job = job;
+    c->mem = &mem;
+    c->tile = g_new0(V3DTile, 1);
+    c->f.tile_w = c->f.tile_h = 64;
+    c->st_w = c->st_h = 1;
+    r.addr = job->r[0];
+    r.end = job->r[1];
+
+    v3d_dbg(s, V3D_DBG_JOBS, "render %08x..%08x\n", r.addr, r.end);
+
+    while (cl_next(&r)) {
+        const uint8_t *p = r.pkt;
+
+        if (cl_flow(&r)) {
+            continue;
+        }
+        if (v3d_job_aborted(s, job)) {
+            break;
+        }
+        if (tile_packet(c, p)) {
+            continue;
+        }
+        switch (p[0]) {
+        case OP_HALT:
+        case OP_END_OF_RENDERING:
+            goto out;
+        case OP_TILE_RENDERING_MODE_CFG:
+            render_cfg(c, p);
+            break;
+        case OP_TILE_LIST_SET_BASE: {
+            struct V3D71_MULTICORE_RENDERING_TILE_LIST_SET_BASE v;
+            V3D71_MULTICORE_RENDERING_TILE_LIST_SET_BASE_unpack(p, &v);
+            V3DBinList *b = v3d_bin_lookup(s, v.address);
+            if (b) {
+                if (c->bin != b && c->render) {
+                    v3d_render_free(c->render);
+                    c->render = NULL;
+                }
+                c->bin = b;
+                c->layer0 = true;
+                used_bin = b;
+            } else if (used_bin) {
+                /* a further layer of the same frame: nothing binned */
+                c->layer0 = false;
+            } else {
+                c->bin = NULL;
+            }
+            break;
+        }
+        case OP_SUPERTILE_CFG: {
+            struct V3D71_MULTICORE_RENDERING_SUPERTILE_CFG v;
+            V3D71_MULTICORE_RENDERING_SUPERTILE_CFG_unpack(p, &v);
+            c->st_w = v.supertile_width_in_tiles;
+            c->st_h = v.supertile_height_in_tiles;
+            c->frame_tw = v.total_frame_width_in_tiles;
+            c->frame_th = v.total_frame_height_in_tiles;
+            break;
+        }
+        case OP_START_GENERIC_TILE_LIST: {
+            struct V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST v;
+            V3D71_START_ADDRESS_OF_GENERIC_TILE_LIST_unpack(p, &v);
+            c->gtl_start = v.start;
+            c->gtl_end = v.end;
+            break;
+        }
+        case OP_SUPERTILE_COORDINATES: {
+            unsigned sx = p[1], sy = p[2];
+            render_finish_cfg(c);
+            for (unsigned y = 0; y < c->st_h; y++) {
+                for (unsigned x = 0; x < c->st_w; x++) {
+                    unsigned tx = sx * c->st_w + x, ty = sy * c->st_h + y;
+                    if ((c->frame_tw && tx >= c->frame_tw) ||
+                        (c->frame_th && ty >= c->frame_th)) {
+                        continue;
+                    }
+                    run_generic_tile_list(c, tx, ty);
+                    v3d_report_ct_tick(s, 1);
+                }
+            }
+            break;
+        }
+        case 126:   /* TILE_LIST_INITIAL_BLOCK_SIZE */
+        case 4:     /* FLUSH */
+        case 7:     /* INCREMENT_SEMAPHORE */
+        case 8:     /* WAIT_ON_SEMAPHORE */
+        case 119:   /* NUMBER_OF_LAYERS */
+            break;
+        default:
+            qemu_log_mask(LOG_UNIMP, "v3d: RCL packet %u ignored\n", p[0]);
+            break;
+        }
+    }
+out:
+    if (c->render) {
+        v3d_render_free(c->render);
+    }
+    if (used_bin) {
+        used_bin->valid = false;
+    }
+    g_free(c->tile);
+    g_free(c);
+    v3d_mem_finish(&mem);
+}

@@ -215,6 +215,7 @@ static inline void v3d_st32(V3DMem *m, uint32_t va, uint32_t v)
 
 /* Progress reporting for the kernel's hang detection (thread-safe) */
 void v3d_report_ct_progress(BCM2712V3DState *s, int ct, uint32_t ca);
+void v3d_report_ct_tick(BCM2712V3DState *s, int ct);
 void v3d_report_csd_progress(BCM2712V3DState *s, uint32_t batches_left);
 bool v3d_job_aborted(BCM2712V3DState *s, const V3DJob *job);
 

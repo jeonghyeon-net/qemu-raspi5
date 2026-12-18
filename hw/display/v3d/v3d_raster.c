@@ -1,0 +1,1450 @@
+/*
+ * Broadcom V3D 7.1 GPU: vertex processing, clipping, rasterisation and
+ * fragment shading
+ *
+ * Copyright (c) 2026 raspi5b QEMU contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Vertex shaders are run once per render job and draw.  Their VPM output
+ * for the rendering (non-coordinate) shader is, per Mesa's
+ * v3d_nir_lower_io.c: Xs, Ys (screen position relative to the viewport
+ * centre in 1/64 pixel, integers), Zs (window z), 1/Wc, the point size
+ * when "point size in shaded vertex data" is set, then the varyings in
+ * fragment shader input order.  Coordinate shaders write the clip-space
+ * position Xc Yc Zc Wc first; they are only run when a primitive crosses
+ * w = 0 and its clip coordinates cannot be recovered from the
+ * rendering shader output.
+ *
+ * Fragments are shaded 16 at a time (a 4x4 block made of four 2x2 quads,
+ * lane = quad * 4 + y * 2 + x).  The thread payload is rf1 = W (centroid),
+ * rf2 = Z and rf3 = W, as Mesa's nir_to_vir.c expects for V3D 7.x.
+ * ldvary returns vary such that the shader computes vary * W + C.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "v3d_render.h"
+#include "v3d_tiling.h"
+#include <math.h>
+
+#define VS_BUDGET       (1ull << 24)
+#define FS_BUDGET       (1ull << 22)
+#define VPM_ROWS        256
+#define GUARDBAND_PX    16384.0f
+
+typedef struct RVert {
+    float x, y;                 /* pixels */
+    float z;                    /* window z */
+    float invw;
+    float psize;
+} RVert;
+
+typedef struct RPrim {
+    uint32_t v[3];
+    uint32_t prov;              /* vertex holding flat values */
+    uint32_t prim_id;
+    uint8_t nv;
+    bool back;
+    uint16_t tx0, ty0, tx1, ty1;
+} RPrim;
+
+typedef struct RDraw {
+    const V3DDraw *d;
+    struct V3D71_GL_SHADER_STATE_RECORD rec;
+    struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD attr[V3D_MAX_ATTRS];
+    unsigned nattr;
+    unsigned nvary;             /* varyings per vertex */
+    unsigned vary_row;          /* first varying row in the VS output */
+    GArray *verts;              /* RVert */
+    GArray *vary;               /* uint32_t, nvary per vertex */
+    GArray *prims;              /* RPrim */
+    uint64_t samples_passed;
+    bool prepared;
+} RDraw;
+
+struct V3DRender {
+    BCM2712V3DState *s;
+    V3DMem *mem;
+    V3DFrame *f;
+    V3DTile *t;
+    V3DBinList *bin;
+    RDraw *draws;
+    unsigned ndraws;
+    uint64_t fs_batches;
+    uint32_t (*vpm_in)[V3D_LANES];
+    uint32_t (*vpm_out)[V3D_LANES];
+};
+
+/* ------------------------------------------------------------------ */
+/* Vertex fetch and shading */
+
+static float attr_norm(int64_t v, unsigned bits, bool is_signed)
+{
+    if (is_signed) {
+        float f = (float)v / (float)((1ull << (bits - 1)) - 1);
+        return f < -1.0f ? -1.0f : f;
+    }
+    return (float)v / (float)((1ull << bits) - 1);
+}
+
+static void fetch_attr(V3DMem *mem,
+                       const struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD *a,
+                       uint32_t index, uint32_t out[4])
+{
+    unsigned n = a->vec_size ? a->vec_size : 4;
+    uint32_t addr = a->address + index * a->stride;
+    bool as_int = a->read_as_int_uint;
+    uint8_t buf[16];
+
+    out[0] = out[1] = out[2] = 0;
+    out[3] = as_int ? 1 : v3d_fui(1.0f);
+
+    switch (a->type) {
+    case 1:     /* half float */
+        v3d_mem_read(mem, addr, buf, n * 2);
+        for (unsigned i = 0; i < n; i++) {
+            out[i] = v3d_fui(v3d_f16_to_f32(lduw_le_p(buf + i * 2)));
+        }
+        break;
+    case 2:     /* float */
+        v3d_mem_read(mem, addr, buf, n * 4);
+        for (unsigned i = 0; i < n; i++) {
+            out[i] = ldl_le_p(buf + i * 4);
+        }
+        break;
+    case 3:     /* 16.16 fixed */
+        v3d_mem_read(mem, addr, buf, n * 4);
+        for (unsigned i = 0; i < n; i++) {
+            out[i] = v3d_fui((int32_t)ldl_le_p(buf + i * 4) / 65536.0f);
+        }
+        break;
+    case 4:     /* byte */
+    case 5:     /* short */
+    case 6: {   /* int */
+        unsigned sz = a->type == 4 ? 1 : a->type == 5 ? 2 : 4;
+        unsigned bits = sz * 8;
+        v3d_mem_read(mem, addr, buf, n * sz);
+        for (unsigned i = 0; i < n; i++) {
+            uint32_t raw = sz == 1 ? buf[i] : sz == 2 ?
+                           lduw_le_p(buf + i * 2) : ldl_le_p(buf + i * 4);
+            int64_t v = a->signed_int_type ? (int64_t)sextract32(raw, 0, bits)
+                                           : (int64_t)raw;
+            if (as_int) {
+                out[i] = (uint32_t)v;
+            } else if (a->normalized_int_type) {
+                out[i] = v3d_fui(attr_norm(v, bits, a->signed_int_type));
+            } else {
+                out[i] = v3d_fui((float)v);
+            }
+        }
+        break;
+    }
+    case 7: {   /* 2_10_10_10 */
+        uint32_t w;
+        static const unsigned sh[4] = { 0, 10, 20, 30 };
+        static const unsigned bw[4] = { 10, 10, 10, 2 };
+        v3d_mem_read(mem, addr, &w, 4);
+        w = le32_to_cpu(w);
+        for (unsigned i = 0; i < 4; i++) {
+            uint32_t raw = extract32(w, sh[i], bw[i]);
+            int64_t v = a->signed_int_type ?
+                        (int64_t)sextract32(raw, 0, bw[i]) : (int64_t)raw;
+            if (as_int) {
+                out[i] = (uint32_t)v;
+            } else if (a->normalized_int_type) {
+                out[i] = v3d_fui(attr_norm(v, bw[i], a->signed_int_type));
+            } else {
+                out[i] = v3d_fui((float)v);
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/*
+ * Run the vertex (or coordinate) shader of a draw over n vertices.
+ * out receives out_rows values per vertex.
+ */
+static void shade_vertices(V3DRender *r, RDraw *rd, bool coord,
+                           const uint32_t *vidx, uint32_t n, uint32_t iid,
+                           unsigned out_rows, uint32_t *out)
+{
+    const struct V3D71_GL_SHADER_STATE_RECORD *rec = &rd->rec;
+    const V3DDrawState *st = &rd->d->st;
+    V3DQPU *q = g_new(V3DQPU, 1);
+    bool rd_iid = coord ? rec->instance_id_read_by_coordinate_shader
+                        : rec->instance_id_read_by_vertex_shader;
+    bool rd_biid = coord ? rec->base_instance_id_read_by_coordinate_shader
+                         : rec->base_instance_id_read_by_vertex_shader;
+    bool rd_vid = coord ? rec->vertex_id_read_by_coordinate_shader
+                        : rec->vertex_id_read_by_vertex_shader;
+    uint32_t pc = coord ? rec->coordinate_shader_code_address
+                        : rec->vertex_shader_code_address;
+    uint32_t unif = coord ? rec->coordinate_shader_uniforms_address
+                          : rec->vertex_shader_uniforms_address;
+    bool single_seg = coord ?
+        rec->coordinate_shader_start_in_final_thread_section :
+        rec->vertex_shader_start_in_final_thread_section;
+
+    for (uint32_t base = 0; base < n; base += V3D_LANES) {
+        unsigned cnt = MIN(V3D_LANES, n - base);
+        unsigned row = 0;
+
+        memset(r->vpm_in, 0, sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+        for (unsigned l = 0; l < cnt; l++) {
+            uint32_t vi = vidx[base + l];
+            unsigned rr = 0;
+            if (rd_iid) {
+                r->vpm_in[rr++][l] = iid;
+            }
+            if (rd_biid) {
+                r->vpm_in[rr++][l] = st->base_instance;
+            }
+            if (rd_vid) {
+                r->vpm_in[rr++][l] = vi;
+            }
+            for (unsigned a = 0; a < rd->nattr; a++) {
+                const struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD *ar =
+                    &rd->attr[a];
+                unsigned nv = coord ?
+                    ar->number_of_values_read_by_coordinate_shader :
+                    ar->number_of_values_read_by_vertex_shader;
+                uint32_t idx, v[4];
+                if (!nv) {
+                    continue;
+                }
+                if (ar->instance_divisor) {
+                    idx = st->base_instance + iid / ar->instance_divisor;
+                } else {
+                    idx = vi;
+                }
+                if (idx > ar->maximum_index) {
+                    idx = ar->maximum_index;
+                }
+                fetch_attr(r->mem, ar, idx, v);
+                for (unsigned c = 0; c < nv && rr < VPM_ROWS; c++) {
+                    r->vpm_in[rr++][l] = v[c & 3];
+                }
+            }
+            row = MAX(row, rr);
+        }
+
+        memset(r->vpm_out, 0, sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+        v3d_qpu_init(q, r->s, r->mem, V3D_STAGE_VS, pc, unif, single_seg);
+        q->valid = (1u << cnt) - 1;
+        q->iid = iid;
+        q->vpm_in = r->vpm_in;
+        q->vpm_in_rows = VPM_ROWS;
+        q->vpm_out = r->vpm_out;
+        q->vpm_out_rows = VPM_ROWS;
+        if (!v3d_qpu_run(q, VS_BUDGET) || !q->ended) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "v3d: %s shader at 0x%08x did not finish\n",
+                          coord ? "coordinate" : "vertex", pc);
+        }
+        for (unsigned l = 0; l < cnt; l++) {
+            for (unsigned o = 0; o < out_rows; o++) {
+                out[(base + l) * out_rows + o] = r->vpm_out[o][l];
+            }
+        }
+    }
+    g_free(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* Primitive assembly and clipping */
+
+typedef struct ClipV {
+    float c[4];                 /* clip coordinates */
+    float b[3];                 /* weights of the original vertices */
+} ClipV;
+
+static float plane_dist(const float *c, int plane, float gx, float gy,
+                        int zmode)
+{
+    switch (plane) {
+    case 0:
+        return c[3] - 1e-6f * fabsf(c[3]) - 1e-30f;
+    case 1:
+        return zmode == 2 ? c[2] : c[2] + c[3];
+    case 2:
+        return c[3] - c[2];
+    case 3:
+        return gx * c[3] - c[0];
+    case 4:
+        return gx * c[3] + c[0];
+    case 5:
+        return gy * c[3] - c[1];
+    default:
+        return gy * c[3] + c[1];
+    }
+}
+
+/* Sutherland-Hodgman; n = 2 (segment) or 3 (polygon) input vertices */
+static int clip_poly(ClipV *v, int n, bool closed, float gx, float gy,
+                     int zmode)
+{
+    ClipV tmp[16];
+
+    for (int plane = 0; plane < 7 && n > 0; plane++) {
+        int m = 0;
+        if ((plane == 1 || plane == 2) && zmode == 0) {
+            continue;
+        }
+        int edges = closed ? n : n - 1;
+        if (!closed && n == 2) {
+            float d0 = plane_dist(v[0].c, plane, gx, gy, zmode);
+            float d1 = plane_dist(v[1].c, plane, gx, gy, zmode);
+            if (d0 < 0 && d1 < 0) {
+                return 0;
+            }
+            if (d0 < 0 || d1 < 0) {
+                float t = d0 / (d0 - d1);
+                ClipV nv;
+                for (int k = 0; k < 4; k++) {
+                    nv.c[k] = v[0].c[k] + t * (v[1].c[k] - v[0].c[k]);
+                }
+                for (int k = 0; k < 3; k++) {
+                    nv.b[k] = v[0].b[k] + t * (v[1].b[k] - v[0].b[k]);
+                }
+                v[d0 < 0 ? 0 : 1] = nv;
+            }
+            continue;
+        }
+        for (int i = 0; i < edges; i++) {
+            ClipV *a = &v[i], *b = &v[(i + 1) % n];
+            float da = plane_dist(a->c, plane, gx, gy, zmode);
+            float db = plane_dist(b->c, plane, gx, gy, zmode);
+            if (da >= 0 && m < 16) {
+                tmp[m++] = *a;
+            }
+            if ((da >= 0) != (db >= 0) && m < 16) {
+                float t = da / (da - db);
+                ClipV *nv = &tmp[m++];
+                for (int k = 0; k < 4; k++) {
+                    nv->c[k] = a->c[k] + t * (b->c[k] - a->c[k]);
+                }
+                for (int k = 0; k < 3; k++) {
+                    nv->b[k] = a->b[k] + t * (b->b[k] - a->b[k]);
+                }
+            }
+        }
+        memcpy(v, tmp, sizeof(ClipV) * m);
+        n = m;
+    }
+    return n;
+}
+
+static void prim_bbox(V3DRender *r, RDraw *rd, RPrim *p)
+{
+    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    float pad = 0.0f;
+
+    for (int i = 0; i < p->nv; i++) {
+        RVert *v = &g_array_index(rd->verts, RVert, p->v[i]);
+        x0 = MIN(x0, v->x);
+        y0 = MIN(y0, v->y);
+        x1 = MAX(x1, v->x);
+        y1 = MAX(y1, v->y);
+        if (p->nv == 1) {
+            pad = MAX(pad, v->psize * 0.5f + 1.0f);
+        }
+    }
+    if (p->nv == 2) {
+        pad = rd->d->st.line_width * 0.5f + 1.0f;
+    }
+    x0 = MAX(x0 - pad, 0.0f);
+    y0 = MAX(y0 - pad, 0.0f);
+    x1 = MIN(x1 + pad, (float)r->f->width);
+    y1 = MIN(y1 + pad, (float)r->f->height);
+    if (x1 < x0 || y1 < y0) {
+        p->tx0 = p->ty0 = 1;
+        p->tx1 = p->ty1 = 0;
+        return;
+    }
+    p->tx0 = (int)x0 / r->f->tile_w;
+    p->ty0 = (int)y0 / r->f->tile_h;
+    p->tx1 = (int)x1 / r->f->tile_w;
+    p->ty1 = (int)y1 / r->f->tile_h;
+}
+
+typedef struct Assembly {
+    V3DRender *r;
+    RDraw *rd;
+    uint32_t vbase;             /* first vertex of this instance */
+    uint32_t nverts;
+    const uint32_t *vs_out;     /* VS output rows */
+    unsigned vs_rows;
+    uint32_t *cs_out;           /* coordinate shader output, lazily */
+    const uint32_t *vidx;
+    uint32_t iid;
+    uint32_t prim_id;
+    int zmode;
+    float gx, gy;
+} Assembly;
+
+static bool vert_needs_cs(Assembly *as, uint32_t v)
+{
+    float iw = v3d_uif(as->vs_out[v * as->vs_rows + 3]);
+    return !(iw > 0.0f) || !isfinite(iw);
+}
+
+static void clip_coords(Assembly *as, uint32_t v, float c[4])
+{
+    const V3DDrawState *st = &as->rd->d->st;
+    const uint32_t *o = &as->vs_out[v * as->vs_rows];
+
+    if (as->cs_out) {
+        for (int i = 0; i < 4; i++) {
+            c[i] = v3d_uif(as->cs_out[v * 4 + i]);
+        }
+        return;
+    }
+    float w = 1.0f / v3d_uif(o[3]);
+    c[0] = st->vp_half_w ? (int32_t)o[0] / st->vp_half_w * w : 0.0f;
+    c[1] = st->vp_half_h ? (int32_t)o[1] / st->vp_half_h * w : 0.0f;
+    c[2] = st->vp_zscale ? (v3d_uif(o[2]) - st->vp_zoff) / st->vp_zscale * w
+                         : 0.0f;
+    c[3] = w;
+}
+
+static void ensure_cs(Assembly *as)
+{
+    if (as->cs_out) {
+        return;
+    }
+    as->cs_out = g_new0(uint32_t, as->nverts * 4);
+    shade_vertices(as->r, as->rd, true, as->vidx, as->nverts, as->iid, 4,
+                   as->cs_out);
+}
+
+/* Screen space vertex for clip coordinates c with varyings from weights */
+static uint32_t emit_clipped_vert(Assembly *as, const ClipV *cv,
+                                  const uint32_t *src)
+{
+    RDraw *rd = as->rd;
+    const V3DDrawState *st = &rd->d->st;
+    RVert nv;
+    uint32_t idx = rd->verts->len;
+    float iw = 1.0f / cv->c[3];
+
+    nv.x = cv->c[0] * iw * st->vp_half_w / 64.0f + st->vp_x;
+    nv.y = cv->c[1] * iw * st->vp_half_h / 64.0f + st->vp_y;
+    nv.z = cv->c[2] * iw * st->vp_zscale + st->vp_zoff;
+    nv.invw = iw;
+    nv.psize = g_array_index(rd->verts, RVert, src[0]).psize;
+    g_array_append_val(rd->verts, nv);
+    for (unsigned i = 0; i < rd->nvary; i++) {
+        float acc = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            acc += cv->b[k] *
+                   v3d_uif(g_array_index(rd->vary, uint32_t,
+                                         src[k] * rd->nvary + i));
+        }
+        uint32_t u = v3d_fui(acc);
+        g_array_append_val(rd->vary, u);
+    }
+    return idx;
+}
+
+static bool vert_outside(Assembly *as, uint32_t v)
+{
+    const RVert *rv = &g_array_index(as->rd->verts, RVert, as->vbase + v);
+    const V3DDrawState *st = &as->rd->d->st;
+
+    if (fabsf(rv->x - st->vp_x) > GUARDBAND_PX ||
+        fabsf(rv->y - st->vp_y) > GUARDBAND_PX) {
+        return true;
+    }
+    if (as->zmode && st->vp_zscale) {
+        float nz = (rv->z - st->vp_zoff) / st->vp_zscale;
+        float lo = as->zmode == 2 ? 0.0f : -1.0f;
+        if (nz < lo - 1e-6f || nz > 1.0f + 1e-6f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void add_prim(Assembly *as, int nv, const uint32_t *v, uint32_t prov)
+{
+    RDraw *rd = as->rd;
+    uint32_t g[3];
+    bool clip = false, need_cs = false;
+    uint32_t prim_id = as->prim_id++;
+
+    for (int i = 0; i < nv; i++) {
+        g[i] = as->vbase + v[i];
+        if (vert_needs_cs(as, v[i])) {
+            need_cs = clip = true;
+        } else if (rd->rec.enable_clipping && vert_outside(as, v[i])) {
+            clip = true;
+        }
+    }
+    if (need_cs && nv == 1) {
+        return;
+    }
+
+    if (!clip) {
+        RPrim p = { .nv = nv, .prov = as->vbase + prov, .prim_id = prim_id };
+        memcpy(p.v, g, sizeof(uint32_t) * nv);
+        if (nv == 3) {
+            RVert *a = &g_array_index(rd->verts, RVert, g[0]);
+            RVert *b = &g_array_index(rd->verts, RVert, g[1]);
+            RVert *c = &g_array_index(rd->verts, RVert, g[2]);
+            float area = (b->x - a->x) * (c->y - a->y) -
+                         (c->x - a->x) * (b->y - a->y);
+            const V3DDrawState *st = &rd->d->st;
+            bool cw = st->cfg & (1u << 10);
+            bool front = cw ? area > 0 : area < 0;
+            if (area == 0.0f || !isfinite(area)) {
+                return;
+            }
+            p.back = !front;
+            if ((front && !(st->cfg & (1u << 8))) ||
+                (!front && !(st->cfg & (1u << 9)))) {
+                return;
+            }
+        }
+        prim_bbox(as->r, rd, &p);
+        g_array_append_val(rd->prims, p);
+        return;
+    }
+
+    if (nv == 1) {
+        return;     /* points outside the clip volume are dropped */
+    }
+    if (need_cs) {
+        ensure_cs(as);
+    }
+
+    ClipV cv[16];
+    for (int i = 0; i < nv; i++) {
+        clip_coords(as, v[i], cv[i].c);
+        memset(cv[i].b, 0, sizeof(cv[i].b));
+        cv[i].b[i] = 1.0f;
+    }
+    int n = clip_poly(cv, nv, nv == 3, as->gx, as->gy, as->zmode);
+    if (n < nv) {
+        return;
+    }
+    uint32_t src[3] = { g[0], g[1], nv == 3 ? g[2] : g[1] };
+    uint32_t out[16];
+    for (int i = 0; i < n; i++) {
+        out[i] = emit_clipped_vert(as, &cv[i], src);
+    }
+    if (nv == 2) {
+        RPrim p = { .nv = 2, .v = { out[0], out[1] },
+                    .prov = as->vbase + prov, .prim_id = prim_id };
+        prim_bbox(as->r, rd, &p);
+        g_array_append_val(rd->prims, p);
+        return;
+    }
+    /* face from the whole clipped polygon */
+    float area = 0.0f;
+    for (int i = 0; i < n; i++) {
+        RVert *a = &g_array_index(rd->verts, RVert, out[i]);
+        RVert *b = &g_array_index(rd->verts, RVert, out[(i + 1) % n]);
+        area += a->x * b->y - b->x * a->y;
+    }
+    const V3DDrawState *st = &rd->d->st;
+    bool cw = st->cfg & (1u << 10);
+    bool front = cw ? area > 0 : area < 0;
+    if (area == 0.0f || !isfinite(area)) {
+        return;
+    }
+    if ((front && !(st->cfg & (1u << 8))) ||
+        (!front && !(st->cfg & (1u << 9)))) {
+        return;
+    }
+    for (int i = 1; i + 1 < n; i++) {
+        RPrim p = { .nv = 3, .v = { out[0], out[i], out[i + 1] },
+                    .prov = as->vbase + prov, .prim_id = prim_id,
+                    .back = !front };
+        prim_bbox(as->r, rd, &p);
+        g_array_append_val(rd->prims, p);
+    }
+}
+
+#define RESTART_SLOT UINT32_MAX
+
+static void assemble(Assembly *as, const uint32_t *slot, uint32_t count,
+                     uint8_t mode, bool first_pv)
+{
+    uint32_t start = 0;
+
+    while (start < count) {
+        uint32_t end = start;
+        while (end < count && slot[end] != RESTART_SLOT) {
+            end++;
+        }
+        const uint32_t *s = slot + start;
+        uint32_t n = end - start;
+        uint32_t v[3];
+
+        switch (mode) {
+        case 0:     /* points */
+            for (uint32_t i = 0; i < n; i++) {
+                add_prim(as, 1, &s[i], s[i]);
+            }
+            break;
+        case 1:     /* lines */
+            for (uint32_t i = 0; i + 1 < n; i += 2) {
+                add_prim(as, 2, &s[i], first_pv ? s[i] : s[i + 1]);
+            }
+            break;
+        case 2:     /* line loop */
+        case 3:     /* line strip */
+            for (uint32_t i = 0; i + 1 < n; i++) {
+                add_prim(as, 2, &s[i], first_pv ? s[i] : s[i + 1]);
+            }
+            if (mode == 2 && n > 2) {
+                v[0] = s[n - 1];
+                v[1] = s[0];
+                add_prim(as, 2, v, first_pv ? v[0] : v[1]);
+            }
+            break;
+        case 4:     /* triangles */
+            for (uint32_t i = 0; i + 2 < n; i += 3) {
+                add_prim(as, 3, &s[i], first_pv ? s[i] : s[i + 2]);
+            }
+            break;
+        case 5:     /* strip */
+            for (uint32_t i = 0; i + 2 < n; i++) {
+                v[0] = s[i];
+                v[1] = s[i + 1 + (i & 1)];
+                v[2] = s[i + 2 - (i & 1)];
+                add_prim(as, 3, v, first_pv ? s[i] : s[i + 2]);
+            }
+            break;
+        case 6:     /* fan */
+            for (uint32_t i = 0; i + 2 < n; i++) {
+                v[0] = s[i + 1];
+                v[1] = s[i + 2];
+                v[2] = s[0];
+                add_prim(as, 3, v, first_pv ? s[i + 1] : s[i + 2]);
+            }
+            break;
+        default:
+            qemu_log_mask(LOG_UNIMP, "v3d: primitive mode %u\n", mode);
+            return;
+        }
+        start = end + 1;
+    }
+}
+
+static uint32_t read_index(V3DMem *mem, const V3DDraw *d, uint32_t i)
+{
+    uint32_t addr = d->st.index_addr + d->first + i * d->index_size;
+    uint32_t v = 0;
+
+    v3d_mem_read(mem, addr, &v, d->index_size);
+    return le32_to_cpu(v);
+}
+
+static void prepare_draw(V3DRender *r, RDraw *rd)
+{
+    const V3DDraw *d = rd->d;
+    const V3DDrawState *st = &d->st;
+    bool first_pv = st->cfg & (1u << 29);
+    unsigned rows;
+    uint32_t *slot = g_new(uint32_t, d->count);
+    uint32_t restart = d->index_size == 1 ? 0xff :
+                       d->index_size == 2 ? 0xffff : 0xffffffff;
+
+    rd->prepared = true;
+    V3D71_GL_SHADER_STATE_RECORD_unpack(d->rec, &rd->rec);
+    rd->nattr = MIN(st->num_attrs, V3D_MAX_ATTRS);
+    for (unsigned a = 0; a < rd->nattr; a++) {
+        V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack(
+            d->rec + V3D_SHADER_REC_LEN + a * V3D_ATTR_REC_LEN, &rd->attr[a]);
+    }
+    rd->nvary = rd->rec.number_of_varyings_in_fragment_shader;
+    rd->vary_row = 4 + (rd->rec.point_size_in_shaded_vertex_data ? 1 : 0);
+    rows = rd->vary_row + rd->nvary;
+    rd->verts = g_array_new(false, false, sizeof(RVert));
+    rd->vary = g_array_new(false, false, sizeof(uint32_t));
+    rd->prims = g_array_new(false, false, sizeof(RPrim));
+
+    /* Gather the vertex indices once; they are the same per instance */
+    uint32_t nuniq = 0;
+    uint32_t *uniq = g_new(uint32_t, d->count);
+    if (!d->indexed) {
+        for (uint32_t i = 0; i < d->count; i++) {
+            slot[i] = i;
+            uniq[i] = d->first + i;
+        }
+        nuniq = d->count;
+    } else {
+        GHashTable *map = g_hash_table_new(NULL, NULL);
+        for (uint32_t i = 0; i < d->count; i++) {
+            uint32_t raw = read_index(r->mem, d, i);
+            if (d->restart && raw == restart) {
+                slot[i] = RESTART_SLOT;
+                continue;
+            }
+            uint32_t vi = raw + st->base_vertex;
+            gpointer val;
+            if (g_hash_table_lookup_extended(map, GUINT_TO_POINTER(vi + 1),
+                                             NULL, &val)) {
+                slot[i] = GPOINTER_TO_UINT(val);
+            } else {
+                slot[i] = nuniq;
+                uniq[nuniq++] = vi;
+                g_hash_table_insert(map, GUINT_TO_POINTER(vi + 1),
+                                    GUINT_TO_POINTER(slot[i]));
+            }
+        }
+        g_hash_table_destroy(map);
+    }
+
+    uint32_t *vs_out = g_new(uint32_t, (size_t)MAX(nuniq, 1) * rows);
+    int zmode = (st->cfg >> 30) & 3;
+    for (uint32_t inst = 0; inst < d->instances; inst++) {
+        uint32_t iid = d->first_instance_id + inst;
+        Assembly as = {
+            .r = r, .rd = rd, .vbase = rd->verts->len, .nverts = nuniq,
+            .vs_out = vs_out, .vs_rows = rows, .vidx = uniq, .iid = iid,
+            .zmode = zmode == 3 ? 1 : zmode,
+        };
+        as.gx = st->vp_half_w ? GUARDBAND_PX * 64.0f / fabsf(st->vp_half_w)
+                              : 1e6f;
+        as.gy = st->vp_half_h ? GUARDBAND_PX * 64.0f / fabsf(st->vp_half_h)
+                              : 1e6f;
+
+        shade_vertices(r, rd, false, uniq, nuniq, iid, rows, vs_out);
+        for (uint32_t v = 0; v < nuniq; v++) {
+            const uint32_t *o = &vs_out[v * rows];
+            RVert rv;
+            rv.x = (int32_t)o[0] / 64.0f + st->vp_x;
+            rv.y = (int32_t)o[1] / 64.0f + st->vp_y;
+            rv.z = v3d_uif(o[2]);
+            rv.invw = v3d_uif(o[3]);
+            rv.psize = rd->rec.point_size_in_shaded_vertex_data ?
+                       v3d_uif(o[4]) : st->point_size;
+            g_array_append_val(rd->verts, rv);
+            g_array_append_vals(rd->vary, o + rd->vary_row, rd->nvary);
+        }
+        assemble(&as, slot, d->count, d->mode, first_pv);
+        g_free(as.cs_out);
+    }
+    v3d_dbg(r->s, V3D_DBG_CL, "draw: %u verts, %u prims\n", rd->verts->len,
+            rd->prims->len);
+    g_free(vs_out);
+    g_free(uniq);
+    g_free(slot);
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-fragment operations */
+
+static bool compare(uint32_t func, float a, float b)
+{
+    switch (func) {
+    case 0:
+        return false;
+    case 1:
+        return a < b;
+    case 2:
+        return a == b;
+    case 3:
+        return a <= b;
+    case 4:
+        return a > b;
+    case 5:
+        return a != b;
+    case 6:
+        return a >= b;
+    default:
+        return true;
+    }
+}
+
+static uint8_t stencil_op(uint32_t op, uint8_t s, uint8_t ref)
+{
+    switch (op) {
+    case 0:
+        return 0;
+    case 2:
+        return ref;
+    case 3:
+        return s == 0xff ? s : s + 1;
+    case 4:
+        return s == 0 ? 0 : s - 1;
+    case 5:
+        return ~s;
+    case 6:
+        return s + 1;
+    case 7:
+        return s - 1;
+    default:
+        return s;
+    }
+}
+
+/* Depth/stencil test and update of one pixel; true if it passes */
+static bool ds_test(V3DRender *r, RDraw *rd, bool back, int idx, float z)
+{
+    const V3DDrawState *st = &rd->d->st;
+    V3DTile *t = r->t;
+    uint32_t zfunc = (st->cfg >> 20) & 7;
+    bool zwrite = st->cfg & (1u << 23);
+    bool sten = st->cfg & (1u << 26);
+
+    z = v3d_depth_quantize(r->f->depth_type, z);
+    if (sten) {
+        const V3DStencilCfg *sc = &st->stencil[back ? 1 : 0];
+        uint8_t s = t->st[idx];
+        uint8_t ns;
+        bool pass = compare(sc->func, (float)(sc->ref & sc->mask),
+                            (float)(s & sc->mask));
+        bool zpass = pass && compare(zfunc, z, t->z[idx]);
+        if (!pass) {
+            ns = stencil_op(sc->sfail, s, sc->ref);
+        } else if (!zpass) {
+            ns = stencil_op(sc->zfail, s, sc->ref);
+        } else {
+            ns = stencil_op(sc->pass, s, sc->ref);
+        }
+        t->st[idx] = (s & ~sc->wmask) | (ns & sc->wmask);
+        if (!zpass) {
+            return false;
+        }
+    } else if (!compare(zfunc, z, t->z[idx])) {
+        return false;
+    }
+    if (zwrite) {
+        t->z[idx] = z;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fragment shading */
+
+typedef struct FSCtx {
+    V3DRender *r;
+    RDraw *rd;
+    RPrim *p;
+    double lam[3][V3D_LANES];
+    float w[V3D_LANES];
+    float z[V3D_LANES];
+    int idx[V3D_LANES];         /* tile pixel index, -1 outside */
+    float pc[2][V3D_LANES];     /* point / line coordinates */
+    unsigned vary_idx;
+    unsigned implicit;          /* implicit varyings still to deliver */
+    unsigned implicit_total;
+    bool late_z;
+    /* TLB write state */
+    uint32_t wcfg;
+    uint8_t wspec;
+    unsigned wleft, wn;
+    uint32_t wbuf[4][V3D_LANES];
+    /* TLB read state */
+    uint32_t rcfg;
+    unsigned rleft, rn;
+    uint32_t rbuf[4][V3D_LANES];
+} FSCtx;
+
+static bool flag_bit(const uint32_t *bits, unsigned i)
+{
+    return i < V3D_MAX_VARYINGS && (bits[i / 32] & (1u << (i % 32)));
+}
+
+static void fs_ldvary(V3DQPU *q, uint32_t *vary, uint32_t *c)
+{
+    FSCtx *x = q->opaque;
+    RDraw *rd = x->rd;
+    RPrim *p = x->p;
+    const V3DDrawState *st = &rd->d->st;
+
+    if (x->implicit) {
+        unsigned k = x->implicit_total - x->implicit--;
+        bool pid = rd->rec.insert_primitive_id_as_first_varying_to_fragment_shader;
+        for (int l = 0; l < V3D_LANES; l++) {
+            vary[l] = 0;
+            if (pid && k == 0) {
+                c[l] = p->prim_id;
+            } else {
+                unsigned comp = k - (pid ? 1 : 0);
+                c[l] = v3d_fui(x->pc[comp & 1][l]);
+            }
+        }
+        return;
+    }
+
+    unsigned i = x->vary_idx++;
+    if (i >= rd->nvary) {
+        memset(vary, 0, sizeof(uint32_t) * V3D_LANES);
+        memset(c, 0, sizeof(uint32_t) * V3D_LANES);
+        return;
+    }
+    const uint32_t *va = &g_array_index(rd->vary, uint32_t, 0);
+    if (flag_bit(st->flat, i)) {
+        uint32_t cv = va[p->prov * rd->nvary + i];
+        for (int l = 0; l < V3D_LANES; l++) {
+            vary[l] = 0;
+            c[l] = cv;
+        }
+        return;
+    }
+    float a[3], iw[3];
+    for (int k = 0; k < p->nv; k++) {
+        a[k] = v3d_uif(va[p->v[k] * rd->nvary + i]);
+        iw[k] = g_array_index(rd->verts, RVert, p->v[k]).invw;
+    }
+    bool noperspective = flag_bit(st->noperspective, i);
+    for (int l = 0; l < V3D_LANES; l++) {
+        double acc = 0.0;
+        for (int k = 1; k < p->nv; k++) {
+            double d = a[k] - a[0];
+            acc += x->lam[k][l] * (noperspective ? d : d * iw[k]);
+        }
+        if (!noperspective && p->nv > 1) {
+            /* a0 term: lambda0 * (a0 - a0) / w0 = 0 */
+        }
+        vary[l] = v3d_fui((float)acc);
+        c[l] = v3d_fui(a[0]);
+    }
+}
+
+/* Decode a TLB specifier: number of 32-bit words it takes */
+static unsigned spec_words(uint8_t spec)
+{
+    switch (spec >> 6) {
+    case 3:
+        return (spec & 1) ? 2 : 1;
+    case 0:
+    case 1:
+        return (spec & 3) + 1;
+    default:
+        return 1;
+    }
+}
+
+static void fs_apply_write(V3DQPU *q, FSCtx *x, uint16_t lanes)
+{
+    V3DRender *r = x->r;
+    RDraw *rd = x->rd;
+    uint8_t spec = x->wspec;
+    unsigned type = spec >> 6;
+
+    if (type == 2) {
+        if (((spec >> 4) & 3) != 0) {
+            qemu_log_mask(LOG_UNIMP, "v3d: TLB stencil write\n");
+            return;
+        }
+        bool per_pixel = spec & 8;
+        for (int l = 0; l < V3D_LANES; l++) {
+            if (!(lanes & (1u << l)) || !q->msf[l] || x->idx[l] < 0) {
+                continue;
+            }
+            float z = per_pixel ? v3d_uif(x->wbuf[0][l]) : x->z[l];
+            if (rd->d->st.cfg & (1u << 18)) {
+                z = MIN(MAX(z, rd->d->st.zmin), rd->d->st.zmax);
+            }
+            if (r->f->depth_type != V3D_DEPTH_32F) {
+                z = MIN(MAX(z, 0.0f), 1.0f);
+            }
+            if (ds_test(r, rd, x->p->back, x->idx[l], z)) {
+                rd->samples_passed++;
+            } else {
+                q->msf[l] = 0;
+            }
+        }
+        return;
+    }
+
+    int rt = 7 - ((spec >> 3) & 7);
+    if (rt >= (int)r->f->num_rts || !r->f->rt[rt].used) {
+        return;
+    }
+    for (int l = 0; l < V3D_LANES; l++) {
+        V3DColor c;
+        if (!(lanes & (1u << l)) || !q->msf[l] || x->idx[l] < 0) {
+            continue;
+        }
+        if (type == 3) {
+            bool swap = spec & 2;
+            for (unsigned w = 0; w < 2; w++) {
+                uint32_t v = w < x->wn ? x->wbuf[w][l] : 0x3c000000;
+                uint16_t lo = v, hi = v >> 16;
+                c.f[w * 2 + 0] = v3d_f16_to_f32(swap ? lo : hi);
+                c.f[w * 2 + 1] = v3d_f16_to_f32(swap ? hi : lo);
+            }
+        } else {
+            c.u[0] = c.u[1] = c.u[2] = 0;
+            c.u[3] = type == 0 ? v3d_fui(1.0f) : 1;
+            for (unsigned w = 0; w < x->wn && w < 4; w++) {
+                c.u[w] = x->wbuf[w][l];
+            }
+        }
+        v3d_tlb_color_write(r->t, r->f, &rd->d->st, rt, x->idx[l], &c,
+                            type == 0);
+    }
+}
+
+static void fs_tlb_write(V3DQPU *q, const uint32_t *val, uint16_t lanes,
+                         bool has_cfg, uint32_t cfg)
+{
+    FSCtx *x = q->opaque;
+
+    if (has_cfg) {
+        x->wcfg = cfg;
+    }
+    if (!x->wleft) {
+        x->wspec = x->wcfg & 0xff;
+        x->wcfg = (x->wcfg >> 8) | 0xff000000u;
+        x->wleft = spec_words(x->wspec);
+        x->wn = 0;
+    }
+    memcpy(x->wbuf[x->wn++ & 3], val, sizeof(uint32_t) * V3D_LANES);
+    if (--x->wleft == 0) {
+        fs_apply_write(q, x, lanes);
+    }
+}
+
+static void fs_tlb_read(V3DQPU *q, uint32_t *out, bool has_cfg, uint32_t cfg)
+{
+    FSCtx *x = q->opaque;
+    V3DRender *r = x->r;
+
+    if (has_cfg) {
+        x->rcfg = cfg;
+    }
+    if (!x->rleft) {
+        uint8_t spec = x->rcfg & 0xff;
+        unsigned type = spec >> 6;
+        x->rcfg = (x->rcfg >> 8) | 0xff000000u;
+        x->rleft = spec_words(spec);
+        x->rn = 0;
+        for (int l = 0; l < V3D_LANES; l++) {
+            int idx = x->idx[l] < 0 ? 0 : x->idx[l];
+            if (type == 2) {
+                x->rbuf[0][l] = ((spec >> 4) & 3) ? r->t->st[idx]
+                                                  : v3d_fui(r->t->z[idx]);
+                continue;
+            }
+            int rt = 7 - ((spec >> 3) & 7);
+            V3DColor *c = &r->t->color[rt][idx];
+            if (type == 3) {
+                bool swap = spec & 2;
+                for (int w = 0; w < 2; w++) {
+                    uint16_t a = v3d_f32_to_f16(c->f[w * 2]);
+                    uint16_t b = v3d_f32_to_f16(c->f[w * 2 + 1]);
+                    x->rbuf[w][l] = swap ? (a | (uint32_t)b << 16)
+                                         : (b | (uint32_t)a << 16);
+                }
+            } else {
+                for (int w = 0; w < 4; w++) {
+                    x->rbuf[w][l] = c->u[w];
+                }
+            }
+        }
+    }
+    memcpy(out, x->rbuf[x->rn++ & 3], sizeof(uint32_t) * V3D_LANES);
+    x->rleft--;
+}
+
+static const V3DQPUEnv fs_env = {
+    .ldvary = fs_ldvary,
+    .tlb_write = fs_tlb_write,
+    .tlb_read = fs_tlb_read,
+};
+
+/* Shade one 4x4 block; px/py are pixel coordinates per lane */
+static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
+                        const int *px, const int *py, uint16_t cov)
+{
+    const V3DDrawState *st = &rd->d->st;
+    V3DTile *t = r->t;
+    V3DQPU *q;
+    bool late = rd->rec.fragment_shader_does_z_writes;
+
+    for (int l = 0; l < V3D_LANES; l++) {
+        int tx = px[l] - t->x0, ty = py[l] - t->y0;
+        x->idx[l] = (tx >= 0 && ty >= 0 && tx < V3D_MAX_TILE_DIM &&
+                     ty < V3D_MAX_TILE_DIM) ? ty * V3D_MAX_TILE_DIM + tx : -1;
+        if (x->idx[l] < 0) {
+            cov &= ~(1u << l);
+        }
+        if (st->cfg & (1u << 18)) {
+            x->z[l] = MIN(MAX(x->z[l], st->zmin), st->zmax);
+        }
+        if (r->f->depth_type != V3D_DEPTH_32F) {
+            x->z[l] = MIN(MAX(x->z[l], 0.0f), 1.0f);
+        }
+    }
+
+    if (!late) {
+        for (int l = 0; l < V3D_LANES; l++) {
+            if ((cov & (1u << l)) &&
+                !ds_test(r, rd, p->back, x->idx[l], x->z[l])) {
+                cov &= ~(1u << l);
+            }
+        }
+        rd->samples_passed += ctpop16(cov);
+    }
+    if (!cov) {
+        return;
+    }
+
+    q = g_new(V3DQPU, 1);
+    v3d_qpu_init(q, r->s, r->mem, V3D_STAGE_FS,
+                 rd->rec.fragment_shader_code_address,
+                 rd->rec.fragment_shader_uniforms_address,
+                 rd->rec.fragment_shader_start_in_final_thread_section);
+    q->env = &fs_env;
+    q->opaque = x;
+    q->revf = p->back;
+    for (int l = 0; l < V3D_LANES; l++) {
+        q->xc[l] = px[l];
+        q->yc[l] = py[l];
+        q->msf[l] = (cov & (1u << l)) ? 0xf : 0;
+        q->rf[1][l] = v3d_fui(x->w[l]);
+        q->rf[2][l] = v3d_fui(x->z[l]);
+        q->rf[3][l] = v3d_fui(x->w[l]);
+    }
+    x->vary_idx = 0;
+    x->implicit = x->implicit_total;
+    x->wcfg = x->rcfg = 0xffffffffu;
+    x->wleft = x->rleft = 0;
+    x->late_z = late;
+    if (!v3d_qpu_run(q, FS_BUDGET) || !q->ended) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "v3d: fragment shader at 0x%08x did not finish\n",
+                      rd->rec.fragment_shader_code_address);
+    }
+    g_free(q);
+    if ((++r->fs_batches & 0x3ff) == 0) {
+        v3d_report_ct_tick(r->s, 1);
+    }
+}
+
+typedef struct Bounds {
+    int x0, y0, x1, y1;         /* inclusive-exclusive pixel bounds */
+} Bounds;
+
+static void tile_bounds(V3DRender *r, RDraw *rd, Bounds *b)
+{
+    const V3DDrawState *st = &rd->d->st;
+
+    b->x0 = r->t->x0;
+    b->y0 = r->t->y0;
+    b->x1 = MIN(r->t->x0 + (int)r->f->tile_w, (int)r->f->width);
+    b->y1 = MIN(r->t->y0 + (int)r->f->tile_h, (int)r->f->height);
+    if (st->clip_set) {
+        b->x0 = MAX(b->x0, st->clip_x);
+        b->y0 = MAX(b->y0, st->clip_y);
+        b->x1 = MIN(b->x1, st->clip_x + st->clip_w);
+        b->y1 = MIN(b->y1, st->clip_y + st->clip_h);
+    }
+}
+
+static unsigned implicit_count(RDraw *rd, unsigned nv)
+{
+    unsigned n = rd->rec.insert_primitive_id_as_first_varying_to_fragment_shader
+                 ? 1 : 0;
+    if (!rd->rec.disable_implicit_point_line_varyings) {
+        n += nv == 1 ? 2 : nv == 2 ? 1 : 0;
+    }
+    return n;
+}
+
+static void lane_xy(int bx, int by, int *px, int *py)
+{
+    for (int l = 0; l < V3D_LANES; l++) {
+        int qd = l >> 2;
+        px[l] = bx + (qd & 1) * 2 + (l & 1);
+        py[l] = by + (qd >> 1) * 2 + ((l >> 1) & 1);
+    }
+}
+
+static void raster_tri(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
+                       FSCtx *x)
+{
+    const RVert *v[3];
+    int64_t X[3], Y[3];
+    const V3DDrawState *st = &rd->d->st;
+
+    for (int i = 0; i < 3; i++) {
+        v[i] = &g_array_index(rd->verts, RVert, p->v[i]);
+        X[i] = llrint((double)v[i]->x * 256.0);
+        Y[i] = llrint((double)v[i]->y * 256.0);
+    }
+    int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) -
+                   (X[2] - X[0]) * (Y[1] - Y[0]);
+    if (area == 0) {
+        return;
+    }
+    /* order so that the edge functions are positive inside */
+    int o[3] = { 0, 1, 2 };
+    if (area < 0) {
+        o[1] = 2;
+        o[2] = 1;
+        area = -area;
+    }
+    int64_t ex[3], ey[3], ec[3];
+    bool tl[3];
+    for (int e = 0; e < 3; e++) {
+        int a = o[e], b = o[(e + 1) % 3];
+        int64_t dx = X[b] - X[a], dy = Y[b] - Y[a];
+        /* E(p) = dx * (py - Ya) - dy * (px - Xa) */
+        ex[e] = -dy;
+        ey[e] = dx;
+        ec[e] = dy * X[a] - dx * Y[a];
+        tl[e] = dy < 0 || (dy == 0 && dx > 0);
+    }
+
+    /* bounding box */
+    double fx0 = MIN(MIN(v[0]->x, v[1]->x), v[2]->x);
+    double fy0 = MIN(MIN(v[0]->y, v[1]->y), v[2]->y);
+    double fx1 = MAX(MAX(v[0]->x, v[1]->x), v[2]->x);
+    double fy1 = MAX(MAX(v[0]->y, v[1]->y), v[2]->y);
+    int x0 = MAX(bd->x0, (int)floor(fx0));
+    int y0 = MAX(bd->y0, (int)floor(fy0));
+    int x1 = MIN(bd->x1, (int)ceil(fx1) + 1);
+    int y1 = MIN(bd->y1, (int)ceil(fy1) + 1);
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+
+    /* depth offset */
+    float zoff = 0.0f;
+    if (st->cfg & (1u << 11)) {
+        double fa = (double)(v[1]->x - v[0]->x) * (v[2]->y - v[0]->y) -
+                    (double)(v[2]->x - v[0]->x) * (v[1]->y - v[0]->y);
+        double dzdx = ((v[1]->z - v[0]->z) * (v[2]->y - v[0]->y) -
+                       (v[2]->z - v[0]->z) * (v[1]->y - v[0]->y)) / fa;
+        double dzdy = ((v[2]->z - v[0]->z) * (v[1]->x - v[0]->x) -
+                       (v[1]->z - v[0]->z) * (v[2]->x - v[0]->x)) / fa;
+        double m = MAX(fabs(dzdx), fabs(dzdy));
+        zoff = st->depth_offset_factor * m +
+               st->depth_offset_units / 16777216.0;
+        if (st->depth_offset_limit > 0) {
+            zoff = MIN(zoff, st->depth_offset_limit);
+        } else if (st->depth_offset_limit < 0) {
+            zoff = MAX(zoff, st->depth_offset_limit);
+        }
+    }
+
+    x->implicit_total = implicit_count(rd, 3);
+    int bx0 = x0 & ~3, by0 = y0 & ~3;
+    for (int by = by0; by < y1; by += 4) {
+        for (int bx = bx0; bx < x1; bx += 4) {
+            int px[V3D_LANES], py[V3D_LANES];
+            uint16_t cov = 0;
+            lane_xy(bx, by, px, py);
+            for (int l = 0; l < V3D_LANES; l++) {
+                int64_t sx = (int64_t)px[l] * 256 + 128;
+                int64_t sy = (int64_t)py[l] * 256 + 128;
+                int64_t e[3];
+                bool in = px[l] >= x0 && px[l] < x1 &&
+                          py[l] >= y0 && py[l] < y1;
+                for (int k = 0; k < 3; k++) {
+                    e[k] = ex[k] * sx + ey[k] * sy + ec[k];
+                    if (e[k] < 0 || (e[k] == 0 && !tl[k])) {
+                        in = false;
+                    }
+                }
+                if (in) {
+                    cov |= 1u << l;
+                }
+                /* barycentrics: edge opposite to each vertex */
+                double lam[3];
+                lam[o[2]] = (double)e[0] / area;
+                lam[o[0]] = (double)e[1] / area;
+                lam[o[1]] = (double)e[2] / area;
+                double sw = 0.0, z = 0.0;
+                for (int k = 0; k < 3; k++) {
+                    x->lam[k][l] = lam[k];
+                    sw += lam[k] * v[k]->invw;
+                    z += lam[k] * v[k]->z;
+                }
+                x->w[l] = sw != 0.0 ? (float)(1.0 / sw) : 0.0f;
+                x->z[l] = (float)z + zoff;
+            }
+            if (cov) {
+                shade_block(r, rd, p, x, px, py, cov);
+            }
+        }
+    }
+}
+
+static void raster_point(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
+                         FSCtx *x)
+{
+    const RVert *v = &g_array_index(rd->verts, RVert, p->v[0]);
+    float size = MAX(v->psize, 1.0f);
+    float left = v->x - size * 0.5f, top = v->y - size * 0.5f;
+    int x0 = MAX(bd->x0, (int)ceilf(left - 0.5f));
+    int y0 = MAX(bd->y0, (int)ceilf(top - 0.5f));
+    int x1 = MIN(bd->x1, (int)ceilf(left + size - 0.5f));
+    int y1 = MIN(bd->y1, (int)ceilf(top + size - 0.5f));
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    x->implicit_total = implicit_count(rd, 1);
+    for (int by = y0 & ~3; by < y1; by += 4) {
+        for (int bx = x0 & ~3; bx < x1; bx += 4) {
+            int px[V3D_LANES], py[V3D_LANES];
+            uint16_t cov = 0;
+            lane_xy(bx, by, px, py);
+            for (int l = 0; l < V3D_LANES; l++) {
+                if (px[l] >= x0 && px[l] < x1 && py[l] >= y0 && py[l] < y1) {
+                    cov |= 1u << l;
+                }
+                x->lam[0][l] = 1.0;
+                x->lam[1][l] = x->lam[2][l] = 0.0;
+                x->w[l] = v->invw ? 1.0f / v->invw : 1.0f;
+                x->z[l] = v->z;
+                x->pc[0][l] = (px[l] + 0.5f - left) / size;
+                x->pc[1][l] = (py[l] + 0.5f - top) / size;
+            }
+            if (cov) {
+                shade_block(r, rd, p, x, px, py, cov);
+            }
+        }
+    }
+}
+
+static void raster_line(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
+                        FSCtx *x)
+{
+    const RVert *a = &g_array_index(rd->verts, RVert, p->v[0]);
+    const RVert *b = &g_array_index(rd->verts, RVert, p->v[1]);
+    float dx = b->x - a->x, dy = b->y - a->y;
+    float len2 = dx * dx + dy * dy;
+    float hw = MAX(rd->d->st.line_width, 1.0f) * 0.5f;
+
+    if (len2 <= 0.0f) {
+        return;
+    }
+    float len = sqrtf(len2);
+    int x0 = MAX(bd->x0, (int)floorf(MIN(a->x, b->x) - hw));
+    int y0 = MAX(bd->y0, (int)floorf(MIN(a->y, b->y) - hw));
+    int x1 = MIN(bd->x1, (int)ceilf(MAX(a->x, b->x) + hw) + 1);
+    int y1 = MIN(bd->y1, (int)ceilf(MAX(a->y, b->y) + hw) + 1);
+    bool xmajor = fabsf(dx) >= fabsf(dy);
+
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    x->implicit_total = implicit_count(rd, 2);
+    for (int by = y0 & ~3; by < y1; by += 4) {
+        for (int bx = x0 & ~3; bx < x1; bx += 4) {
+            int px[V3D_LANES], py[V3D_LANES];
+            uint16_t cov = 0;
+            lane_xy(bx, by, px, py);
+            for (int l = 0; l < V3D_LANES; l++) {
+                float cx = px[l] + 0.5f - a->x, cy = py[l] + 0.5f - a->y;
+                float t = (cx * dx + cy * dy) / len2;
+                /* perpendicular distance along the minor axis */
+                float d = xmajor ? fabsf(cy - t * dy) : fabsf(cx - t * dx);
+                if (px[l] >= x0 && px[l] < x1 && py[l] >= y0 && py[l] < y1 &&
+                    t >= 0.0f && t < 1.0f && d < hw) {
+                    cov |= 1u << l;
+                }
+                double tl = MIN(MAX(t, 0.0f), 1.0f);
+                x->lam[0][l] = 1.0 - tl;
+                x->lam[1][l] = tl;
+                x->lam[2][l] = 0.0;
+                double sw = (1.0 - tl) * a->invw + tl * b->invw;
+                x->w[l] = sw != 0.0 ? (float)(1.0 / sw) : 1.0f;
+                x->z[l] = (float)((1.0 - tl) * a->z + tl * b->z);
+                x->pc[0][l] = t * len;
+                x->pc[1][l] = 0.0f;
+            }
+            if (cov) {
+                shade_block(r, rd, p, x, px, py, cov);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
+V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
+                          V3DTile *tile, V3DBinList *bin)
+{
+    V3DRender *r = g_new0(V3DRender, 1);
+
+    r->s = s;
+    r->mem = mem;
+    r->f = f;
+    r->t = tile;
+    r->bin = bin;
+    r->ndraws = bin->draws->len;
+    r->draws = g_new0(RDraw, r->ndraws);
+    r->vpm_in = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+    r->vpm_out = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+    for (unsigned i = 0; i < r->ndraws; i++) {
+        r->draws[i].d = &g_array_index(bin->draws, V3DDraw, i);
+    }
+    return r;
+}
+
+void v3d_render_tile(V3DRender *r, int tx, int ty)
+{
+    FSCtx *x = g_new0(FSCtx, 1);
+
+    x->r = r;
+    for (unsigned i = 0; i < r->ndraws; i++) {
+        RDraw *rd = &r->draws[i];
+        Bounds bd;
+
+        if (!rd->prepared) {
+            prepare_draw(r, rd);
+        }
+        tile_bounds(r, rd, &bd);
+        if (bd.x0 >= bd.x1 || bd.y0 >= bd.y1) {
+            continue;
+        }
+        x->rd = rd;
+        for (unsigned k = 0; k < rd->prims->len; k++) {
+            RPrim *p = &g_array_index(rd->prims, RPrim, k);
+            if (tx < p->tx0 || tx > p->tx1 || ty < p->ty0 || ty > p->ty1) {
+                continue;
+            }
+            x->p = p;
+            switch (p->nv) {
+            case 1:
+                raster_point(r, rd, p, &bd, x);
+                break;
+            case 2:
+                raster_line(r, rd, p, &bd, x);
+                break;
+            default:
+                raster_tri(r, rd, p, &bd, x);
+                break;
+            }
+        }
+    }
+    g_free(x);
+}
+
+void v3d_render_free(V3DRender *r)
+{
+    for (unsigned i = 0; i < r->ndraws; i++) {
+        RDraw *rd = &r->draws[i];
+        uint32_t qa = rd->d->st.occlusion_addr;
+        if (qa && rd->samples_passed) {
+            v3d_st32(r->mem, qa, v3d_ld32(r->mem, qa) +
+                     (uint32_t)rd->samples_passed);
+        }
+        if (rd->verts) {
+            g_array_free(rd->verts, true);
+            g_array_free(rd->vary, true);
+            g_array_free(rd->prims, true);
+        }
+    }
+    g_free(r->vpm_in);
+    g_free(r->vpm_out);
+    g_free(r->draws);
+    g_free(r);
+}

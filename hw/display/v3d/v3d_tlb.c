@@ -1,0 +1,837 @@
+/*
+ * Broadcom V3D 7.1 GPU: tile buffer (TLB) loads, stores, clears and
+ * colour writes with blending
+ *
+ * Copyright (c) 2026 raspi5b QEMU contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The tile buffer keeps colour as floats (normalised and float internal
+ * types, quantised to the internal precision) or integers, depth as a
+ * float quantised to the internal depth type and 8-bit stencil.  Memory
+ * layouts (raster, lineartile, UB-linear, UIF with and without XOR) follow
+ * Mesa's src/broadcom/common/v3d_tiling.c.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "v3d_render.h"
+#include "v3d_tiling.h"
+#include <math.h>
+
+/* ------------------------------------------------------------------ */
+/* Memory layouts */
+
+uint32_t v3d_utile_w(uint32_t cpp)
+{
+    switch (cpp) {
+    case 1:
+    case 2:
+        return 8;
+    case 4:
+    case 8:
+        return 4;
+    default:
+        return 2;
+    }
+}
+
+uint32_t v3d_utile_h(uint32_t cpp)
+{
+    switch (cpp) {
+    case 1:
+        return 8;
+    case 2:
+    case 4:
+        return 4;
+    default:
+        return 2;
+    }
+}
+
+static inline uint32_t utile_off(uint32_t cpp, uint32_t x, uint32_t y)
+{
+    return x * cpp + y * v3d_utile_w(cpp) * cpp;
+}
+
+uint32_t v3d_tiled_offset(uint32_t layout, uint32_t cpp, uint32_t x,
+                          uint32_t y, uint32_t stride, uint32_t mb_h)
+{
+    uint32_t uw = v3d_utile_w(cpp), uh = v3d_utile_h(cpp);
+
+    switch (layout) {
+    case V3D_LAYOUT_RASTER:
+        return y * stride + x * cpp;
+    case V3D_LAYOUT_LINEARTILE:
+        return 64 * (x / uw + y / uh) + utile_off(cpp, x % uw, y % uh);
+    case V3D_LAYOUT_UBLINEAR_1:
+    case V3D_LAYOUT_UBLINEAR_2: {
+        uint32_t n = layout == V3D_LAYOUT_UBLINEAR_1 ? 1 : 2;
+        uint32_t ub_x = x / (uw * 2), ub_y = y / (uh * 2);
+        return 256 * (ub_y * n + ub_x) + ((x & uw) ? 64 : 0) +
+               ((y & uh) ? 128 : 0) + utile_off(cpp, x % uw, y % uh);
+    }
+    case V3D_LAYOUT_UIF_NO_XOR:
+    case V3D_LAYOUT_UIF_XOR:
+    default: {
+        uint32_t mbw = uw * 2, mbh = uh * 2;
+        uint32_t mb_x = x / mbw, mb_y = y / mbh;
+        uint32_t px = x % mbw, py = y % mbh;
+        if (layout == V3D_LAYOUT_UIF_XOR && ((mb_x / 4) & 1)) {
+            mb_y ^= 0x10;
+        }
+        uint32_t mb_id = (mb_x / 4) * ((mb_h - 1) * 4) + mb_x + mb_y * 4;
+        return mb_id * 256 + (py >= uh ? 128 : 0) + (px >= uw ? 64 : 0) +
+               utile_off(cpp, px % uw, py % uh);
+    }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Format helpers */
+
+static inline float unorm(uint32_t v, unsigned bits)
+{
+    return (float)v / (float)((1u << bits) - 1);
+}
+
+static inline uint32_t to_unorm(float f, unsigned bits)
+{
+    if (!(f > 0.0f)) {
+        return 0;
+    }
+    if (f >= 1.0f) {
+        return (1u << bits) - 1;
+    }
+    return (uint32_t)lrintf(f * (float)((1u << bits) - 1));
+}
+
+static float srgb_to_linear(float c)
+{
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static float linear_to_srgb(float c)
+{
+    if (!(c > 0.0f)) {
+        return 0.0f;
+    }
+    if (c >= 1.0f) {
+        return 1.0f;
+    }
+    return c < 0.0031308f ? c * 12.92f :
+           1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+}
+
+static bool type_is_int(uint32_t type)
+{
+    return type != V3D_IT_8 && type != V3D_IT_16F && type != V3D_IT_32F;
+}
+
+/* Quantise a value to what the TLB stores for this render target */
+static void rt_quantize(const V3DRTConfig *rt, V3DColor *c)
+{
+    for (int i = 0; i < 4; i++) {
+        switch (rt->type) {
+        case V3D_IT_8:
+            c->f[i] = unorm(to_unorm(c->f[i], 8), 8);
+            break;
+        case V3D_IT_16F: {
+            float f = c->f[i];
+            if (rt->clamp_norm) {
+                f = f > 0.0f ? (f > 1.0f ? 1.0f : f) : 0.0f;
+            } else if (rt->clamp_pos) {
+                f = f > 0.0f ? f : 0.0f;
+            }
+            c->f[i] = v3d_f16_to_f32(v3d_f32_to_f16(f));
+            break;
+        }
+        case V3D_IT_32F:
+            break;
+        case V3D_IT_8I:
+        case V3D_IT_16I: {
+            int bits = rt->type == V3D_IT_8I ? 8 : 16;
+            int32_t v = c->u[i];
+            if (rt->clamp_int) {
+                int32_t lo = -(1 << (bits - 1)), hi = (1 << (bits - 1)) - 1;
+                v = v < lo ? lo : (v > hi ? hi : v);
+            } else {
+                v = sextract32(v, 0, bits);
+            }
+            c->u[i] = v;
+            break;
+        }
+        case V3D_IT_8UI:
+        case V3D_IT_16UI: {
+            int bits = rt->type == V3D_IT_8UI ? 8 : 16;
+            uint32_t v = c->u[i], hi = (1u << bits) - 1;
+            c->u[i] = rt->clamp_int ? MIN(v, hi) : (v & hi);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+void v3d_tlb_rt_setup(V3DRTConfig *rt)
+{
+    uint32_t tc = rt->type;     /* raw Render Target Type Clamp */
+    const uint32_t *r = rt->clear_raw;
+
+    rt->clamp_int = rt->clamp_norm = rt->clamp_pos = false;
+    switch (tc) {
+    case 0: case 16: rt->type = V3D_IT_8I; break;
+    case 1: case 17: rt->type = V3D_IT_16I; break;
+    case 2: case 18: rt->type = V3D_IT_32I; break;
+    case 4: case 20: rt->type = V3D_IT_8UI; break;
+    case 5: case 21: rt->type = V3D_IT_16UI; break;
+    case 6: case 22: rt->type = V3D_IT_32UI; break;
+    case 8: rt->type = V3D_IT_8; break;
+    case 9: rt->type = V3D_IT_16F; break;
+    case 24: rt->type = V3D_IT_16F; rt->clamp_norm = true; break;
+    case 25: case 26: case 27: rt->type = V3D_IT_16F; rt->clamp_pos = true;
+        break;
+    default: rt->type = V3D_IT_32F; break;
+    }
+    if (tc >= 16 && tc <= 22) {
+        rt->clamp_int = true;
+    }
+
+    /* Decode the packed internal clear colour */
+    V3DColor c;
+    switch (rt->type) {
+    case V3D_IT_8:
+        for (int i = 0; i < 4; i++) {
+            c.f[i] = unorm((r[0] >> (i * 8)) & 0xff, 8);
+        }
+        break;
+    case V3D_IT_8I:
+        for (int i = 0; i < 4; i++) {
+            c.u[i] = (int32_t)(int8_t)(r[0] >> (i * 8));
+        }
+        break;
+    case V3D_IT_8UI:
+        for (int i = 0; i < 4; i++) {
+            c.u[i] = (r[0] >> (i * 8)) & 0xff;
+        }
+        break;
+    case V3D_IT_16F:
+        for (int i = 0; i < 4; i++) {
+            c.f[i] = v3d_f16_to_f32(r[i / 2] >> ((i & 1) * 16));
+        }
+        break;
+    case V3D_IT_16I:
+        for (int i = 0; i < 4; i++) {
+            c.u[i] = (int32_t)(int16_t)(r[i / 2] >> ((i & 1) * 16));
+        }
+        break;
+    case V3D_IT_16UI:
+        for (int i = 0; i < 4; i++) {
+            c.u[i] = (r[i / 2] >> ((i & 1) * 16)) & 0xffff;
+        }
+        break;
+    default:
+        memcpy(c.u, r, sizeof(c.u));
+        break;
+    }
+    memcpy(rt->clear, c.u, sizeof(rt->clear));
+}
+
+float v3d_depth_quantize(uint32_t type, float z)
+{
+    if (type == V3D_DEPTH_32F) {
+        return z;
+    }
+    unsigned bits = type == V3D_DEPTH_16 ? 16 : 24;
+    return unorm(to_unorm(z, bits), bits);
+}
+
+void v3d_tlb_clear(V3DTile *t, const V3DFrame *f, bool color, bool zs)
+{
+    if (color) {
+        for (unsigned rt = 0; rt < f->num_rts && rt < V3D_MAX_RT; rt++) {
+            V3DColor c;
+            memcpy(c.u, f->rt[rt].clear, sizeof(c.u));
+            for (int i = 0; i < V3D_TILE_PIXELS; i++) {
+                t->color[rt][i] = c;
+            }
+        }
+    }
+    if (zs) {
+        float z = v3d_depth_quantize(f->depth_type, f->z_clear);
+        for (int i = 0; i < V3D_TILE_PIXELS; i++) {
+            t->z[i] = z;
+        }
+        memset(t->st, f->s_clear, sizeof(t->st));
+    }
+}
+
+/* Output image formats */
+enum {
+    OF_SRGB8_ALPHA8 = 0, OF_SRGB = 1, OF_RGB10_A2UI = 2, OF_RGB10_A2 = 3,
+    OF_ABGR1555 = 4, OF_ABGR1555_AM = 5, OF_ABGR4444 = 6, OF_BGR565 = 7,
+    OF_R11G11B10F = 8, OF_RGBA32F = 9, OF_RG32F = 10, OF_R32F = 11,
+    OF_RGBA32I = 12, OF_RG32I = 13, OF_R32I = 14, OF_RGBA32UI = 15,
+    OF_RG32UI = 16, OF_R32UI = 17, OF_RGBA16F = 18, OF_RG16F = 19,
+    OF_R16F = 20, OF_RGBA16I = 21, OF_RG16I = 22, OF_R16I = 23,
+    OF_RGBA16UI = 24, OF_RG16UI = 25, OF_R16UI = 26, OF_RGBA8 = 27,
+    OF_RGB8 = 28, OF_RG8 = 29, OF_R8 = 30, OF_RGBA8I = 31, OF_RG8I = 32,
+    OF_R8I = 33, OF_RGBA8UI = 34, OF_RG8UI = 35, OF_R8UI = 36,
+    OF_D32F = 40, OF_D24 = 41, OF_D16 = 42, OF_D24S8 = 43, OF_S8 = 44,
+    OF_RGBA5551 = 45,
+};
+
+static uint32_t of_cpp(uint32_t fmt)
+{
+    switch (fmt) {
+    case OF_RGBA32F: case OF_RGBA32I: case OF_RGBA32UI:
+        return 16;
+    case OF_RG32F: case OF_RG32I: case OF_RG32UI:
+    case OF_RGBA16F: case OF_RGBA16I: case OF_RGBA16UI:
+        return 8;
+    case OF_ABGR1555: case OF_ABGR1555_AM: case OF_ABGR4444: case OF_BGR565:
+    case OF_RG16F: case OF_R16F: case OF_RG16I: case OF_R16I:
+    case OF_RG16UI: case OF_R16UI: case OF_RG8: case OF_RG8I: case OF_RG8UI:
+    case OF_D16: case OF_RGBA5551:
+        return 2;
+    case OF_R8: case OF_R8I: case OF_R8UI: case OF_S8:
+        return 1;
+    case OF_RGB8:
+        return 3;
+    default:
+        return 4;
+    }
+}
+
+/* Pack a TLB colour into memory format bytes */
+static void color_encode(uint32_t fmt, const V3DColor *c, bool is_int,
+                         uint8_t *out)
+{
+    const float *f = c->f;
+    const uint32_t *u = c->u;
+    uint32_t w = 0;
+    float ff[4];
+
+    if (is_int) {
+        for (int i = 0; i < 4; i++) {
+            ff[i] = (float)(int32_t)u[i];
+        }
+        f = ff;
+    }
+    switch (fmt) {
+    case OF_SRGB8_ALPHA8:
+    case OF_SRGB:
+        for (int i = 0; i < 4; i++) {
+            out[i] = to_unorm(i < 3 ? linear_to_srgb(f[i]) : f[i], 8);
+        }
+        return;
+    case OF_RGBA8:
+    case OF_RGB8:
+    case OF_RG8:
+    case OF_R8:
+        for (unsigned i = 0; i < of_cpp(fmt); i++) {
+            out[i] = to_unorm(f[i], 8);
+        }
+        return;
+    case OF_RGB10_A2:
+        w = to_unorm(f[0], 10) | to_unorm(f[1], 10) << 10 |
+            to_unorm(f[2], 10) << 20 | to_unorm(f[3], 2) << 30;
+        break;
+    case OF_RGB10_A2UI:
+        w = (u[0] & 0x3ff) | (u[1] & 0x3ff) << 10 | (u[2] & 0x3ff) << 20 |
+            (u[3] & 3) << 30;
+        break;
+    case OF_ABGR1555:
+    case OF_ABGR1555_AM:
+        w = to_unorm(f[3], 1) | to_unorm(f[2], 5) << 1 |
+            to_unorm(f[1], 5) << 6 | to_unorm(f[0], 5) << 11;
+        break;
+    case OF_RGBA5551:
+        w = to_unorm(f[0], 5) | to_unorm(f[1], 5) << 5 |
+            to_unorm(f[2], 5) << 10 | to_unorm(f[3], 1) << 15;
+        break;
+    case OF_ABGR4444:
+        w = to_unorm(f[3], 4) | to_unorm(f[2], 4) << 4 |
+            to_unorm(f[1], 4) << 8 | to_unorm(f[0], 4) << 12;
+        break;
+    case OF_BGR565:
+        w = to_unorm(f[2], 5) | to_unorm(f[1], 6) << 5 |
+            to_unorm(f[0], 5) << 11;
+        break;
+    case OF_R11G11B10F: {
+        /* via half floats */
+        uint32_t h[3];
+        for (int i = 0; i < 3; i++) {
+            h[i] = v3d_f32_to_f16(f[i] > 0.0f ? f[i] : 0.0f);
+        }
+        w = ((h[0] >> 4) & 0x7ff) | ((h[1] >> 4) & 0x7ff) << 11 |
+            ((h[2] >> 5) & 0x3ff) << 22;
+        break;
+    }
+    case OF_RGBA32F: case OF_RG32F: case OF_R32F:
+    case OF_RGBA32I: case OF_RG32I: case OF_R32I:
+    case OF_RGBA32UI: case OF_RG32UI: case OF_R32UI:
+        for (unsigned i = 0; i < of_cpp(fmt) / 4; i++) {
+            stl_le_p(out + i * 4, u[i]);
+        }
+        return;
+    case OF_RGBA16F: case OF_RG16F: case OF_R16F:
+        for (unsigned i = 0; i < of_cpp(fmt) / 2; i++) {
+            stw_le_p(out + i * 2, v3d_f32_to_f16(f[i]));
+        }
+        return;
+    case OF_RGBA16I: case OF_RG16I: case OF_R16I:
+    case OF_RGBA16UI: case OF_RG16UI: case OF_R16UI:
+        for (unsigned i = 0; i < of_cpp(fmt) / 2; i++) {
+            stw_le_p(out + i * 2, u[i]);
+        }
+        return;
+    case OF_RGBA8I: case OF_RG8I: case OF_R8I:
+    case OF_RGBA8UI: case OF_RG8UI: case OF_R8UI:
+        for (unsigned i = 0; i < of_cpp(fmt); i++) {
+            out[i] = u[i];
+        }
+        return;
+    default:
+        w = 0;
+        break;
+    }
+    if (of_cpp(fmt) == 2) {
+        stw_le_p(out, w);
+    } else {
+        stl_le_p(out, w);
+    }
+}
+
+static void color_decode(uint32_t fmt, const uint8_t *in, V3DColor *c,
+                         bool is_int)
+{
+    uint32_t w = of_cpp(fmt) == 2 ? lduw_le_p(in) :
+                 of_cpp(fmt) == 1 ? in[0] : ldl_le_p(in);
+    float *f = c->f;
+    uint32_t *u = c->u;
+
+    f[0] = f[1] = f[2] = 0.0f;
+    f[3] = 1.0f;
+    switch (fmt) {
+    case OF_SRGB8_ALPHA8:
+    case OF_SRGB:
+        for (int i = 0; i < 4; i++) {
+            f[i] = unorm(in[i], 8);
+            if (i < 3) {
+                f[i] = srgb_to_linear(f[i]);
+            }
+        }
+        break;
+    case OF_RGBA8: case OF_RGB8: case OF_RG8: case OF_R8:
+        for (unsigned i = 0; i < of_cpp(fmt); i++) {
+            f[i] = unorm(in[i], 8);
+        }
+        break;
+    case OF_RGB10_A2:
+        f[0] = unorm(w & 0x3ff, 10);
+        f[1] = unorm((w >> 10) & 0x3ff, 10);
+        f[2] = unorm((w >> 20) & 0x3ff, 10);
+        f[3] = unorm(w >> 30, 2);
+        break;
+    case OF_RGB10_A2UI:
+        u[0] = w & 0x3ff;
+        u[1] = (w >> 10) & 0x3ff;
+        u[2] = (w >> 20) & 0x3ff;
+        u[3] = w >> 30;
+        return;
+    case OF_ABGR1555:
+    case OF_ABGR1555_AM:
+        f[3] = w & 1;
+        f[2] = unorm((w >> 1) & 31, 5);
+        f[1] = unorm((w >> 6) & 31, 5);
+        f[0] = unorm((w >> 11) & 31, 5);
+        break;
+    case OF_RGBA5551:
+        f[0] = unorm(w & 31, 5);
+        f[1] = unorm((w >> 5) & 31, 5);
+        f[2] = unorm((w >> 10) & 31, 5);
+        f[3] = (w >> 15) & 1;
+        break;
+    case OF_ABGR4444:
+        f[3] = unorm(w & 15, 4);
+        f[2] = unorm((w >> 4) & 15, 4);
+        f[1] = unorm((w >> 8) & 15, 4);
+        f[0] = unorm((w >> 12) & 15, 4);
+        break;
+    case OF_BGR565:
+        f[2] = unorm(w & 31, 5);
+        f[1] = unorm((w >> 5) & 63, 6);
+        f[0] = unorm((w >> 11) & 31, 5);
+        break;
+    case OF_R11G11B10F:
+        f[0] = v3d_f16_to_f32((w & 0x7ff) << 4);
+        f[1] = v3d_f16_to_f32(((w >> 11) & 0x7ff) << 4);
+        f[2] = v3d_f16_to_f32(((w >> 22) & 0x3ff) << 5);
+        break;
+    case OF_RGBA32F: case OF_RG32F: case OF_R32F:
+    case OF_RGBA32I: case OF_RG32I: case OF_R32I:
+    case OF_RGBA32UI: case OF_RG32UI: case OF_R32UI:
+        if (is_int) {
+            u[0] = u[1] = u[2] = 0;
+            u[3] = 1;
+        }
+        for (unsigned i = 0; i < of_cpp(fmt) / 4; i++) {
+            u[i] = ldl_le_p(in + i * 4);
+        }
+        return;
+    case OF_RGBA16F: case OF_RG16F: case OF_R16F:
+        for (unsigned i = 0; i < of_cpp(fmt) / 2; i++) {
+            f[i] = v3d_f16_to_f32(lduw_le_p(in + i * 2));
+        }
+        break;
+    case OF_RGBA16I: case OF_RG16I: case OF_R16I:
+        u[0] = u[1] = u[2] = 0;
+        u[3] = 1;
+        for (unsigned i = 0; i < of_cpp(fmt) / 2; i++) {
+            u[i] = (int32_t)(int16_t)lduw_le_p(in + i * 2);
+        }
+        return;
+    case OF_RGBA16UI: case OF_RG16UI: case OF_R16UI:
+        u[0] = u[1] = u[2] = 0;
+        u[3] = 1;
+        for (unsigned i = 0; i < of_cpp(fmt) / 2; i++) {
+            u[i] = lduw_le_p(in + i * 2);
+        }
+        return;
+    case OF_RGBA8I: case OF_RG8I: case OF_R8I:
+        u[0] = u[1] = u[2] = 0;
+        u[3] = 1;
+        for (unsigned i = 0; i < of_cpp(fmt); i++) {
+            u[i] = (int32_t)(int8_t)in[i];
+        }
+        return;
+    case OF_RGBA8UI: case OF_RG8UI: case OF_R8UI:
+        u[0] = u[1] = u[2] = 0;
+        u[3] = 1;
+        for (unsigned i = 0; i < of_cpp(fmt); i++) {
+            u[i] = in[i];
+        }
+        return;
+    default:
+        break;
+    }
+    if (is_int) {
+        for (int i = 0; i < 4; i++) {
+            u[i] = (uint32_t)(int32_t)f[i];
+        }
+    }
+}
+
+/* Common walk over the pixels of the tile for a load or store */
+typedef struct TileXfer {
+    uint32_t buffer, layout, fmt, addr, stride_or_ub, height;
+    bool rb_swap, reverse, flip_y, clear_after, force_a1;
+} TileXfer;
+
+static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
+{
+    if (store) {
+        struct V3D71_STORE_TILE_BUFFER_GENERAL st;
+        V3D71_STORE_TILE_BUFFER_GENERAL_unpack(p, &st);
+        x->buffer = st.buffer_to_store;
+        x->layout = st.memory_format;
+        x->fmt = st.output_image_format;
+        x->addr = st.address;
+        x->stride_or_ub = st.height_in_ub_or_stride;
+        x->height = st.height;
+        x->rb_swap = st.r_b_swap;
+        x->reverse = st.channel_reverse;
+        x->flip_y = st.flip_y;
+        x->clear_after = st.clear_buffer_being_stored;
+        x->force_a1 = false;
+    } else {
+        struct V3D71_LOAD_TILE_BUFFER_GENERAL ld;
+        V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(p, &ld);
+        x->buffer = ld.buffer_to_load;
+        x->layout = ld.memory_format;
+        x->fmt = ld.input_image_format;
+        x->addr = ld.address;
+        x->stride_or_ub = ld.height_in_ub_or_stride;
+        x->height = ld.height;
+        x->rb_swap = ld.r_b_swap;
+        x->reverse = ld.channel_reverse;
+        x->flip_y = ld.flip_y;
+        x->clear_after = false;
+        x->force_a1 = ld.force_alpha_1;
+    }
+}
+
+static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
+                     const uint8_t *packet, bool store)
+{
+    TileXfer x;
+    uint32_t cpp, stride = 0, mb_h = 0;
+    uint32_t w = MIN(f->tile_w, f->width > (uint32_t)t->x0 ?
+                     f->width - t->x0 : 0);
+    uint32_t h = MIN(f->tile_h, f->height > (uint32_t)t->y0 ?
+                     f->height - t->y0 : 0);
+
+    xfer_unpack(packet, &x, store);
+    if (x.buffer == 8) {        /* NONE */
+        return;
+    }
+    if (x.buffer == 10 && x.fmt != OF_S8 && x.fmt != OF_D24S8) {
+        x.fmt = OF_S8;
+    }
+    cpp = of_cpp(x.fmt);
+    if (x.layout == V3D_LAYOUT_RASTER) {
+        stride = x.stride_or_ub;
+    } else {
+        mb_h = x.stride_or_ub;
+    }
+
+    for (uint32_t py = 0; py < h; py++) {
+        uint32_t y = t->y0 + py;
+        if (x.flip_y && x.height) {
+            y = x.height - 1 - y;
+        }
+        for (uint32_t px = 0; px < w; px++) {
+            uint32_t xx = t->x0 + px;
+            uint32_t va = x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
+                                                    stride, mb_h);
+            int idx = py * V3D_MAX_TILE_DIM + px;
+            uint8_t buf[16];
+
+            if (x.buffer < V3D_MAX_RT) {
+                const V3DRTConfig *rt = &f->rt[x.buffer];
+                bool is_int = type_is_int(rt->type);
+                V3DColor c;
+                if (store) {
+                    c = t->color[x.buffer][idx];
+                    if (x.rb_swap) {
+                        uint32_t tmp = c.u[0];
+                        c.u[0] = c.u[2];
+                        c.u[2] = tmp;
+                    }
+                    color_encode(x.fmt, &c, is_int, buf);
+                    v3d_mem_write(mem, va, buf, cpp);
+                } else {
+                    v3d_mem_read(mem, va, buf, cpp);
+                    color_decode(x.fmt, buf, &c, is_int);
+                    if (x.rb_swap) {
+                        uint32_t tmp = c.u[0];
+                        c.u[0] = c.u[2];
+                        c.u[2] = tmp;
+                    }
+                    if (x.force_a1) {
+                        if (is_int) {
+                            c.u[3] = 1;
+                        } else {
+                            c.f[3] = 1.0f;
+                        }
+                    }
+                    rt_quantize(rt, &c);
+                    t->color[x.buffer][idx] = c;
+                }
+                continue;
+            }
+
+            /* depth / stencil */
+            bool do_z = x.buffer == 9 || x.buffer == 11;
+            bool do_s = x.buffer == 10 || x.buffer == 11;
+            if (store) {
+                uint32_t v;
+                switch (x.fmt) {
+                case OF_D32F:
+                    if (do_z) {
+                        v = v3d_fui(t->z[idx]);
+                        v3d_mem_write(mem, va, &v, 4);
+                    }
+                    break;
+                case OF_D16:
+                    if (do_z) {
+                        uint16_t hv = to_unorm(t->z[idx], 16);
+                        v3d_mem_write(mem, va, &hv, 2);
+                    }
+                    break;
+                case OF_S8:
+                    if (do_s) {
+                        v3d_mem_write(mem, va, &t->st[idx], 1);
+                    }
+                    break;
+                default:        /* d24s8, d24 */
+                    v = (do_z && do_s) ? 0 : v3d_ld32(mem, va);
+                    if (do_z) {
+                        v = (v & 0xff) | to_unorm(t->z[idx], 24) << 8;
+                    }
+                    if (do_s) {
+                        v = (v & ~0xffu) | t->st[idx];
+                    }
+                    v3d_st32(mem, va, v);
+                    break;
+                }
+            } else {
+                switch (x.fmt) {
+                case OF_D32F:
+                    if (do_z) {
+                        t->z[idx] = v3d_depth_quantize(f->depth_type,
+                                        v3d_uif(v3d_ld32(mem, va)));
+                    }
+                    break;
+                case OF_D16: {
+                    uint16_t hv;
+                    v3d_mem_read(mem, va, &hv, 2);
+                    if (do_z) {
+                        t->z[idx] = v3d_depth_quantize(f->depth_type,
+                                        unorm(le16_to_cpu(hv), 16));
+                    }
+                    break;
+                }
+                case OF_S8:
+                    if (do_s) {
+                        v3d_mem_read(mem, va, &t->st[idx], 1);
+                    }
+                    break;
+                default: {
+                    uint32_t v = v3d_ld32(mem, va);
+                    if (do_z) {
+                        t->z[idx] = v3d_depth_quantize(f->depth_type,
+                                                       unorm(v >> 8, 24));
+                    }
+                    if (do_s) {
+                        t->st[idx] = v;
+                    }
+                    break;
+                }
+                }
+            }
+        }
+    }
+
+    if (store && x.clear_after) {
+        if (x.buffer < V3D_MAX_RT) {
+            V3DColor c;
+            memcpy(c.u, f->rt[x.buffer].clear, sizeof(c.u));
+            for (int i = 0; i < V3D_TILE_PIXELS; i++) {
+                t->color[x.buffer][i] = c;
+            }
+        } else {
+            v3d_tlb_clear(t, f, false, true);
+        }
+    }
+}
+
+void v3d_tlb_load(V3DMem *mem, V3DTile *t, const V3DFrame *f,
+                  const uint8_t *packet)
+{
+    tlb_xfer(mem, t, f, packet, false);
+}
+
+void v3d_tlb_store(V3DMem *mem, V3DTile *t, const V3DFrame *f,
+                   const uint8_t *packet)
+{
+    tlb_xfer(mem, t, f, packet, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Colour writes */
+
+static float blend_factor(uint32_t fac, int ch, const float *s,
+                          const float *d, const float *k)
+{
+    switch (fac) {
+    case 0:
+        return 0.0f;
+    case 1:
+        return 1.0f;
+    case 2:
+        return s[ch];
+    case 3:
+        return 1.0f - s[ch];
+    case 4:
+        return d[ch];
+    case 5:
+        return 1.0f - d[ch];
+    case 6:
+        return s[3];
+    case 7:
+        return 1.0f - s[3];
+    case 8:
+        return d[3];
+    case 9:
+        return 1.0f - d[3];
+    case 10:
+        return k[ch];
+    case 11:
+        return 1.0f - k[ch];
+    case 12:
+        return k[3];
+    case 13:
+        return 1.0f - k[3];
+    case 14:
+        return ch == 3 ? 1.0f : MIN(s[3], 1.0f - d[3]);
+    default:
+        return 0.0f;
+    }
+}
+
+static float blend_op(uint32_t mode, float s, float fs, float d, float fd)
+{
+    switch (mode) {
+    case 0:
+        return s * fs + d * fd;
+    case 1:
+        return s * fs - d * fd;
+    case 2:
+        return d * fd - s * fs;
+    case 3:
+        return MIN(s, d);
+    case 4:
+        return MAX(s, d);
+    case 5:
+        return s * d;
+    case 6:
+        return s + d - s * d;
+    case 7:
+        return MIN(s, d);
+    case 8:
+        return MAX(s, d);
+    default:
+        return s;
+    }
+}
+
+void v3d_tlb_color_write(V3DTile *t, const V3DFrame *f,
+                         const V3DDrawState *st, int rt, int idx,
+                         const V3DColor *src, bool src_is_f32)
+{
+    const V3DRTConfig *cfg = &f->rt[rt];
+    V3DColor *dst = &t->color[rt][idx];
+    V3DColor res = *src;
+    uint32_t wmask = (st->color_mask >> (rt * 4)) & 0xf;
+    bool is_int = type_is_int(cfg->type);
+
+    if (!is_int && (st->cfg & (1u << 27)) && (st->blend_enables & (1u << rt))) {
+        const V3DBlendCfg *b = &st->blend[rt];
+        float s[4], d[4];
+        for (int i = 0; i < 4; i++) {
+            s[i] = src->f[i];
+            d[i] = dst->f[i];
+            if (cfg->type == V3D_IT_8 || cfg->clamp_norm) {
+                s[i] = s[i] > 0.0f ? (s[i] > 1.0f ? 1.0f : s[i]) : 0.0f;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            bool a = i == 3;
+            uint32_t mode = a ? b->amode : b->cmode;
+            float fs = blend_factor(a ? b->asrc : b->csrc, i, s, d,
+                                    st->blend_color);
+            float fd = blend_factor(a ? b->adst : b->cdst, i, s, d,
+                                    st->blend_color);
+            res.f[i] = blend_op(mode, s[i], fs, d[i], fd);
+        }
+    }
+    rt_quantize(cfg, &res);
+    for (int i = 0; i < 4; i++) {
+        if (!(wmask & (1u << i))) {
+            dst->u[i] = res.u[i];
+        }
+    }
+}

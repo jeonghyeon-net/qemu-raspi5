@@ -10,5 +10,8 @@ system_ss.add(when: 'CONFIG_BCM2712_V3D', if_true: [files(
   'v3d_qpu.c',
   'v3d_csd.c',
   'v3d_tex.c',
+  'v3d_cl.c',
+  'v3d_raster.c',
+  'v3d_tlb.c',
   'v3d_exec_stub.c',
 ), declare_dependency(link_with: v3d_mesa)])
