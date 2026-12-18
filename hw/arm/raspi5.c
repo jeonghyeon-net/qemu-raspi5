@@ -14,6 +14,7 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/arm/boot.h"
@@ -290,6 +291,7 @@ static void raspi5_init(MachineState *machine)
                                 machine->audiodev, &error_abort);
     }
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
+    s->fw.cooling_fan = s->soc.rp1 && s->soc.rp1->fan_max_rpm;
     raspi5_attach_hat(s);
     raspi5_attach_cameras(s);
     s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
@@ -419,6 +421,36 @@ static void raspi5_set_cam_image(Object *obj, const char *v, Error **errp)
     s->cam_image = g_strdup(v);
 }
 
+static void raspi5_get_temperature(Object *obj, Visitor *v,
+                                   const char *name, void *opaque,
+                                   Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    visit_type_uint32(v, name, &s->temperature, errp);
+}
+
+/* Settable at run time: the thermal sensor follows at once */
+static void raspi5_set_temperature(Object *obj, Visitor *v,
+                                   const char *name, void *opaque,
+                                   Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+    uint32_t t;
+
+    if (!visit_type_uint32(v, name, &t, errp)) {
+        return;
+    }
+    if (t > 150000) {
+        error_setg(errp, "temperature must be at most 150000 (150 C)");
+        return;
+    }
+    s->temperature = t;
+    if (DEVICE(&s->soc.thermal)->realized) {
+        s->soc.thermal.temperature = t;
+    }
+}
+
 static void raspi5_instance_init(Object *obj)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
@@ -447,10 +479,12 @@ static void raspi5_instance_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "fb-bpp",
         "Firmware frame buffer depth, 16 or 32 (default 32)");
-    object_property_add_uint32_ptr(obj, "temperature", &s->temperature,
-                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add(obj, "temperature", "uint32", NULL,
+                        raspi5_get_temperature, raspi5_set_temperature,
+                        NULL, NULL);
     object_property_set_description(obj, "temperature",
-        "SoC temperature in millidegrees Celsius (default 45000)");
+        "SoC temperature in millidegrees Celsius (default 45000); can be "
+        "changed at run time (qom-set /machine temperature 70000)");
     object_property_add_bool(obj, "kms-fallback", raspi5_get_kms_fallback,
                              raspi5_set_kms_fallback);
     object_property_set_description(obj, "kms-fallback",

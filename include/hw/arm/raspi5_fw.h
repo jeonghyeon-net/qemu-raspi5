@@ -32,6 +32,8 @@ typedef struct Raspi5FwDtInfo {
      * console, as the firmware's fallback for a headless KMS boot.
      */
     bool kms_fallback;
+    /* a fan on the fan connector: enable /cooling_fan as the firmware does */
+    bool cooling_fan;
 } Raspi5FwDtInfo;
 
 /* VideoCore log ("vclog -m"): /chosen/log, at the bottom of the carve-out */

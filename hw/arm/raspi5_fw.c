@@ -20,7 +20,10 @@
  *   (dtoverlay=vc4-kms-v3d), with the KMS nodes disabled since QEMU has
  *   no HVS/HDMI (Raspi5FwDtInfo.kms_fallback);
  * - the HEVC decoder, which is not
- *   modelled, disabled.
+ *   modelled, disabled;
+ * - the fan (pwm-fan "cooling_fan") enabled when one is connected, which
+ *   the firmware does on its own ("enabled automatically by the
+ *   firmware", overlays/README).
  */
 
 #include "qemu/osdep.h"
@@ -351,6 +354,16 @@ bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *fi)
     raspi5_fw_chosen(fdt, fi);
     raspi5_fw_addresses(fdt, fi);
     raspi5_fw_absent(fdt);
+    if (fi->cooling_fan) {
+        int fan = raspi5_fw_symbol(fdt, "fan");
+
+        /* as dtparam=cooling_fan: the fan and its PWM (rp1_pwm1) */
+        if (fan >= 0 && fdt_node_check_compatible(fdt, fan, "pwm-fan") == 0) {
+            raspi5_fw_set_status(fdt, fan, "okay");
+            raspi5_fw_set_status(fdt, raspi5_fw_symbol(fdt, "rp1_pwm1"),
+                                 "okay");
+        }
+    }
     return raspi5_fw_display(fdt, fi);
 }
 
