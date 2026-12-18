@@ -138,6 +138,7 @@ typedef struct BTConn {
     bool auth_pending;
     bool paging;                /* the peer paged the host */
     bool peer_auth;             /* ...and is authenticating the link */
+    QEMUTimer *page_timer;
     GByteArray *rx;             /* L2CAP frame reassembly */
 } BTConn;
 
@@ -471,6 +472,17 @@ static void bt_peer_disconnect(void *opaque)
     bt_conn_down(c->s, c, HCI_ERR_REMOTE_USER_TERM, true);
 }
 
+/* The host did not answer the peer's Connection Request */
+static void bt_page_timeout(void *opaque)
+{
+    BTConn *c = opaque;
+
+    if (c->paging) {
+        c->paging = false;
+        bt_virt_peer_disconnected(c->s->peers[c->idx]);
+    }
+}
+
 /* Keyboard -> host: Connection Request (host accepts or rejects it) */
 static bool bt_peer_page_host(void *opaque)
 {
@@ -485,6 +497,7 @@ static bool bt_peer_page_host(void *opaque)
         return false;                   /* page scan disabled */
     }
     c->paging = true;
+    timer_mod(c->page_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5000);
     memcpy(ev, s->peer_bdaddr, 6);
     ev[6] = 0x40;                       /* Peripheral, Keyboard */
     ev[7] = 0x05;
@@ -514,6 +527,7 @@ static void bt_conn_up(BCM43xxBTChardev *s, BTConn *c,
     g_byte_array_set_size(c->rx, 0);
     trace_bcm43xx_bt_conn(bt_conn_handle(c), c->idx, 1, 0);
     c->paging = false;
+    timer_del(c->page_timer);
     bt_virt_peer_connected(s->peers[c->idx], host_addr, host_addr_type,
                            peer_initiated);
 }
@@ -656,6 +670,7 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
         bt_cmd_status(s, op, 0);
         if (op == 0x040a) {
             c->paging = false;
+            timer_del(c->page_timer);
             r[0] = p[6] ?: HCI_ERR_CONN_FAIL_EST;
             memcpy(&r[3], p, 6);
             r[9] = 0x01;
@@ -957,6 +972,7 @@ static void bt_reset(BCM43xxBTChardev *s)
         bt_conn_down(s, &s->conns[i], HCI_ERR_LOCAL_HOST_TERM, false);
         if (s->conns[i].paging) {
             s->conns[i].paging = false;
+            timer_del(s->conns[i].page_timer);
             bt_virt_peer_disconnected(s->peers[i]);
         }
     }
@@ -1421,6 +1437,8 @@ static void bt_peers_init(BCM43xxBTChardev *s)
         s->conns[i].s = s;
         s->conns[i].idx = i;
         s->conns[i].rx = g_byte_array_new();
+        s->conns[i].page_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                              bt_page_timeout, &s->conns[i]);
     }
     s->peers[PEER_KBD] = bt_virt_peer_new(BT_PEER_HID_KEYBOARD, peer,
                                           PEER_NAME_BREDR, &bt_peer_ops,
@@ -1501,6 +1519,7 @@ static void bt_chr_finalize(Object *obj)
     for (i = 0; i < BT_NUM_PEERS; i++) {
         bt_virt_peer_free(s->peers[i]);
         g_byte_array_free(s->conns[i].rx, true);
+        timer_free(s->conns[i].page_timer);
     }
     timer_free(s->inquiry_timer);
     timer_free(s->le_scan_timer);

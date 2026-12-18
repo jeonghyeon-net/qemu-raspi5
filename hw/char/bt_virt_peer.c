@@ -1315,8 +1315,7 @@ static void rfcomm_flush(BTVirtPeer *p)
            (!p->rfc_cfc || p->rfc_tx_credits > 0)) {
         size_t n = MIN(p->rfc_txq->len, p->rfc_mtu);
 
-        rfcomm_send(p, SPP_DLCI, RFCOMM_UIH, false, p->rfc_cfc ? 1 : -1,
-                    p->rfc_txq->data, n);
+        rfcomm_send(p, SPP_DLCI, RFCOMM_UIH, false, -1, p->rfc_txq->data, n);
         g_byte_array_remove_range(p->rfc_txq, 0, n);
         p->rfc_tx_credits--;
     }
