@@ -306,3 +306,13 @@ config QCOM_QDSP6SS_CLK
 
 config BRCMSTB_RESET
     bool
+
+config RP1
+    bool
+    select PCI_EXPRESS
+    select MSI_NONBROKEN
+    select PL011
+    select CADENCE
+    select USB_DWC3
+    select DESIGNWARE_I2C
+    select UNIMP

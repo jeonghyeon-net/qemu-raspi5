@@ -183,3 +183,4 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
 # Qualcomm Hexagon DSP subsystems
 system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
 system_ss.add(when: 'CONFIG_BRCMSTB_RESET', if_true: files('brcmstb_reset.c'))
+system_ss.add(when: 'CONFIG_RP1', if_true: files('rp1.c'))

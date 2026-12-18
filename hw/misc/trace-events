@@ -481,3 +481,9 @@ brcmstb_reset_write(uint64_t offset, uint64_t value) "0x%02"PRIx64" = 0x%08"PRIx
 brcmstb_rescal_read(uint64_t offset, uint32_t value) "0x%02"PRIx64" = 0x%08x"
 brcmstb_rescal_write(uint64_t offset, uint64_t value) "0x%02"PRIx64" = 0x%08"PRIx64
 
+# rp1.c
+rp1_msix(unsigned src, int level, uint32_t cfg) "source %u level %d cfg 0x%x"
+rp1_intx(int level) "INTA %d"
+rp1_source(int src, int level) "source %d level %d"
+rp1_cfg(unsigned src, uint32_t cfg) "source %u cfg 0x%x"
+rp1_mbox(uint32_t msg, uint32_t op) "msg 0x%x op 0x%x"
