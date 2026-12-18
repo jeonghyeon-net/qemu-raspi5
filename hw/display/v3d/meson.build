@@ -1,4 +1,14 @@
-system_ss.add(when: 'CONFIG_BCM2712_V3D', if_true: files(
+# Mesa's QPU instruction decoder (MIT), see mesa/README
+v3d_mesa = static_library('v3d_mesa',
+  files('mesa/qpu_instr.c', 'mesa/qpu_pack.c', 'mesa/qpu_disasm.c'),
+  c_args: ['-Wno-unused-parameter', '-Wno-sign-compare',
+           '-Wno-missing-prototypes', '-Wno-shadow', '-w'],
+  build_by_default: false)
+
+system_ss.add(when: 'CONFIG_BCM2712_V3D', if_true: [files(
   'v3d_dev.c',
+  'v3d_qpu.c',
+  'v3d_csd.c',
+  'v3d_tex.c',
   'v3d_exec_stub.c',
-))
+), declare_dependency(link_with: v3d_mesa)])
