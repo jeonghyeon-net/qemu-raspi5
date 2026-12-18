@@ -93,3 +93,4 @@ specific_ss.add(when: ['CONFIG_KVM', 'CONFIG_LOONGARCH_EXTIOI'],
 specific_ss.add(when: 'CONFIG_LOONGARCH_DINTC', if_true: files('loongarch_dintc.c'))
 specific_ss.add(when: ['CONFIG_KVM', 'CONFIG_LOONGARCH_DINTC'],
                if_true: files('loongarch_dintc_kvm.c'))
+system_ss.add(when: 'CONFIG_BRCMSTB_L2_INTC', if_true: files('brcmstb_l2_intc.c'))

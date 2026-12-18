@@ -361,3 +361,9 @@ loongarch_extioi_writew(uint64_t addr, uint64_t val) "addr: 0x%"PRIx64 "val: 0x%
 # riscv_aplic.c
 riscv_aplic_read(uint64_t offset, unsigned size, uint64_t value) "offset: 0x%" PRIx64 ", size: %u, value: 0x%" PRIx64
 riscv_aplic_write(uint64_t offset, unsigned size, uint64_t value) "offset: 0x%" PRIx64 ", size: %u, value: 0x%" PRIx64
+
+# brcmstb_l2_intc.c
+brcmstb_l2_intc_update(const char *path, uint32_t pending) "%s: pending 0x%08x"
+brcmstb_l2_intc_set_irq(const char *path, int n, int level) "%s: input %d <- %d"
+brcmstb_l2_intc_read(const char *path, uint64_t offset, uint32_t value) "%s: [0x%02" PRIx64 "] -> 0x%08x"
+brcmstb_l2_intc_write(const char *path, uint64_t offset, uint64_t value) "%s: [0x%02" PRIx64 "] <- 0x%08" PRIx64
