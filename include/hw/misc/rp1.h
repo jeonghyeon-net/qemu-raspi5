@@ -13,6 +13,9 @@
 #include "hw/i2c/designware_i2c.h"
 #include "hw/usb/hcd-dwc3.h"
 #include "hw/gpio/rp1_gpio.h"
+#include "hw/dma/dw_axi_dmac.h"
+#include "hw/audio/dw_i2s.h"
+#include "hw/ssi/dw_apb_ssi.h"
 #include "hw/misc/unimp.h"
 #include "qom/object.h"
 
@@ -28,6 +31,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 #define RP1_NUM_UARTS           6
 #define RP1_NUM_I2C             7
 #define RP1_NUM_USB             2
+#define RP1_NUM_I2S             3
+#define RP1_NUM_SPI             9           /* SPI0..8; SPI4/7 are slaves */
 
 #define RP1_BAR0_SIZE           0x4000      /* MSI-X table + PBA */
 #define RP1_BAR1_SIZE           0x400000    /* peripherals */
@@ -96,6 +101,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 #define RP1_FW_SHMEM_OFFSET     0xff00      /* in SRAM */
 #define RP1_FW_SHMEM_SIZE       0x100
 
+#define RP1_SPI_MAX_CS          4
+
+/*
+ * Chip select k of SPI n as seen by a device on bus "rp1-spiN": the
+ * header pin's level, or the controller's own CSn[k] while the pin is
+ * switched to that SPI function (see rp1_spi_cs_update())
+ */
+typedef struct RP1SPIChipSelect {
+    struct RP1State *rp1;
+    int pin;                    /* GPIO carrying CSn[k], -1 if none */
+    uint8_t funcsel;            /* its SPI function number */
+    bool native;                /* the controller's CSn[k] output */
+    bool pad;                   /* the pin's level */
+    bool pad_connected;
+    bool level;
+    qemu_irq out;               /* the device's chip select input */
+} RP1SPIChipSelect;
+
 struct RP1State {
     /*< private >*/
     PCIDevice parent_obj;
@@ -116,7 +139,6 @@ struct RP1State {
     MemoryRegion apbs_mr;
     MemoryRegion adc_mr;
     MemoryRegion xosc_mr;
-    MemoryRegion dma_stub_mr;
     MemoryRegion storage_mr[4]; /* RESETS, PWM0, PWM1, ETH_CFG */
 
     UnimplementedDeviceState periph;
@@ -125,6 +147,15 @@ struct RP1State {
     DesignWareI2CState i2c[RP1_NUM_I2C];
     USBDWC3 usb[RP1_NUM_USB];
     RP1GPIOState gpio;
+    DWAxiDMACState dmac;
+    DWI2SState i2s[RP1_NUM_I2S];
+    DWApbSSIState spi[RP1_NUM_SPI];     /* master instances only */
+
+    RP1SPIChipSelect spi_cs[RP1_NUM_SPI][RP1_SPI_MAX_CS];
+    Notifier machine_done;
+
+    char *audiodev;             /* for the I2S blocks */
+    uint64_t i2s_sclk;          /* clk_i2s rate last given to I2S0 */
 
     QEMUBH *fw_bh;
 
@@ -142,7 +173,6 @@ struct RP1State {
     uint32_t adc_result;
     uint32_t adc_regs[0x30 / 4];
     uint32_t xosc[0x20 / 4];
-    uint32_t dma_regs[0x1000 / 4];
     uint32_t storage[4][0x100 / 4];
 };
 
@@ -160,6 +190,9 @@ qemu_irq rp1_get_source_irq(RP1State *s, int source);
 
 /* Root of RP1's bus-master address space, for a device's "dma" link */
 MemoryRegion *rp1_get_dma_mr(RP1State *s);
+
+/* SPI instance @n (0..8) if it is a modelled master, else NULL */
+DWApbSSIState *rp1_get_spi(RP1State *s, int n);
 
 /* GPIO pins 0..53: qdev named GPIOs on the RP1 device */
 #define RP1_GPIO_IN_NAME        "rp1-gpio-in"

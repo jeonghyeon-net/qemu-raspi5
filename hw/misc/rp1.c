@@ -30,9 +30,14 @@
  *   0x100000 ETH          Cadence GEM, PHY at MDIO address 1
  *   0x104000 ETH_CFG      read/write storage
  *   0x108000 PCIE_APBS    per-source MSI-X configuration
+ *   0x04c000 SPI8, 0x050000 SPI0..7 (step 0x4000)
+ *                         DesignWare APB SSI masters (SPI4 and SPI7 are
+ *                         slave instances and not modelled), SSI buses
+ *                         "rp1-spiN"; DMA handshakes as in rp1.h
+ *   0x0a0000 I2S0..2      DesignWare I2S (I2S0 clock producer, clocked
+ *                         by clk_i2s; I2S1/2 clock consumers)
  *   0x150000 XOSC         reports a stable crystal
- *   0x188000 DMA          DesignWare AXI DMAC placeholder: registers kept,
- *                         reset self-clears, channels never run
+ *   0x188000 DMA          DesignWare AXI DMAC, 8 channels, 64 handshakes
  *   0x200000 USBHOST0     DWC3 / xHCI
  *   0x300000 USBHOST1     DWC3 / xHCI
  *   the rest              RAZ/WI, logged with -d unimp
@@ -66,6 +71,9 @@
 #include "hw/pci/pci_ids.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/system.h"
+#include "qemu/error-report.h"
+#include "hw/ssi/ssi.h"
 #include "trace.h"
 #include "rp1_clocks_reset.h"
 
@@ -131,10 +139,60 @@
 #define XOSC_STATUS_STABLE      BIT(31)
 #define XOSC_STATUS_ENABLED     BIT(12)
 
-/* DW AXI DMAC */
-#define DMAC_CHEN               0x18
-#define DMAC_CHEN_HI            0x1c
-#define DMAC_RESET              0x58
+/* clk_i2s and the audio PLL (clk-rp1.c) */
+#define RP1_XOSC_HZ             50000000ULL
+#define CLK_PLL_AUDIO_FBDIV_INT 0x0c008
+#define CLK_PLL_AUDIO_FBDIV_FRAC 0x0c00c
+#define CLK_PLL_AUDIO_PRIM      0x0c010
+#define CLK_PLL_AUDIO_SEC       0x0c014
+#define CLK_I2S_CTRL            0x000b4
+#define CLK_I2S_DIV_INT         0x000b8
+#define CLK_CTRL_ENABLE         BIT(11)
+
+/*
+ * Instances: offset, interrupt source, DMA handshakes (TX, RX) and the
+ * number of chip selects (datasheet 3.6.1); num_cs 0 = slave instance
+ */
+static const struct {
+    hwaddr base;
+    int irq;
+    int dreq_tx, dreq_rx;
+    unsigned num_cs;
+} rp1_spi_info[RP1_NUM_SPI] = {
+    { 0x050000, 19, 0x0d, 0x0c, 4 },
+    { 0x054000, 20, 0x0f, 0x0e, 3 },
+    { 0x058000, 21, 0x11, 0x10, 2 },
+    { 0x05c000, 22, 0x13, 0x12, 2 },
+    { 0x060000, 23, 0x15, 0x14, 0 },    /* SPI4: slave */
+    { 0x064000, 24, 0x17, 0x16, 2 },
+    { 0x068000, 54, 0x33, 0x32, 3 },
+    { 0x06c000, 55, 0x35, 0x34, 0 },    /* SPI7: slave */
+    { 0x04c000, 56, 0x37, 0x36, 2 },
+};
+
+/*
+ * Chip-select pins on the GPIO header (datasheet 3.1.1 function table):
+ * pin, function number. SPI6 and SPI8 are on bank 1/2 pins only.
+ */
+static const struct {
+    int8_t pin;
+    uint8_t funcsel;
+} rp1_spi_cs_pin[RP1_NUM_SPI][RP1_SPI_MAX_CS] = {
+    [0] = { { 8, 0 }, { 7, 0 }, { 3, 0 }, { 2, 0 } },
+    [1] = { { 18, 0 }, { 17, 0 }, { 16, 0 }, { -1 } },
+    [2] = { { 0, 8 }, { 24, 8 }, { -1 }, { -1 } },
+    [3] = { { 4, 8 }, { 25, 8 }, { -1 }, { -1 } },
+    [4] = { { -1 }, { -1 }, { -1 }, { -1 } },
+    [5] = { { 12, 8 }, { 26, 8 }, { -1 }, { -1 } },
+    [6] = { { -1 }, { -1 }, { -1 }, { -1 } },
+    [7] = { { -1 }, { -1 }, { -1 }, { -1 } },
+    [8] = { { -1 }, { -1 }, { -1 }, { -1 } },
+};
+
+/* I2S0..2: DMA handshakes TX, RX */
+static const int rp1_i2s_dreq[RP1_NUM_I2S][2] = {
+    { 0x20, 0x1f }, { 0x22, 0x21 }, { 0x24, 0x23 },
+};
 
 /* Atomic register access types, by address bits 13:12 */
 enum {
@@ -463,6 +521,56 @@ static const MemoryRegionOps rp1_syscfg_ops = {
  * block with atomic aliases
  */
 
+/*
+ * clk_i2s, as clk-rp1.c computes it: AUXSRC 0 = xosc, 1 = pll_audio
+ * (core / (PRIM.DIV1 * PRIM.DIV2)), 2 = pll_audio_sec (core / SEC.DIV),
+ * divided by DIV_INT (0 = 65536). The GPCLK sources are not modelled.
+ */
+static uint64_t rp1_i2s_clock_rate(RP1State *s)
+{
+    uint32_t ctrl = s->clk[CLK_I2S_CTRL / 4];
+    uint32_t div = s->clk[CLK_I2S_DIV_INT / 4] & 0xff;
+    uint32_t prim = s->clk[CLK_PLL_AUDIO_PRIM / 4];
+    uint32_t sec = s->clk[CLK_PLL_AUDIO_SEC / 4];
+    uint64_t core, parent;
+    unsigned d1, d2, ds;
+
+    if (!(ctrl & CLK_CTRL_ENABLE)) {
+        return 0;
+    }
+    core = (RP1_XOSC_HZ *
+            (((uint64_t)s->clk[CLK_PLL_AUDIO_FBDIV_INT / 4] << 24) +
+             (s->clk[CLK_PLL_AUDIO_FBDIV_FRAC / 4] & 0xffffff)) +
+            (1 << 23)) >> 24;
+    switch (extract32(ctrl, 5, 5)) {
+    case 0:
+        parent = RP1_XOSC_HZ;
+        break;
+    case 1:
+        d1 = extract32(prim, 16, 3);
+        d2 = extract32(prim, 12, 3);
+        parent = d1 && d2 ? core / (d1 * d2) : 0;
+        break;
+    case 2:
+        ds = extract32(sec, 8, 5);
+        parent = ds ? core / ds : 0;
+        break;
+    default:
+        return 0;
+    }
+    return parent / (div ? div : 65536);
+}
+
+static void rp1_update_i2s_clock(RP1State *s)
+{
+    uint64_t hz = rp1_i2s_clock_rate(s);
+
+    if (hz != s->i2s_sclk) {
+        s->i2s_sclk = hz;
+        dw_i2s_set_sclk_freq(&s->i2s[0], hz);
+    }
+}
+
 static hwaddr rp1_clk_reg(hwaddr addr)
 {
     return addr & ~(hwaddr)0x3000;
@@ -505,6 +613,7 @@ static void rp1_clk_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     }
     s->clk[reg / 4] = rp1_atomic(s->clk[reg / 4], value, (addr >> 12) & 3);
+    rp1_update_i2s_clock(s);
 }
 
 static const MemoryRegionOps rp1_clk_ops = {
@@ -612,49 +721,6 @@ static const MemoryRegionOps rp1_xosc_ops = {
 };
 
 /*
- * DW AXI DMAC placeholder: the registers keep what is written, a
- * DMAC_RESET clears them and self-clears, and channels are never seen
- * enabled. A real model can replace it with rp1_map_peripheral().
- */
-
-static uint64_t rp1_dma_read(void *opaque, hwaddr addr, unsigned size)
-{
-    RP1State *s = RP1(opaque);
-
-    switch (addr) {
-    case DMAC_CHEN:
-    case DMAC_CHEN_HI:
-    case DMAC_RESET:
-        return 0;
-    }
-    return addr < sizeof(s->dma_regs) ? s->dma_regs[addr / 4] : 0;
-}
-
-static void rp1_dma_write(void *opaque, hwaddr addr, uint64_t value,
-                          unsigned size)
-{
-    RP1State *s = RP1(opaque);
-
-    if (addr == DMAC_RESET) {
-        if (value & 1) {
-            memset(s->dma_regs, 0, sizeof(s->dma_regs));
-        }
-        return;
-    }
-    if (addr < sizeof(s->dma_regs)) {
-        s->dma_regs[addr / 4] = value;
-    }
-}
-
-static const MemoryRegionOps rp1_dma_ops = {
-    .read = rp1_dma_read,
-    .write = rp1_dma_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 8 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
-
-/*
  * Plain read/write storage with atomic aliases (RESETS, PWM, ETH_CFG)
  */
 
@@ -715,6 +781,14 @@ MemoryRegion *rp1_get_dma_mr(RP1State *s)
     return &s->dma_root;
 }
 
+DWApbSSIState *rp1_get_spi(RP1State *s, int n)
+{
+    if (n < 0 || n >= RP1_NUM_SPI || !rp1_spi_info[n].num_cs) {
+        return NULL;
+    }
+    return &s->spi[n];
+}
+
 qemu_irq rp1_gpio_in(RP1State *s, int pin)
 {
     return qdev_get_gpio_in_named(DEVICE(s), RP1_GPIO_IN_NAME, pin);
@@ -752,6 +826,94 @@ static void rp1_write_config(PCIDevice *pdev, uint32_t addr, uint32_t val,
     pci_default_write_config(pdev, addr, val, len);
     rp1_update_bar_overlap(s);
     rp1_update_intx(s);
+}
+
+/*
+ * SPI chip selects. Linux on the Pi 5 drives SPI chip selects as GPIOs
+ * (cs-gpios), bare-metal code may use the controller's own CSn outputs
+ * with the pin in its SPI function: a device sees the pin. The function
+ * select is sampled when either source changes.
+ */
+static void rp1_spi_cs_update(RP1SPIChipSelect *c)
+{
+    bool level = c->native;
+
+    if (c->pad_connected &&
+        (c->rp1->gpio.ctrl[c->pin] & 0x1f) != c->funcsel) {
+        level = c->pad;
+    }
+    if (level != c->level) {
+        c->level = level;
+        qemu_set_irq(c->out, level);
+    }
+}
+
+static void rp1_spi_cs_native(void *opaque, int n, int level)
+{
+    RP1SPIChipSelect *c = opaque;
+
+    c->native = level;
+    rp1_spi_cs_update(c);
+}
+
+static void rp1_spi_cs_pad(void *opaque, int n, int level)
+{
+    RP1SPIChipSelect *c = opaque;
+
+    c->pad = level;
+    rp1_spi_cs_update(c);
+}
+
+/*
+ * Once the board is complete, give every device on an "rp1-spiN" bus its
+ * chip select by its "cs" index (-device sst25vf016b,bus=rp1-spi0,cs=1)
+ */
+static void rp1_machine_done(Notifier *n, void *opaque)
+{
+    RP1State *s = container_of(n, RP1State, machine_done);
+
+    for (int i = 0; i < RP1_NUM_SPI; i++) {
+        BusChild *kid;
+
+        if (!rp1_spi_info[i].num_cs) {
+            continue;
+        }
+        QTAILQ_FOREACH(kid, &BUS(s->spi[i].bus)->children, sibling) {
+            SSIPeripheral *p = (SSIPeripheral *)
+                object_dynamic_cast(OBJECT(kid->child), TYPE_SSI_PERIPHERAL);
+            RP1SPIChipSelect *c;
+
+            if (!p || p->cs_index >= rp1_spi_info[i].num_cs ||
+                SSI_PERIPHERAL_GET_CLASS(p)->cs_polarity == SSI_CS_NONE) {
+                continue;
+            }
+            c = &s->spi_cs[i][p->cs_index];
+            c->out = qdev_get_gpio_in_named(DEVICE(p), SSI_GPIO_CS, 0);
+            if (c->pin >= 0 && !c->pad_connected) {
+                if (qdev_get_gpio_out_connector(DEVICE(&s->gpio),
+                                                RP1_GPIO_OUT_NAME, c->pin)) {
+                    warn_report("rp1: GPIO%d is in use, SPI%d CS%d only "
+                                "follows the controller", c->pin, i,
+                                p->cs_index);
+                } else {
+                    qdev_connect_gpio_out_named(DEVICE(&s->gpio),
+                        RP1_GPIO_OUT_NAME, c->pin,
+                        qemu_allocate_irq(rp1_spi_cs_pad, c, 0));
+                    c->pad_connected = true;
+                    c->pad = (s->gpio.pad_level >> c->pin) & 1;
+                }
+            }
+            c->level = !c->level;       /* force an update */
+            rp1_spi_cs_update(c);
+        }
+    }
+}
+
+static void rp1_connect_dreq(RP1State *s, DeviceState *dev,
+                             const char *name, int hs)
+{
+    qdev_connect_gpio_out_named(dev, name, 0,
+        qdev_get_gpio_in_named(DEVICE(&s->dmac), DW_AXI_DMAC_DREQ, hs));
 }
 
 static bool rp1_realize_children(RP1State *s, Error **errp)
@@ -841,6 +1003,72 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
     for (i = 0; i < RP1_GPIO_NUM_BANKS; i++) {
         sysbus_connect_irq(sbd, i, rp1_get_source_irq(s, RP1_INT_IO_BANK(i)));
     }
+
+    /* DMA controller */
+    object_property_set_link(OBJECT(&s->dmac), "dma", OBJECT(&s->dma_root),
+                             &error_abort);
+    sbd = SYS_BUS_DEVICE(&s->dmac);
+    if (!sysbus_realize(sbd, errp)) {
+        return false;
+    }
+    rp1_map_peripheral(s, RP1_DMA_BASE, sysbus_mmio_get_region(sbd, 0), 0);
+    sysbus_connect_irq(sbd, 0, rp1_get_source_irq(s, RP1_INT_DMA));
+
+    /* I2S */
+    for (i = 0; i < RP1_NUM_I2S; i++) {
+        DeviceState *dev = DEVICE(&s->i2s[i]);
+
+        qdev_prop_set_uint32(dev, "channels", i == 2 ? 2 : 4);
+        qdev_prop_set_bit(dev, "clock-producer", i == 0);
+        if (s->audiodev && !object_property_set_str(OBJECT(dev), "audiodev",
+                                                    s->audiodev, errp)) {
+            return false;
+        }
+        sbd = SYS_BUS_DEVICE(dev);
+        if (!sysbus_realize(sbd, errp)) {
+            return false;
+        }
+        rp1_map_peripheral(s, RP1_I2S_BASE(i), sysbus_mmio_get_region(sbd, 0),
+                           0);
+        sysbus_connect_irq(sbd, 0, rp1_get_source_irq(s, RP1_INT_I2S(i)));
+        rp1_connect_dreq(s, dev, DW_I2S_DMA_TX_REQ, rp1_i2s_dreq[i][0]);
+        rp1_connect_dreq(s, dev, DW_I2S_DMA_RX_REQ, rp1_i2s_dreq[i][1]);
+    }
+
+    /* SPI masters */
+    for (i = 0; i < RP1_NUM_SPI; i++) {
+        g_autofree char *bus = g_strdup_printf("rp1-spi%d", i);
+        DeviceState *dev;
+
+        if (!rp1_spi_info[i].num_cs) {
+            continue;
+        }
+        dev = DEVICE(&s->spi[i]);
+        qdev_prop_set_uint32(dev, "num-cs", rp1_spi_info[i].num_cs);
+        qdev_prop_set_uint32(dev, "ssi-id", i);
+        qdev_prop_set_string(dev, "bus-name", bus);
+        sbd = SYS_BUS_DEVICE(dev);
+        if (!sysbus_realize(sbd, errp)) {
+            return false;
+        }
+        rp1_map_peripheral(s, rp1_spi_info[i].base,
+                           sysbus_mmio_get_region(sbd, 0), 0);
+        sysbus_connect_irq(sbd, 0, rp1_get_source_irq(s, rp1_spi_info[i].irq));
+        for (int k = 0; k < rp1_spi_info[i].num_cs; k++) {
+            RP1SPIChipSelect *c = &s->spi_cs[i][k];
+
+            c->rp1 = s;
+            c->pin = rp1_spi_cs_pin[i][k].pin;
+            c->funcsel = rp1_spi_cs_pin[i][k].funcsel;
+            c->native = c->pad = c->level = true;
+            qdev_connect_gpio_out_named(dev, DW_APB_SSI_CS, k,
+                qemu_allocate_irq(rp1_spi_cs_native, c, 0));
+        }
+        rp1_connect_dreq(s, dev, DW_APB_SSI_DMA_TX_REQ,
+                         rp1_spi_info[i].dreq_tx);
+        rp1_connect_dreq(s, dev, DW_APB_SSI_DMA_RX_REQ,
+                         rp1_spi_info[i].dreq_rx);
+    }
     return true;
 }
 
@@ -899,9 +1127,6 @@ static void rp1_realize(PCIDevice *pdev, Error **errp)
     memory_region_init_io(&s->xosc_mr, obj, &rp1_xosc_ops, s, "rp1-xosc",
                           0x4000);
     rp1_map_peripheral(s, RP1_XOSC_BASE, &s->xosc_mr, 0);
-    memory_region_init_io(&s->dma_stub_mr, obj, &rp1_dma_ops, s,
-                          "rp1-dma-stub", 0x1000);
-    rp1_map_peripheral(s, RP1_DMA_BASE, &s->dma_stub_mr, 0);
     for (i = 0; i < ARRAY_SIZE(rp1_storage_blocks); i++) {
         memory_region_init_io(&s->storage_mr[i], obj, &rp1_storage_ops,
                               s->storage[i], rp1_storage_blocks[i].name,
@@ -937,6 +1162,8 @@ static void rp1_realize(PCIDevice *pdev, Error **errp)
     if (!rp1_realize_children(s, errp)) {
         return;
     }
+    s->machine_done.notify = rp1_machine_done;
+    qemu_add_machine_init_done_notifier(&s->machine_done);
 
     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar0);
     pci_register_bar(pdev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar1);
@@ -959,11 +1186,11 @@ static void rp1_reset_hold(Object *obj, ResetType type)
     for (unsigned i = 0; i < ARRAY_SIZE(rp1_clocks_reset); i++) {
         s->clk[rp1_clocks_reset[i].offset / 4] = rp1_clocks_reset[i].value;
     }
+    rp1_update_i2s_clock(s);
     memset(s->msix_cfg, 0, sizeof(s->msix_cfg));
     memset(s->held, 0, sizeof(s->held));
     memset(s->syscfg, 0, sizeof(s->syscfg));
     memset(s->xosc, 0, sizeof(s->xosc));
-    memset(s->dma_regs, 0, sizeof(s->dma_regs));
     memset(s->storage, 0, sizeof(s->storage));
     memset(s->adc_regs, 0, sizeof(s->adc_regs));
     s->adc_cs = 0;
@@ -997,6 +1224,19 @@ static void rp1_init(Object *obj)
         object_initialize_child(obj, name, &s->usb[i], TYPE_USB_DWC3);
     }
     object_initialize_child(obj, "gpio", &s->gpio, TYPE_RP1_GPIO);
+    object_initialize_child(obj, "dmac", &s->dmac, TYPE_DW_AXI_DMAC);
+    for (i = 0; i < RP1_NUM_I2S; i++) {
+        g_autofree char *name = g_strdup_printf("i2s%d", i);
+
+        object_initialize_child(obj, name, &s->i2s[i], TYPE_DW_I2S);
+    }
+    for (i = 0; i < RP1_NUM_SPI; i++) {
+        g_autofree char *name = g_strdup_printf("spi%d", i);
+
+        if (rp1_spi_info[i].num_cs) {
+            object_initialize_child(obj, name, &s->spi[i], TYPE_DW_APB_SSI);
+        }
+    }
 
     qdev_init_gpio_in_named(DEVICE(s), rp1_set_source, "rp1-irq",
                             RP1_NUM_IRQS);
@@ -1028,10 +1268,14 @@ static const VMStateDescription vmstate_rp1 = {
         VMSTATE_UINT32(adc_result, RP1State),
         VMSTATE_UINT32_ARRAY(adc_regs, RP1State, 0x30 / 4),
         VMSTATE_UINT32_ARRAY(xosc, RP1State, 0x20 / 4),
-        VMSTATE_UINT32_ARRAY(dma_regs, RP1State, 0x1000 / 4),
+        VMSTATE_UINT64(i2s_sclk, RP1State),
         VMSTATE_UINT32_2DARRAY(storage, RP1State, 4, 0x100 / 4),
         VMSTATE_END_OF_LIST()
     },
+};
+
+static const Property rp1_properties[] = {
+    DEFINE_PROP_STRING("audiodev", RP1State, audiodev),
 };
 
 static void rp1_class_init(ObjectClass *oc, const void *data)
@@ -1050,6 +1294,7 @@ static void rp1_class_init(ObjectClass *oc, const void *data)
     rc->phases.hold = rp1_reset_hold;
     dc->desc = "Raspberry Pi RP1 south bridge";
     dc->vmsd = &vmstate_rp1;
+    device_class_set_props(dc, rp1_properties);
     /* Reason: wired up by the BCM2712 SoC (chardevs, NIC, GPIO lines) */
     dc->user_creatable = false;
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
