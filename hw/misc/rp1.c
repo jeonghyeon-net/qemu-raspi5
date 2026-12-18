@@ -787,6 +787,12 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
         rp1_map_peripheral(s, RP1_I2C_BASE(i),
                            sysbus_mmio_get_region(sbd, 0), 0);
         sysbus_connect_irq(sbd, 0, rp1_get_source_irq(s, RP1_INT_I2C(i)));
+        /*
+         * designware-i2c names every bus "i2c-bus"; give them unique,
+         * predictable names so that -device ...,bus=rp1-i2cN works.
+         */
+        g_free(BUS(s->i2c[i].bus)->name);
+        BUS(s->i2c[i].bus)->name = g_strdup_printf("rp1-i2c%d", i);
     }
 
     /* Ethernet: a BCM54213PE at MDIO address 1 on the real board */
