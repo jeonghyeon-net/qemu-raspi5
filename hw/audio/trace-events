@@ -61,3 +61,13 @@ virtio_snd_handle_event(void) "event queue callback called"
 virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
 virtio_snd_handle_tx_xfer(void) "tx queue callback called"
 virtio_snd_handle_rx_xfer(void) "rx queue callback called"
+
+# dw_i2s.c
+dw_i2s_read(uint64_t addr, uint32_t val) "addr 0x%" PRIx64 " val 0x%08x"
+dw_i2s_write(uint64_t addr, uint32_t val) "addr 0x%" PRIx64 " val 0x%08x"
+dw_i2s_dreq(const char *dir, int level) "%s dma request %d"
+dw_i2s_open(const char *dir, uint32_t rate) "open %s voice at %u Hz"
+dw_i2s_active(const char *dir, int on) "%s voice active %d"
+dw_i2s_rate(uint32_t rate) "external frame rate %u Hz"
+dw_i2s_drop(uint64_t frames) "dropped %" PRIu64 " frames"
+
