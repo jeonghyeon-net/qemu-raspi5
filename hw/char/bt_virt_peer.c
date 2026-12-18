@@ -1,0 +1,2209 @@
+/*
+ * Virtual Bluetooth peer devices for the emulated BCM4345C0 controller
+ *
+ * BR/EDR HID keyboard:
+ *   - L2CAP signalling (information, connect, configure, disconnect, echo)
+ *   - SDP server (service search, attribute, search-attribute with
+ *     continuation) with SDP server, HID and Device ID (PnP) records
+ *   - HIDP control + interrupt channels, boot/report protocol, LED output
+ *     reports, typing injected text as input reports
+ * LE peripheral:
+ *   - ATT/GATT server: GAP, GATT (Service Changed), Device Information and
+ *     Battery Service (notifiable Battery Level)
+ *   - SMP responder: LE legacy pairing, Just Works (c1/s1 with AES-128),
+ *     distribution of LTK/EDIV/Rand and IRK/identity address
+ *
+ * Copyright (c) 2026 QEMU raspi5b contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/bswap.h"
+#include "qemu/guest-random.h"
+#include "qemu/cutils.h"
+#include "qapi/error.h"
+#include "crypto/aes.h"
+#include "bt_virt_peer.h"
+#include "trace.h"
+
+/* ---- L2CAP ---- */
+#define L2CAP_CID_SIGNALING     0x0001
+#define L2CAP_CID_ATT           0x0004
+#define L2CAP_CID_LE_SIGNALING  0x0005
+#define L2CAP_CID_SMP           0x0006
+#define L2CAP_CID_DYN_START     0x0040
+
+#define L2CAP_CMD_REJECT        0x01
+#define L2CAP_CONN_REQ          0x02
+#define L2CAP_CONN_RSP          0x03
+#define L2CAP_CONF_REQ          0x04
+#define L2CAP_CONF_RSP          0x05
+#define L2CAP_DISCONN_REQ       0x06
+#define L2CAP_DISCONN_RSP       0x07
+#define L2CAP_ECHO_REQ          0x08
+#define L2CAP_ECHO_RSP          0x09
+#define L2CAP_INFO_REQ          0x0a
+#define L2CAP_INFO_RSP          0x0b
+#define L2CAP_CONN_PARAM_RSP    0x13
+#define L2CAP_LE_CONN_REQ       0x14
+#define L2CAP_LE_CONN_RSP       0x15
+
+#define L2CAP_DEFAULT_MTU       672
+
+#define PSM_SDP                 0x0001
+#define PSM_HID_CTRL            0x0011
+#define PSM_HID_INTR            0x0013
+
+#define MAX_CHANS               8
+
+typedef struct L2CAPChan {
+    bool used;
+    bool open;
+    uint16_t psm;
+    uint16_t lcid;          /* device side CID */
+    uint16_t rcid;          /* host side CID */
+    uint16_t rmtu;          /* largest SDU the host accepts */
+    bool conf_in_done;      /* we accepted the host's configuration */
+    bool conf_out_done;     /* the host accepted ours */
+} L2CAPChan;
+
+/* ---- GATT ---- */
+#define GATT_PERM_READ          0x01
+#define GATT_PERM_WRITE         0x02
+#define GATT_PERM_ENC           0x04    /* read/write need an encrypted link */
+
+#define GATT_MAX_ATTRS          40
+#define GATT_MAX_VAL            32
+
+typedef struct GattAttr {
+    uint16_t handle;
+    uint16_t type;
+    uint8_t perm;
+    uint8_t len;
+    uint8_t val[GATT_MAX_VAL];
+} GattAttr;
+
+#define ATT_SERVER_MTU          247
+
+/* ---- SDP ---- */
+#define SDP_MAX_RECORDS         4
+#define SDP_MAX_ATTRS           24
+
+typedef struct SdpAttr {
+    uint16_t id;
+    GByteArray *val;
+} SdpAttr;
+
+typedef struct SdpRecord {
+    uint32_t handle;
+    int nattrs;
+    SdpAttr attrs[SDP_MAX_ATTRS];
+} SdpRecord;
+
+struct BTVirtPeer {
+    BTVirtPeerKind kind;
+    const BTVirtPeerOps *ops;
+    void *opaque;
+    uint8_t addr[6];
+    char name[64];
+
+    bool connected;
+    uint8_t host_addr[6];
+    uint8_t host_addr_type;
+    uint8_t sig_ident;
+
+    /* BR/EDR */
+    L2CAPChan chans[MAX_CHANS];
+    SdpRecord sdp[SDP_MAX_RECORDS];
+    int nsdp;
+    L2CAPChan *hid_ctrl;
+    L2CAPChan *hid_intr;
+    bool initiator;             /* we paged the host: we open HIDP */
+    uint8_t hid_protocol;       /* 0 boot, 1 report */
+    uint8_t hid_leds;
+    GByteArray *hid_queue;      /* pending 8-byte keyboard reports */
+    QEMUTimer *hid_timer;
+
+    /* LE */
+    GattAttr gatt[GATT_MAX_ATTRS];
+    int ngatt;
+    uint16_t att_mtu;
+    uint16_t battery_handle;
+    uint16_t battery_ccc_handle;
+    uint8_t battery;
+    bool encrypted;
+    /* SMP */
+    bool smp_active;
+    uint8_t preq[7];
+    uint8_t pres[7];
+    uint8_t mconfirm[16];
+    uint8_t srand[16];
+    uint8_t stk[16];
+    bool stk_valid;
+    bool keys_pending;          /* distribute keys once encrypted */
+};
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+
+static void peer_send(BTVirtPeer *p, uint16_t cid, const void *d, size_t len)
+{
+    trace_bt_virt_peer_tx(p->kind, cid, len);
+    p->ops->send(p->opaque, cid, d, len);
+}
+
+static uint8_t next_ident(BTVirtPeer *p)
+{
+    if (++p->sig_ident == 0) {
+        p->sig_ident = 1;
+    }
+    return p->sig_ident;
+}
+
+/*
+ * e() of the Bluetooth security toolbox (AES-128).  Like Linux, keep all
+ * values little-endian (as they are on the air) and swap around AES.
+ */
+static void bt_smp_e(const uint8_t k[16], uint8_t r[16])
+{
+    uint8_t kb[16], d[16];
+    AES_KEY key;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        kb[i] = k[15 - i];
+        d[i] = r[15 - i];
+    }
+    AES_set_encrypt_key(kb, 128, &key);
+    AES_encrypt(d, d, &key);
+    for (i = 0; i < 16; i++) {
+        r[i] = d[15 - i];
+    }
+}
+
+/* c1 confirm value generation (Core Vol 3 Part H 2.2.3) */
+static void bt_smp_c1(const uint8_t k[16], const uint8_t r[16],
+                      const uint8_t preq[7], const uint8_t pres[7],
+                      uint8_t iat, const uint8_t ia[6],
+                      uint8_t rat, const uint8_t ra[6], uint8_t res[16])
+{
+    uint8_t p1[16], p2[16];
+    int i;
+
+    /* p1 = pres || preq || rat' || iat' */
+    p1[0] = iat;
+    p1[1] = rat;
+    memcpy(p1 + 2, preq, 7);
+    memcpy(p1 + 9, pres, 7);
+    /* p2 = padding || ia || ra */
+    memcpy(p2, ra, 6);
+    memcpy(p2 + 6, ia, 6);
+    memset(p2 + 12, 0, 4);
+
+    for (i = 0; i < 16; i++) {
+        res[i] = r[i] ^ p1[i];
+    }
+    bt_smp_e(k, res);
+    for (i = 0; i < 16; i++) {
+        res[i] ^= p2[i];
+    }
+    bt_smp_e(k, res);
+}
+
+/* s1 key generation function */
+static void bt_smp_s1(const uint8_t k[16], const uint8_t r1[16],
+                      const uint8_t r2[16], uint8_t out[16])
+{
+    memcpy(out, r2, 8);
+    memcpy(out + 8, r1, 8);
+    bt_smp_e(k, out);
+}
+
+/*
+ * Keys the virtual devices "remember": derived from the device and host
+ * addresses so that bonds survive a restart of QEMU.
+ */
+static void peer_derive_key(BTVirtPeer *p, const uint8_t host[6],
+                            uint8_t salt, uint8_t out[16])
+{
+    static const uint8_t secret[16] = "QEMU-BT-virtpeer";
+
+    memcpy(out, p->addr, 6);
+    memcpy(out + 6, host, 6);
+    out[12] = salt;
+    out[13] = p->kind;
+    out[14] = 0x5a;
+    out[15] = 0xa5;
+    bt_smp_e(secret, out);
+}
+
+void bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
+                           uint8_t key[16])
+{
+    peer_derive_key(p, host_addr, 0x01, key);
+}
+
+static void peer_ltk(BTVirtPeer *p, uint8_t ltk[16], uint16_t *ediv,
+                     uint8_t rand[8])
+{
+    uint8_t t[16];
+
+    peer_derive_key(p, p->host_addr, 0x02, ltk);
+    peer_derive_key(p, p->host_addr, 0x03, t);
+    *ediv = lduw_le_p(t) ?: 1;
+    memcpy(rand, t + 2, 8);
+}
+
+/* ------------------------------------------------------------------ */
+/* SDP data elements                                                  */
+
+#define DE_UINT     1
+#define DE_UUID     3
+#define DE_TEXT     4
+#define DE_BOOL     5
+#define DE_SEQ      6
+#define DE_ALT      7
+
+typedef struct DEBuf {
+    GByteArray *b;
+    unsigned stack[8];
+    int sp;
+} DEBuf;
+
+static void de_u8(DEBuf *d, uint8_t v)
+{
+    uint8_t x[2] = { DE_UINT << 3 | 0, v };
+    g_byte_array_append(d->b, x, 2);
+}
+
+static void de_u16(DEBuf *d, uint16_t v)
+{
+    uint8_t x[3] = { DE_UINT << 3 | 1 };
+    stw_be_p(&x[1], v);
+    g_byte_array_append(d->b, x, 3);
+}
+
+static void de_u32(DEBuf *d, uint32_t v)
+{
+    uint8_t x[5] = { DE_UINT << 3 | 2 };
+    stl_be_p(&x[1], v);
+    g_byte_array_append(d->b, x, 5);
+}
+
+static void de_uuid16(DEBuf *d, uint16_t v)
+{
+    uint8_t x[3] = { DE_UUID << 3 | 1 };
+    stw_be_p(&x[1], v);
+    g_byte_array_append(d->b, x, 3);
+}
+
+static void de_bool(DEBuf *d, bool v)
+{
+    uint8_t x[2] = { DE_BOOL << 3 | 0, v };
+    g_byte_array_append(d->b, x, 2);
+}
+
+static void de_bytes(DEBuf *d, const void *s, size_t len)
+{
+    uint8_t x[2] = { DE_TEXT << 3 | 5, len };
+    assert(len < 256);
+    g_byte_array_append(d->b, x, 2);
+    g_byte_array_append(d->b, s, len);
+}
+
+static void de_str(DEBuf *d, const char *s)
+{
+    de_bytes(d, s, strlen(s));
+}
+
+static void de_seq(DEBuf *d)
+{
+    uint8_t x[3] = { DE_SEQ << 3 | 6 };
+    assert(d->sp < ARRAY_SIZE(d->stack));
+    d->stack[d->sp++] = d->b->len;
+    g_byte_array_append(d->b, x, 3);
+}
+
+static void de_end(DEBuf *d)
+{
+    unsigned pos;
+
+    assert(d->sp > 0);
+    pos = d->stack[--d->sp];
+    stw_be_p(&d->b->data[pos + 1], d->b->len - pos - 3);
+}
+
+/* Parse a data element header: returns header length or -1 */
+static int de_hdr(const uint8_t *p, size_t avail, uint8_t *type,
+                  uint32_t *dlen)
+{
+    static const uint8_t fixed[5] = { 1, 2, 4, 8, 16 };
+    uint8_t t, sz;
+    uint32_t l;
+    int hl = 1;
+
+    if (avail < 1) {
+        return -1;
+    }
+    t = p[0] >> 3;
+    sz = p[0] & 7;
+    if (t == 0) {
+        l = 0;
+    } else if (sz < 5) {
+        l = fixed[sz];
+    } else if (sz == 5) {
+        if (avail < 2) {
+            return -1;
+        }
+        l = p[1];
+        hl = 2;
+    } else if (sz == 6) {
+        if (avail < 3) {
+            return -1;
+        }
+        l = lduw_be_p(p + 1);
+        hl = 3;
+    } else {
+        if (avail < 5) {
+            return -1;
+        }
+        l = ldl_be_p(p + 1);
+        hl = 5;
+    }
+    if (l > avail - hl) {
+        return -1;
+    }
+    *type = t;
+    *dlen = l;
+    return hl;
+}
+
+/* UUID data element body -> 32-bit short form (0 if not a SIG UUID) */
+static uint32_t uuid_to_u32(const uint8_t *p, uint32_t len)
+{
+    static const uint8_t base[12] = {
+        0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80,
+        0x5f, 0x9b, 0x34, 0xfb
+    };
+
+    switch (len) {
+    case 2:
+        return lduw_be_p(p);
+    case 4:
+        return ldl_be_p(p);
+    case 16:
+        return memcmp(p + 4, base, 12) ? 0 : ldl_be_p(p);
+    default:
+        return 0;
+    }
+}
+
+static bool de_contains_uuid(const uint8_t *p, size_t len, uint32_t uuid)
+{
+    while (len) {
+        uint8_t t;
+        uint32_t l;
+        int hl = de_hdr(p, len, &t, &l);
+
+        if (hl < 0) {
+            return false;
+        }
+        if (t == DE_UUID && uuid_to_u32(p + hl, l) == uuid) {
+            return true;
+        }
+        if ((t == DE_SEQ || t == DE_ALT) &&
+            de_contains_uuid(p + hl, l, uuid)) {
+            return true;
+        }
+        p += hl + l;
+        len -= hl + l;
+    }
+    return false;
+}
+
+static bool sdp_record_has_uuid(SdpRecord *r, uint32_t uuid)
+{
+    int i;
+
+    for (i = 0; i < r->nattrs; i++) {
+        if (de_contains_uuid(r->attrs[i].val->data, r->attrs[i].val->len,
+                             uuid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sdp_attr_begin(DEBuf *d)
+{
+    d->b = g_byte_array_new();
+    d->sp = 0;
+}
+
+static void sdp_add_attr(SdpRecord *r, uint16_t id, DEBuf *d)
+{
+    assert(r->nattrs < SDP_MAX_ATTRS && d->sp == 0);
+    r->attrs[r->nattrs].id = id;
+    r->attrs[r->nattrs].val = d->b;
+    r->nattrs++;
+    d->b = NULL;
+}
+
+/* Common attributes: handle, class, protocol list, browse group, profile */
+static SdpRecord *sdp_new_record(BTVirtPeer *p, uint16_t svclass,
+                                 uint16_t psm, uint16_t proto2,
+                                 uint16_t profile_version)
+{
+    SdpRecord *r = &p->sdp[p->nsdp];
+    DEBuf d;
+
+    assert(p->nsdp < SDP_MAX_RECORDS);
+    r->handle = p->nsdp ? 0x00010000 + p->nsdp - 1 : 0;
+    p->nsdp++;
+
+    sdp_attr_begin(&d);
+    de_u32(&d, r->handle);
+    sdp_add_attr(r, 0x0000, &d);
+
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_uuid16(&d, svclass);
+    de_end(&d);
+    sdp_add_attr(r, 0x0001, &d);
+
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0100);          /* L2CAP */
+    de_u16(&d, psm);
+    de_end(&d);
+    de_seq(&d);
+    de_uuid16(&d, proto2);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0004, &d);
+
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x1002);          /* PublicBrowseRoot */
+    de_end(&d);
+    sdp_add_attr(r, 0x0005, &d);
+
+    if (profile_version) {
+        sdp_attr_begin(&d);
+        de_seq(&d);
+        de_seq(&d);
+        de_uuid16(&d, svclass);
+        de_u16(&d, profile_version);
+        de_end(&d);
+        de_end(&d);
+        sdp_add_attr(r, 0x0009, &d);
+    }
+    return r;
+}
+
+/* US keyboard with report ID 1: 8 modifier bits, 5 LEDs, 6 keys */
+static const uint8_t hid_report_desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01,
+    0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xc0
+};
+
+static void sdp_build_keyboard(BTVirtPeer *p)
+{
+    SdpRecord *r;
+    DEBuf d;
+
+    /* SDP server */
+    r = sdp_new_record(p, 0x1000, PSM_SDP, 0x0001, 0);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_u16(&d, 0x0100);
+    de_end(&d);
+    sdp_add_attr(r, 0x0200, &d);
+
+    /* HID */
+    r = sdp_new_record(p, 0x1124, PSM_HID_CTRL, 0x0011, 0x0101);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_u16(&d, 0x656e);         /* "en" */
+    de_u16(&d, 0x006a);         /* UTF-8 */
+    de_u16(&d, 0x0100);
+    de_end(&d);
+    sdp_add_attr(r, 0x0006, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0100);
+    de_u16(&d, PSM_HID_INTR);
+    de_end(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0011);
+    de_end(&d);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x000d, &d);
+    sdp_attr_begin(&d);
+    de_str(&d, p->name);
+    sdp_add_attr(r, 0x0100, &d);
+    sdp_attr_begin(&d);
+    de_str(&d, "Keyboard");
+    sdp_add_attr(r, 0x0101, &d);
+    sdp_attr_begin(&d);
+    de_str(&d, "QEMU");
+    sdp_add_attr(r, 0x0102, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0111);         /* HIDParserVersion */
+    sdp_add_attr(r, 0x0201, &d);
+    sdp_attr_begin(&d);
+    de_u8(&d, 0x40);            /* HIDDeviceSubclass: keyboard */
+    sdp_add_attr(r, 0x0202, &d);
+    sdp_attr_begin(&d);
+    de_u8(&d, 0x00);            /* HIDCountryCode */
+    sdp_add_attr(r, 0x0203, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, true);          /* HIDVirtualCable */
+    sdp_add_attr(r, 0x0204, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, true);          /* HIDReconnectInitiate */
+    sdp_add_attr(r, 0x0205, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_u8(&d, 0x22);            /* Report descriptor */
+    de_bytes(&d, hid_report_desc, sizeof(hid_report_desc));
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0206, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_u16(&d, 0x0409);
+    de_u16(&d, 0x0100);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0207, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, true);          /* HIDBatteryPower */
+    sdp_add_attr(r, 0x0209, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, true);          /* HIDRemoteWake */
+    sdp_add_attr(r, 0x020a, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0100);         /* HIDProfileVersion */
+    sdp_add_attr(r, 0x020b, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0c80);         /* HIDSupervisionTimeout */
+    sdp_add_attr(r, 0x020c, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, false);         /* HIDNormallyConnectable */
+    sdp_add_attr(r, 0x020d, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, true);          /* HIDBootDevice */
+    sdp_add_attr(r, 0x020e, &d);
+
+    /* Device ID */
+    r = sdp_new_record(p, 0x1200, PSM_SDP, 0x0001, 0x0103);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0103);         /* SpecificationID */
+    sdp_add_attr(r, 0x0200, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x1d6b);         /* VendorID: Linux Foundation */
+    sdp_add_attr(r, 0x0201, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0246);         /* ProductID */
+    sdp_add_attr(r, 0x0202, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0100);         /* Version */
+    sdp_add_attr(r, 0x0203, &d);
+    sdp_attr_begin(&d);
+    de_bool(&d, true);          /* PrimaryRecord */
+    sdp_add_attr(r, 0x0204, &d);
+    sdp_attr_begin(&d);
+    de_u16(&d, 0x0002);         /* VendorIDSource: USB IF */
+    sdp_add_attr(r, 0x0205, &d);
+}
+
+/* Parse a DES of UUIDs */
+static int sdp_parse_uuids(const uint8_t *p, size_t len, uint32_t *uuids,
+                           int max, size_t *used)
+{
+    uint8_t t;
+    uint32_t l;
+    int hl = de_hdr(p, len, &t, &l), n = 0;
+    const uint8_t *q;
+    size_t rem;
+
+    if (hl < 0 || t != DE_SEQ) {
+        return -1;
+    }
+    *used = hl + l;
+    q = p + hl;
+    rem = l;
+    while (rem) {
+        uint8_t et;
+        uint32_t el;
+        int ehl = de_hdr(q, rem, &et, &el);
+
+        if (ehl < 0 || et != DE_UUID || n >= max) {
+            return -1;
+        }
+        uuids[n++] = uuid_to_u32(q + ehl, el);
+        q += ehl + el;
+        rem -= ehl + el;
+    }
+    return n;
+}
+
+typedef struct SdpRange {
+    uint16_t lo, hi;
+} SdpRange;
+
+static int sdp_parse_attr_ids(const uint8_t *p, size_t len, SdpRange *r,
+                              int max, size_t *used)
+{
+    uint8_t t;
+    uint32_t l;
+    int hl = de_hdr(p, len, &t, &l), n = 0;
+    const uint8_t *q;
+    size_t rem;
+
+    if (hl < 0 || t != DE_SEQ) {
+        return -1;
+    }
+    *used = hl + l;
+    q = p + hl;
+    rem = l;
+    while (rem) {
+        uint8_t et;
+        uint32_t el;
+        int ehl = de_hdr(q, rem, &et, &el);
+
+        if (ehl < 0 || et != DE_UINT || n >= max) {
+            return -1;
+        }
+        if (el == 2) {
+            r[n].lo = r[n].hi = lduw_be_p(q + ehl);
+        } else if (el == 4) {
+            r[n].lo = lduw_be_p(q + ehl);
+            r[n].hi = lduw_be_p(q + ehl + 2);
+        } else {
+            return -1;
+        }
+        n++;
+        q += ehl + el;
+        rem -= ehl + el;
+    }
+    return n;
+}
+
+static bool sdp_record_matches(SdpRecord *r, const uint32_t *uuids, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (!sdp_record_has_uuid(r, uuids[i])) {
+            return false;
+        }
+    }
+    return n > 0;
+}
+
+static void sdp_append_attr_list(SdpRecord *r, const SdpRange *rg, int nrg,
+                                 DEBuf *d)
+{
+    int i, j;
+
+    de_seq(d);
+    for (i = 0; i < r->nattrs; i++) {
+        for (j = 0; j < nrg; j++) {
+            if (r->attrs[i].id >= rg[j].lo && r->attrs[i].id <= rg[j].hi) {
+                de_u16(d, r->attrs[i].id);
+                g_byte_array_append(d->b, r->attrs[i].val->data,
+                                    r->attrs[i].val->len);
+                break;
+            }
+        }
+    }
+    de_end(d);
+}
+
+static void sdp_send(BTVirtPeer *p, L2CAPChan *c, uint8_t pdu, uint16_t tid,
+                     const uint8_t *params, size_t len)
+{
+    g_autofree uint8_t *buf = g_malloc(len + 5);
+
+    buf[0] = pdu;
+    stw_be_p(&buf[1], tid);
+    stw_be_p(&buf[3], len);
+    memcpy(&buf[5], params, len);
+    peer_send(p, c->rcid, buf, len + 5);
+}
+
+static void sdp_error(BTVirtPeer *p, L2CAPChan *c, uint16_t tid, uint16_t err)
+{
+    uint8_t e[2];
+
+    stw_be_p(e, err);
+    sdp_send(p, c, 0x01, tid, e, 2);
+}
+
+/*
+ * Send a slice of a (possibly long) attribute list response, using a
+ * 2-byte offset as continuation state.
+ */
+static void sdp_send_partial(BTVirtPeer *p, L2CAPChan *c, uint8_t pdu,
+                             uint16_t tid, GByteArray *full, uint16_t maxcnt,
+                             const uint8_t *cont, size_t contlen)
+{
+    unsigned off = 0, n;
+    g_autoptr(GByteArray) r = g_byte_array_new();
+    uint8_t x[3];
+
+    if (contlen && cont[0]) {
+        if (cont[0] != 2 || contlen < 3) {
+            sdp_error(p, c, tid, 0x0005);
+            return;
+        }
+        off = lduw_be_p(cont + 1);
+        if (off >= full->len) {
+            sdp_error(p, c, tid, 0x0005);
+            return;
+        }
+    }
+    n = MIN(full->len - off, maxcnt);
+    n = MIN(n, c->rmtu - 5 - 2 - 3);
+    stw_be_p(x, n);
+    g_byte_array_append(r, x, 2);
+    g_byte_array_append(r, full->data + off, n);
+    if (off + n < full->len) {
+        x[0] = 2;
+        stw_be_p(&x[1], off + n);
+        g_byte_array_append(r, x, 3);
+    } else {
+        x[0] = 0;
+        g_byte_array_append(r, x, 1);
+    }
+    sdp_send(p, c, pdu, tid, r->data, r->len);
+}
+
+static void sdp_recv(BTVirtPeer *p, L2CAPChan *c, const uint8_t *d,
+                     size_t len)
+{
+    uint32_t uuids[12];
+    SdpRange rg[16];
+    uint16_t tid, plen, maxcnt;
+    size_t used, used2;
+    int nu, nr, i;
+    uint8_t pdu;
+
+    if (len < 5) {
+        return;
+    }
+    pdu = d[0];
+    tid = lduw_be_p(d + 1);
+    plen = lduw_be_p(d + 3);
+    d += 5;
+    if (plen > len - 5) {
+        sdp_error(p, c, tid, 0x0004);
+        return;
+    }
+    len = plen;
+    trace_bt_virt_peer_sdp(pdu, tid);
+
+    switch (pdu) {
+    case 0x02: { /* ServiceSearchRequest */
+        g_autoptr(GByteArray) r = g_byte_array_new();
+        uint8_t x[4];
+        uint16_t cnt = 0;
+
+        nu = sdp_parse_uuids(d, len, uuids, ARRAY_SIZE(uuids), &used);
+        if (nu < 0 || len < used + 3) {
+            sdp_error(p, c, tid, 0x0003);
+            return;
+        }
+        maxcnt = lduw_be_p(d + used);
+        g_byte_array_set_size(r, 4);
+        for (i = 0; i < p->nsdp && cnt < maxcnt; i++) {
+            if (sdp_record_matches(&p->sdp[i], uuids, nu)) {
+                stl_be_p(x, p->sdp[i].handle);
+                g_byte_array_append(r, x, 4);
+                cnt++;
+            }
+        }
+        stw_be_p(r->data, cnt);
+        stw_be_p(r->data + 2, cnt);
+        x[0] = 0;
+        g_byte_array_append(r, x, 1);
+        sdp_send(p, c, 0x03, tid, r->data, r->len);
+        return;
+    }
+    case 0x04: { /* ServiceAttributeRequest */
+        DEBuf b = { .b = g_byte_array_new() };
+        SdpRecord *rec = NULL;
+        uint32_t h;
+
+        if (len < 6) {
+            g_byte_array_free(b.b, true);
+            sdp_error(p, c, tid, 0x0003);
+            return;
+        }
+        h = ldl_be_p(d);
+        maxcnt = lduw_be_p(d + 4);
+        nr = sdp_parse_attr_ids(d + 6, len - 6, rg, ARRAY_SIZE(rg), &used);
+        if (nr < 0 || len < 6 + used + 1) {
+            g_byte_array_free(b.b, true);
+            sdp_error(p, c, tid, 0x0003);
+            return;
+        }
+        for (i = 0; i < p->nsdp; i++) {
+            if (p->sdp[i].handle == h) {
+                rec = &p->sdp[i];
+            }
+        }
+        if (!rec) {
+            g_byte_array_free(b.b, true);
+            sdp_error(p, c, tid, 0x0002);
+            return;
+        }
+        sdp_append_attr_list(rec, rg, nr, &b);
+        sdp_send_partial(p, c, 0x05, tid, b.b, MAX(maxcnt, 7),
+                         d + 6 + used, len - 6 - used);
+        g_byte_array_free(b.b, true);
+        return;
+    }
+    case 0x06: { /* ServiceSearchAttributeRequest */
+        DEBuf b = { .b = g_byte_array_new() };
+
+        nu = sdp_parse_uuids(d, len, uuids, ARRAY_SIZE(uuids), &used);
+        if (nu < 0 || len < used + 2) {
+            g_byte_array_free(b.b, true);
+            sdp_error(p, c, tid, 0x0003);
+            return;
+        }
+        maxcnt = lduw_be_p(d + used);
+        nr = sdp_parse_attr_ids(d + used + 2, len - used - 2, rg,
+                                ARRAY_SIZE(rg), &used2);
+        if (nr < 0 || len < used + 2 + used2 + 1) {
+            g_byte_array_free(b.b, true);
+            sdp_error(p, c, tid, 0x0003);
+            return;
+        }
+        de_seq(&b);
+        for (i = 0; i < p->nsdp; i++) {
+            if (sdp_record_matches(&p->sdp[i], uuids, nu)) {
+                sdp_append_attr_list(&p->sdp[i], rg, nr, &b);
+            }
+        }
+        de_end(&b);
+        sdp_send_partial(p, c, 0x07, tid, b.b, MAX(maxcnt, 7),
+                         d + used + 2 + used2, len - used - 2 - used2);
+        g_byte_array_free(b.b, true);
+        return;
+    }
+    default:
+        sdp_error(p, c, tid, 0x0003);
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* HIDP keyboard                                                      */
+
+#define HIDP_HANDSHAKE          0x00
+#define HIDP_CONTROL            0x10
+#define HIDP_GET_REPORT         0x40
+#define HIDP_SET_REPORT         0x50
+#define HIDP_GET_PROTOCOL       0x60
+#define HIDP_SET_PROTOCOL       0x70
+#define HIDP_DATA               0xa0
+
+#define HIDP_HS_SUCCESS         0x00
+#define HIDP_HS_INVALID_ID      0x02
+#define HIDP_HS_UNSUPPORTED     0x03
+
+#define HID_REPORT_INPUT        0x01
+#define HID_REPORT_OUTPUT       0x02
+
+#define HID_KEY_DELAY_MS        12
+
+static bool hid_ready(BTVirtPeer *p)
+{
+    return p->hid_ctrl && p->hid_ctrl->open && p->hid_intr &&
+           p->hid_intr->open;
+}
+
+static void hid_send_ctrl(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    if (p->hid_ctrl && p->hid_ctrl->open) {
+        peer_send(p, p->hid_ctrl->rcid, d, len);
+    }
+}
+
+static void hid_handshake(BTVirtPeer *p, uint8_t code)
+{
+    uint8_t h = HIDP_HANDSHAKE | code;
+
+    hid_send_ctrl(p, &h, 1);
+}
+
+static void hid_ctrl_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    uint8_t hdr, type, param, r[12];
+
+    if (!len) {
+        return;
+    }
+    hdr = d[0];
+    type = hdr & 0xf0;
+    param = hdr & 0x0f;
+    trace_bt_virt_peer_hidp_ctrl(hdr);
+
+    switch (type) {
+    case HIDP_HANDSHAKE:
+        break;
+    case HIDP_CONTROL:
+        if (param == 0x05) {            /* VIRTUAL_CABLE_UNPLUG */
+            p->ops->disconnect(p->opaque);
+        }
+        break;
+    case HIDP_GET_REPORT:
+        if ((param & 3) == HID_REPORT_INPUT) {
+            if (p->hid_protocol) {
+                if (len >= 2 && d[1] != 1) {
+                    hid_handshake(p, HIDP_HS_INVALID_ID);
+                    break;
+                }
+                memset(r, 0, sizeof(r));
+                r[0] = HIDP_DATA | HID_REPORT_INPUT;
+                r[1] = 1;
+                hid_send_ctrl(p, r, 10);
+            } else {
+                memset(r, 0, sizeof(r));
+                r[0] = HIDP_DATA | HID_REPORT_INPUT;
+                hid_send_ctrl(p, r, 9);
+            }
+        } else if ((param & 3) == HID_REPORT_OUTPUT) {
+            r[0] = HIDP_DATA | HID_REPORT_OUTPUT;
+            if (p->hid_protocol) {
+                r[1] = 1;
+                r[2] = p->hid_leds;
+                hid_send_ctrl(p, r, 3);
+            } else {
+                r[1] = p->hid_leds;
+                hid_send_ctrl(p, r, 2);
+            }
+        } else {
+            hid_handshake(p, HIDP_HS_INVALID_ID);
+        }
+        break;
+    case HIDP_SET_REPORT:
+        if ((param & 3) == HID_REPORT_OUTPUT && len >= 2) {
+            p->hid_leds = d[len - 1];
+            trace_bt_virt_peer_hid_leds(p->hid_leds);
+            hid_handshake(p, HIDP_HS_SUCCESS);
+        } else {
+            hid_handshake(p, HIDP_HS_INVALID_ID);
+        }
+        break;
+    case HIDP_GET_PROTOCOL:
+        r[0] = HIDP_DATA;
+        r[1] = p->hid_protocol;
+        hid_send_ctrl(p, r, 2);
+        break;
+    case HIDP_SET_PROTOCOL:
+        p->hid_protocol = param & 1;
+        hid_handshake(p, HIDP_HS_SUCCESS);
+        break;
+    default:
+        hid_handshake(p, HIDP_HS_UNSUPPORTED);
+        break;
+    }
+}
+
+static void hid_intr_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    /* DATA | OUTPUT [report id] leds */
+    if (len >= 2 && d[0] == (HIDP_DATA | HID_REPORT_OUTPUT)) {
+        p->hid_leds = d[len - 1];
+        trace_bt_virt_peer_hid_leds(p->hid_leds);
+    }
+}
+
+static void hid_timer_cb(void *opaque)
+{
+    BTVirtPeer *p = opaque;
+    uint8_t r[10];
+
+    if (!hid_ready(p)) {
+        return;
+    }
+    if (p->hid_queue->len < 8) {
+        return;
+    }
+    r[0] = HIDP_DATA | HID_REPORT_INPUT;
+    if (p->hid_protocol) {
+        r[1] = 1;
+        memcpy(&r[2], p->hid_queue->data, 8);
+        peer_send(p, p->hid_intr->rcid, r, 10);
+    } else {
+        memcpy(&r[1], p->hid_queue->data, 8);
+        peer_send(p, p->hid_intr->rcid, r, 9);
+    }
+    g_byte_array_remove_range(p->hid_queue, 0, 8);
+    if (p->hid_queue->len) {
+        timer_mod(p->hid_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + HID_KEY_DELAY_MS);
+    }
+}
+
+/* ASCII -> (modifier, usage) for a US layout */
+static bool hid_ascii_to_usage(char ch, uint8_t *mod, uint8_t *key)
+{
+    static const char unshifted[] = "-=[]\\;'`,./";
+    static const char shifted[] = "_+{}|:\"~<>?";
+    static const uint8_t punct[] = {
+        0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38
+    };
+    static const char shnum[] = "!@#$%^&*()";
+    const char *s;
+
+    *mod = 0;
+    if (ch >= 'a' && ch <= 'z') {
+        *key = 0x04 + ch - 'a';
+    } else if (ch >= 'A' && ch <= 'Z') {
+        *mod = 0x02;
+        *key = 0x04 + ch - 'A';
+    } else if (ch >= '1' && ch <= '9') {
+        *key = 0x1e + ch - '1';
+    } else if (ch == '0') {
+        *key = 0x27;
+    } else if (ch == '\n' || ch == '\r') {
+        *key = 0x28;
+    } else if (ch == 0x1b) {
+        *key = 0x29;
+    } else if (ch == '\b') {
+        *key = 0x2a;
+    } else if (ch == '\t') {
+        *key = 0x2b;
+    } else if (ch == ' ') {
+        *key = 0x2c;
+    } else if (!ch) {
+        return false;
+    } else if (strchr(unshifted, ch)) {
+        *key = punct[strchr(unshifted, ch) - unshifted];
+    } else if (strchr(shifted, ch)) {
+        *mod = 0x02;
+        *key = punct[strchr(shifted, ch) - shifted];
+    } else if (strchr(shnum, ch)) {
+        s = strchr(shnum, ch);
+        *mod = 0x02;
+        *key = (s - shnum) == 9 ? 0x27 : 0x1e + (s - shnum);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool bt_virt_peer_hid_connected(BTVirtPeer *p)
+{
+    return p->kind == BT_PEER_HID_KEYBOARD && hid_ready(p);
+}
+
+bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp)
+{
+    uint8_t rep[8];
+    bool was_idle;
+
+    if (p->kind != BT_PEER_HID_KEYBOARD) {
+        error_setg(errp, "not a keyboard");
+        return false;
+    }
+    if (!p->connected && !p->ops->page_host(p->opaque)) {
+        error_setg(errp, "virtual Bluetooth keyboard is not connected and "
+                   "the host is not connectable (pair, trust and connect it "
+                   "in the guest first)");
+        return false;
+    }
+    if (p->hid_queue->len > 8 * 4096) {
+        error_setg(errp, "virtual Bluetooth keyboard: too much pending text");
+        return false;
+    }
+    was_idle = p->hid_queue->len == 0 || !hid_ready(p);
+    for (; *text; text++) {
+        char ch = *text;
+
+        if (ch == '\\' && text[1]) {
+            text++;
+            switch (*text) {
+            case 'n':
+                ch = '\n';
+                break;
+            case 't':
+                ch = '\t';
+                break;
+            case 'b':
+                ch = '\b';
+                break;
+            case 'e':
+                ch = 0x1b;
+                break;
+            default:
+                ch = *text;
+                break;
+            }
+        }
+        memset(rep, 0, sizeof(rep));
+        if (!hid_ascii_to_usage(ch, &rep[0], &rep[2])) {
+            continue;
+        }
+        g_byte_array_append(p->hid_queue, rep, 8);     /* press */
+        memset(rep, 0, sizeof(rep));
+        g_byte_array_append(p->hid_queue, rep, 8);     /* release */
+    }
+    if (was_idle && p->hid_queue->len && hid_ready(p)) {
+        timer_mod(p->hid_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + HID_KEY_DELAY_MS);
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* L2CAP (BR/EDR dynamic channels)                                    */
+
+static L2CAPChan *chan_by_lcid(BTVirtPeer *p, uint16_t lcid)
+{
+    int i;
+
+    for (i = 0; i < MAX_CHANS; i++) {
+        if (p->chans[i].used && p->chans[i].lcid == lcid) {
+            return &p->chans[i];
+        }
+    }
+    return NULL;
+}
+
+static L2CAPChan *chan_alloc(BTVirtPeer *p, uint16_t psm, uint16_t rcid)
+{
+    L2CAPChan *c;
+    int i;
+
+    for (i = 0; i < MAX_CHANS; i++) {
+        c = &p->chans[i];
+        if (!c->used) {
+            memset(c, 0, sizeof(*c));
+            c->used = true;
+            c->psm = psm;
+            c->lcid = L2CAP_CID_DYN_START + i;
+            c->rcid = rcid;
+            c->rmtu = L2CAP_DEFAULT_MTU;
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static void l2cap_sig_send(BTVirtPeer *p, uint16_t cid, uint8_t code,
+                           uint8_t ident, const void *data, size_t len);
+
+/* Device-initiated channel (HIDP after paging the host) */
+static void chan_connect(BTVirtPeer *p, uint16_t psm)
+{
+    L2CAPChan *c = chan_alloc(p, psm, 0);
+    uint8_t r[4];
+
+    if (!c) {
+        return;
+    }
+    stw_le_p(&r[0], psm);
+    stw_le_p(&r[2], c->lcid);
+    l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CONN_REQ, next_ident(p),
+                   r, 4);
+}
+
+static void chan_send_conf_req(BTVirtPeer *p, L2CAPChan *c)
+{
+    uint8_t r[8];
+
+    stw_le_p(&r[0], c->rcid);
+    stw_le_p(&r[2], 0);
+    r[4] = 0x01;                        /* MTU */
+    r[5] = 2;
+    stw_le_p(&r[6], L2CAP_DEFAULT_MTU);
+    l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CONF_REQ, next_ident(p),
+                   r, 8);
+}
+
+static void chan_opened(BTVirtPeer *p, L2CAPChan *c)
+{
+    c->open = true;
+    trace_bt_virt_peer_chan(c->psm, c->lcid, c->rcid, 1);
+    if (c->psm == PSM_HID_CTRL) {
+        p->hid_ctrl = c;
+        if (p->initiator && !p->hid_intr) {
+            chan_connect(p, PSM_HID_INTR);
+        }
+    } else if (c->psm == PSM_HID_INTR) {
+        p->hid_intr = c;
+    }
+    if (hid_ready(p) && p->hid_queue->len) {
+        /* give the host a moment to create its input device */
+        timer_mod(p->hid_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 500);
+    }
+}
+
+static void chan_close(BTVirtPeer *p, L2CAPChan *c)
+{
+    trace_bt_virt_peer_chan(c->psm, c->lcid, c->rcid, 0);
+    if (p->hid_ctrl == c) {
+        p->hid_ctrl = NULL;
+    }
+    if (p->hid_intr == c) {
+        p->hid_intr = NULL;
+    }
+    memset(c, 0, sizeof(*c));
+}
+
+static void l2cap_sig_send(BTVirtPeer *p, uint16_t cid, uint8_t code,
+                           uint8_t ident, const void *data, size_t len)
+{
+    uint8_t buf[80];
+
+    len = MIN(len, sizeof(buf) - 4);
+    buf[0] = code;
+    buf[1] = ident;
+    stw_le_p(&buf[2], len);
+    memcpy(&buf[4], data, len);
+    peer_send(p, cid, buf, len + 4);
+}
+
+static void l2cap_sig_cmd(BTVirtPeer *p, uint8_t code, uint8_t ident,
+                          const uint8_t *d, size_t len)
+{
+    uint8_t r[16];
+    L2CAPChan *c;
+
+    switch (code) {
+    case L2CAP_CONN_REQ: {
+        uint16_t psm, scid, result = 0;
+
+        if (len < 4) {
+            goto reject;
+        }
+        psm = lduw_le_p(d);
+        scid = lduw_le_p(d + 2);
+        c = NULL;
+        if (psm == PSM_SDP || psm == PSM_HID_CTRL || psm == PSM_HID_INTR) {
+            c = chan_alloc(p, psm, scid);
+            if (!c) {
+                result = 0x0004;        /* no resources */
+            }
+        } else {
+            result = 0x0002;            /* PSM not supported */
+        }
+        stw_le_p(&r[0], c ? c->lcid : 0);
+        stw_le_p(&r[2], scid);
+        stw_le_p(&r[4], result);
+        stw_le_p(&r[6], 0);
+        l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CONN_RSP, ident, r, 8);
+        if (c) {
+            chan_send_conf_req(p, c);
+        }
+        return;
+    }
+    case L2CAP_CONN_RSP: {
+        uint16_t result;
+
+        if (len < 8) {
+            return;
+        }
+        c = chan_by_lcid(p, lduw_le_p(d + 2));
+        result = lduw_le_p(d + 4);
+        if (!c || c->rcid || result == 0x0001) {
+            return;                     /* unknown, or pending */
+        }
+        if (result) {
+            bool ctrl = c->psm == PSM_HID_CTRL;
+
+            chan_close(p, c);
+            if (ctrl && p->initiator) {
+                p->ops->disconnect(p->opaque);
+            }
+            return;
+        }
+        c->rcid = lduw_le_p(d);
+        chan_send_conf_req(p, c);
+        return;
+    }
+    case L2CAP_CONF_REQ: {
+        size_t o;
+
+        if (len < 4) {
+            goto reject;
+        }
+        c = chan_by_lcid(p, lduw_le_p(d));
+        if (!c) {
+            stw_le_p(&r[0], 0x0002);    /* invalid CID */
+            stw_le_p(&r[2], lduw_le_p(d));
+            stw_le_p(&r[4], 0);
+            l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CMD_REJECT, ident,
+                           r, 6);
+            return;
+        }
+        for (o = 4; o + 2 <= len && o + 2 + d[o + 1] <= len;
+             o += 2 + d[o + 1]) {
+            if ((d[o] & 0x7f) == 0x01 && d[o + 1] == 2) {
+                c->rmtu = MAX(lduw_le_p(&d[o + 2]), 48);
+            }
+        }
+        stw_le_p(&r[0], c->rcid);
+        stw_le_p(&r[2], 0);
+        stw_le_p(&r[4], 0);             /* success */
+        l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CONF_RSP, ident, r, 6);
+        c->conf_in_done = true;
+        if (c->conf_out_done && !c->open) {
+            chan_opened(p, c);
+        }
+        return;
+    }
+    case L2CAP_CONF_RSP:
+        if (len < 6) {
+            return;
+        }
+        c = chan_by_lcid(p, lduw_le_p(d));
+        if (c) {
+            c->conf_out_done = true;
+            if (c->conf_in_done && !c->open) {
+                chan_opened(p, c);
+            }
+        }
+        return;
+    case L2CAP_DISCONN_REQ:
+        if (len < 4) {
+            goto reject;
+        }
+        c = chan_by_lcid(p, lduw_le_p(d));
+        memcpy(r, d, 4);
+        l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_DISCONN_RSP, ident,
+                       r, 4);
+        if (c) {
+            chan_close(p, c);
+        }
+        return;
+    case L2CAP_DISCONN_RSP:
+    case L2CAP_CMD_REJECT:
+    case L2CAP_ECHO_RSP:
+    case L2CAP_INFO_RSP:
+        return;
+    case L2CAP_ECHO_REQ:
+        l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_ECHO_RSP, ident, d, len);
+        return;
+    case L2CAP_INFO_REQ: {
+        uint16_t type;
+        size_t rlen = 4;
+
+        if (len < 2) {
+            goto reject;
+        }
+        type = lduw_le_p(d);
+        stw_le_p(&r[0], type);
+        stw_le_p(&r[2], 0);
+        if (type == 0x0001) {           /* connectionless MTU */
+            stw_le_p(&r[4], L2CAP_DEFAULT_MTU);
+            rlen = 6;
+        } else if (type == 0x0002) {    /* extended features: basic only */
+            stl_le_p(&r[4], 0);
+            rlen = 8;
+        } else {
+            stw_le_p(&r[2], 1);         /* not supported */
+        }
+        l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_INFO_RSP, ident, r, rlen);
+        return;
+    }
+    default:
+        break;
+    }
+reject:
+    memset(r, 0, 2);                    /* command not understood */
+    l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CMD_REJECT, ident, r, 2);
+}
+
+static void l2cap_sig_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    while (len >= 4) {
+        uint8_t code = d[0], ident = d[1];
+        uint16_t clen = lduw_le_p(d + 2);
+
+        if (clen > len - 4) {
+            return;
+        }
+        trace_bt_virt_peer_l2cap_sig(code, ident, clen);
+        l2cap_sig_cmd(p, code, ident, d + 4, clen);
+        d += 4 + clen;
+        len -= 4 + clen;
+    }
+}
+
+/* LE signalling: we never accept LE credit based channels */
+static void l2cap_le_sig_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    uint8_t r[10];
+
+    if (len < 4) {
+        return;
+    }
+    trace_bt_virt_peer_l2cap_sig(d[0], d[1], lduw_le_p(d + 2));
+    switch (d[0]) {
+    case L2CAP_CMD_REJECT:
+    case L2CAP_CONN_PARAM_RSP:
+    case L2CAP_DISCONN_RSP:
+        return;
+    case L2CAP_LE_CONN_REQ:
+        memset(r, 0, sizeof(r));
+        stw_le_p(&r[8], 0x0002);        /* SPSM not supported */
+        l2cap_sig_send(p, L2CAP_CID_LE_SIGNALING, L2CAP_LE_CONN_RSP, d[1],
+                       r, 10);
+        return;
+    default:
+        memset(r, 0, 2);
+        l2cap_sig_send(p, L2CAP_CID_LE_SIGNALING, L2CAP_CMD_REJECT, d[1],
+                       r, 2);
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GATT server                                                        */
+
+static GattAttr *gatt_add(BTVirtPeer *p, uint16_t type, uint8_t perm,
+                          const void *val, size_t len)
+{
+    GattAttr *a = &p->gatt[p->ngatt];
+
+    assert(p->ngatt < GATT_MAX_ATTRS && len <= GATT_MAX_VAL);
+    a->handle = ++p->ngatt;
+    a->type = type;
+    a->perm = perm;
+    a->len = len;
+    memcpy(a->val, val, len);
+    return a;
+}
+
+static void gatt_service(BTVirtPeer *p, uint16_t uuid)
+{
+    uint8_t v[2];
+
+    stw_le_p(v, uuid);
+    gatt_add(p, 0x2800, GATT_PERM_READ, v, 2);
+}
+
+/* Characteristic declaration + value; returns the value attribute */
+static GattAttr *gatt_char(BTVirtPeer *p, uint16_t uuid, uint8_t props,
+                           uint8_t perm, const void *val, size_t len)
+{
+    uint8_t decl[5];
+
+    decl[0] = props;
+    stw_le_p(&decl[1], p->ngatt + 2);
+    stw_le_p(&decl[3], uuid);
+    gatt_add(p, 0x2803, GATT_PERM_READ, decl, 5);
+    return gatt_add(p, uuid, perm, val, len);
+}
+
+static void gatt_build(BTVirtPeer *p)
+{
+    static const uint8_t zero2[2];
+    static const uint8_t svc_changed[4] = { 0x01, 0x00, 0xff, 0xff };
+    uint8_t pnp[7] = { 0x02 };          /* USB IF vendor ID source */
+    uint8_t appearance[2];
+
+    gatt_service(p, 0x1800);            /* GAP */
+    gatt_char(p, 0x2a00, 0x02, GATT_PERM_READ, p->name, strlen(p->name));
+    stw_le_p(appearance, 0x0540);       /* Generic Sensor */
+    gatt_char(p, 0x2a01, 0x02, GATT_PERM_READ, appearance, 2);
+
+    gatt_service(p, 0x1801);            /* GATT */
+    gatt_char(p, 0x2a05, 0x20, 0, svc_changed, 4);
+    gatt_add(p, 0x2902, GATT_PERM_READ | GATT_PERM_WRITE, zero2, 2);
+
+    gatt_service(p, 0x180a);            /* Device Information */
+    gatt_char(p, 0x2a29, 0x02, GATT_PERM_READ, "QEMU", 4);
+    gatt_char(p, 0x2a24, 0x02, GATT_PERM_READ, "Virtual LE Peripheral", 21);
+    gatt_char(p, 0x2a25, 0x02, GATT_PERM_READ, "0002", 4);
+    gatt_char(p, 0x2a26, 0x02, GATT_PERM_READ, "1.0", 3);
+    stw_le_p(&pnp[1], 0x1d6b);
+    stw_le_p(&pnp[3], 0x0247);
+    stw_le_p(&pnp[5], 0x0100);
+    gatt_char(p, 0x2a50, 0x02, GATT_PERM_READ, pnp, 7);
+
+    gatt_service(p, 0x180f);            /* Battery */
+    p->battery_handle =
+        gatt_char(p, 0x2a19, 0x12, GATT_PERM_READ, &p->battery, 1)->handle;
+    p->battery_ccc_handle =
+        gatt_add(p, 0x2902, GATT_PERM_READ | GATT_PERM_WRITE, zero2,
+                 2)->handle;
+}
+
+static GattAttr *gatt_find(BTVirtPeer *p, uint16_t handle)
+{
+    return handle >= 1 && handle <= p->ngatt ? &p->gatt[handle - 1] : NULL;
+}
+
+/* Last handle of the service starting at index i */
+static uint16_t gatt_group_end(BTVirtPeer *p, int i)
+{
+    for (i++; i < p->ngatt; i++) {
+        if (p->gatt[i].type == 0x2800 || p->gatt[i].type == 0x2801) {
+            return p->gatt[i].handle - 1;
+        }
+    }
+    return 0xffff;
+}
+
+static void att_send(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    peer_send(p, L2CAP_CID_ATT, d, len);
+}
+
+static void att_error(BTVirtPeer *p, uint8_t op, uint16_t handle, uint8_t err)
+{
+    uint8_t r[5] = { 0x01, op };
+
+    stw_le_p(&r[2], handle);
+    r[4] = err;
+    att_send(p, r, 5);
+}
+
+static uint8_t att_check(BTVirtPeer *p, GattAttr *a, uint8_t need)
+{
+    if (!(a->perm & need)) {
+        return need == GATT_PERM_READ ? 0x02 : 0x03;
+    }
+    if ((a->perm & GATT_PERM_ENC) && !p->encrypted) {
+        return 0x05;                    /* insufficient authentication */
+    }
+    return 0;
+}
+
+static bool att_uuid16(const uint8_t *d, size_t len, uint16_t *uuid)
+{
+    static const uint8_t base[12] = {
+        0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00
+    };
+
+    if (len == 2) {
+        *uuid = lduw_le_p(d);
+        return true;
+    }
+    if (len == 16 && !memcmp(d, base, 12) && !lduw_le_p(d + 14)) {
+        *uuid = lduw_le_p(d + 12);
+        return true;
+    }
+    return false;
+}
+
+static void att_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    uint8_t r[ATT_SERVER_MTU];
+    uint16_t start, end, uuid, h;
+    size_t n = 0, elen = 0;
+    GattAttr *a;
+    uint8_t op, err;
+    int i;
+
+    if (!len) {
+        return;
+    }
+    op = d[0];
+    trace_bt_virt_peer_att(op, len > 2 ? lduw_le_p(d + 1) : 0);
+
+    switch (op) {
+    case 0x02: /* Exchange MTU */
+        if (len < 3) {
+            goto invalid_pdu;
+        }
+        p->att_mtu = MIN(MAX(lduw_le_p(d + 1), 23), ATT_SERVER_MTU);
+        r[0] = 0x03;
+        stw_le_p(&r[1], ATT_SERVER_MTU);
+        att_send(p, r, 3);
+        return;
+
+    case 0x04: /* Find Information */
+        if (len < 5) {
+            goto invalid_pdu;
+        }
+        start = lduw_le_p(d + 1);
+        end = lduw_le_p(d + 3);
+        if (!start || start > end) {
+            att_error(p, op, start, 0x01);
+            return;
+        }
+        r[0] = 0x05;
+        r[1] = 0x01;                    /* 16-bit UUIDs */
+        n = 2;
+        for (i = start - 1; i < p->ngatt && p->gatt[i].handle <= end &&
+             n + 4 <= p->att_mtu; i++) {
+            stw_le_p(&r[n], p->gatt[i].handle);
+            stw_le_p(&r[n + 2], p->gatt[i].type);
+            n += 4;
+        }
+        if (n == 2) {
+            att_error(p, op, start, 0x0a);
+            return;
+        }
+        att_send(p, r, n);
+        return;
+
+    case 0x06: /* Find By Type Value */
+        if (len < 7) {
+            goto invalid_pdu;
+        }
+        start = lduw_le_p(d + 1);
+        end = lduw_le_p(d + 3);
+        uuid = lduw_le_p(d + 5);
+        if (!start || start > end) {
+            att_error(p, op, start, 0x01);
+            return;
+        }
+        r[0] = 0x07;
+        n = 1;
+        for (i = start - 1; i < p->ngatt && p->gatt[i].handle <= end &&
+             n + 4 <= p->att_mtu; i++) {
+            a = &p->gatt[i];
+            if (a->type == uuid && a->len == len - 7 &&
+                !memcmp(a->val, d + 7, a->len)) {
+                stw_le_p(&r[n], a->handle);
+                stw_le_p(&r[n + 2], (uuid == 0x2800 || uuid == 0x2801) ?
+                         gatt_group_end(p, i) : a->handle);
+                n += 4;
+            }
+        }
+        if (n == 1) {
+            att_error(p, op, start, 0x0a);
+            return;
+        }
+        att_send(p, r, n);
+        return;
+
+    case 0x08: /* Read By Type */
+        if (len != 7 && len != 21) {
+            goto invalid_pdu;
+        }
+        start = lduw_le_p(d + 1);
+        end = lduw_le_p(d + 3);
+        if (!start || start > end) {
+            att_error(p, op, start, 0x01);
+            return;
+        }
+        if (!att_uuid16(d + 5, len - 5, &uuid)) {
+            att_error(p, op, start, 0x0a);
+            return;
+        }
+        r[0] = 0x09;
+        n = 2;
+        for (i = start - 1; i < p->ngatt && p->gatt[i].handle <= end; i++) {
+            size_t vlen;
+
+            a = &p->gatt[i];
+            if (a->type != uuid) {
+                continue;
+            }
+            err = att_check(p, a, GATT_PERM_READ);
+            if (err) {
+                if (n == 2) {
+                    att_error(p, op, a->handle, err);
+                    return;
+                }
+                break;
+            }
+            vlen = MIN(a->len, MIN(p->att_mtu - 4, 253));
+            if (!elen) {
+                elen = vlen + 2;
+            } else if (vlen + 2 != elen || n + elen > p->att_mtu) {
+                break;
+            }
+            stw_le_p(&r[n], a->handle);
+            memcpy(&r[n + 2], a->val, vlen);
+            n += elen;
+        }
+        if (n == 2) {
+            att_error(p, op, start, 0x0a);
+            return;
+        }
+        r[1] = elen;
+        att_send(p, r, n);
+        return;
+
+    case 0x0a: /* Read */
+    case 0x0c: /* Read Blob */
+        if (len < (op == 0x0a ? 3 : 5)) {
+            goto invalid_pdu;
+        }
+        h = lduw_le_p(d + 1);
+        a = gatt_find(p, h);
+        if (!a) {
+            att_error(p, op, h, 0x01);
+            return;
+        }
+        err = att_check(p, a, GATT_PERM_READ);
+        if (err) {
+            att_error(p, op, h, err);
+            return;
+        }
+        start = op == 0x0c ? lduw_le_p(d + 3) : 0;
+        if (start > a->len) {
+            att_error(p, op, h, 0x07);
+            return;
+        }
+        r[0] = op + 1;
+        n = MIN(a->len - start, p->att_mtu - 1);
+        memcpy(&r[1], a->val + start, n);
+        att_send(p, r, n + 1);
+        return;
+
+    case 0x0e: /* Read Multiple */
+        r[0] = 0x0f;
+        n = 1;
+        for (i = 1; i + 2 <= len; i += 2) {
+            h = lduw_le_p(d + i);
+            a = gatt_find(p, h);
+            if (!a) {
+                att_error(p, op, h, 0x01);
+                return;
+            }
+            err = att_check(p, a, GATT_PERM_READ);
+            if (err) {
+                att_error(p, op, h, err);
+                return;
+            }
+            elen = MIN(a->len, p->att_mtu - n);
+            memcpy(&r[n], a->val, elen);
+            n += elen;
+        }
+        att_send(p, r, n);
+        return;
+
+    case 0x10: /* Read By Group Type */
+        if (len != 7 && len != 21) {
+            goto invalid_pdu;
+        }
+        start = lduw_le_p(d + 1);
+        end = lduw_le_p(d + 3);
+        if (!start || start > end) {
+            att_error(p, op, start, 0x01);
+            return;
+        }
+        if (!att_uuid16(d + 5, len - 5, &uuid) ||
+            (uuid != 0x2800 && uuid != 0x2801)) {
+            att_error(p, op, start, 0x10);  /* unsupported group type */
+            return;
+        }
+        r[0] = 0x11;
+        r[1] = 6;
+        n = 2;
+        for (i = start - 1; i < p->ngatt && p->gatt[i].handle <= end &&
+             n + 6 <= p->att_mtu; i++) {
+            a = &p->gatt[i];
+            if (a->type != uuid) {
+                continue;
+            }
+            stw_le_p(&r[n], a->handle);
+            stw_le_p(&r[n + 2], gatt_group_end(p, i));
+            memcpy(&r[n + 4], a->val, 2);
+            n += 6;
+        }
+        if (n == 2) {
+            att_error(p, op, start, 0x0a);
+            return;
+        }
+        att_send(p, r, n);
+        return;
+
+    case 0x12: /* Write Request */
+    case 0x52: /* Write Command */
+        if (len < 3) {
+            goto invalid_pdu;
+        }
+        h = lduw_le_p(d + 1);
+        a = gatt_find(p, h);
+        err = a ? att_check(p, a, GATT_PERM_WRITE) : 0x01;
+        if (!err && (len - 3 > GATT_MAX_VAL ||
+                     (a->type == 0x2902 && len - 3 != 2))) {
+            err = 0x0d;
+        }
+        if (err) {
+            if (op == 0x12) {
+                att_error(p, op, h, err);
+            }
+            return;
+        }
+        a->len = len - 3;
+        memcpy(a->val, d + 3, a->len);
+        if (op == 0x12) {
+            r[0] = 0x13;
+            att_send(p, r, 1);
+        }
+        return;
+
+    case 0x1e: /* Handle Value Confirmation */
+        return;
+
+    default:
+        if (!(op & 0x40)) {
+            att_error(p, op, 0, 0x06);  /* request not supported */
+        }
+        return;
+    }
+
+invalid_pdu:
+    att_error(p, op, 0, 0x04);
+}
+
+static void gatt_notify_battery(BTVirtPeer *p)
+{
+    GattAttr *ccc = gatt_find(p, p->battery_ccc_handle);
+    uint8_t r[4] = { 0x1b };
+
+    if (!p->connected || !ccc || !(ccc->val[0] & 1)) {
+        return;
+    }
+    stw_le_p(&r[1], p->battery_handle);
+    r[3] = p->battery;
+    att_send(p, r, 4);
+}
+
+void bt_virt_peer_set_battery(BTVirtPeer *p, uint8_t level)
+{
+    GattAttr *a;
+
+    p->battery = MIN(level, 100);
+    if (p->kind != BT_PEER_LE_PERIPHERAL) {
+        return;
+    }
+    a = gatt_find(p, p->battery_handle);
+    if (a) {
+        a->val[0] = p->battery;
+    }
+    gatt_notify_battery(p);
+}
+
+uint8_t bt_virt_peer_get_battery(BTVirtPeer *p)
+{
+    return p->battery;
+}
+
+/* ------------------------------------------------------------------ */
+/* SMP responder (LE legacy pairing, Just Works)                      */
+
+#define SMP_PAIRING_REQ         0x01
+#define SMP_PAIRING_RSP         0x02
+#define SMP_PAIRING_CONFIRM     0x03
+#define SMP_PAIRING_RANDOM      0x04
+#define SMP_PAIRING_FAILED      0x05
+#define SMP_ENCRYPT_INFO        0x06
+#define SMP_CENTRAL_IDENT       0x07
+#define SMP_IDENT_INFO          0x08
+#define SMP_IDENT_ADDR_INFO     0x09
+#define SMP_SIGN_INFO           0x0a
+#define SMP_SECURITY_REQ        0x0b
+
+#define SMP_DIST_ENC_KEY        0x01
+#define SMP_DIST_ID_KEY         0x02
+#define SMP_DIST_SIGN           0x04
+
+#define SMP_ERR_CONFIRM_FAILED  0x04
+#define SMP_ERR_PAIRING_NOTSUPP 0x05
+#define SMP_ERR_UNSPECIFIED     0x08
+
+static void smp_send(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    peer_send(p, L2CAP_CID_SMP, d, len);
+}
+
+static void smp_fail(BTVirtPeer *p, uint8_t reason)
+{
+    uint8_t r[2] = { SMP_PAIRING_FAILED, reason };
+
+    smp_send(p, r, 2);
+    p->smp_active = false;
+    p->stk_valid = false;
+}
+
+static void smp_confirm_value(BTVirtPeer *p, const uint8_t rnd[16],
+                              uint8_t out[16])
+{
+    static const uint8_t tk[16];        /* Just Works */
+
+    bt_smp_c1(tk, rnd, p->preq, p->pres, p->host_addr_type, p->host_addr,
+              1, p->addr, out);
+}
+
+static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    static const uint8_t tk[16];
+    uint8_t r[17];
+
+    if (!len) {
+        return;
+    }
+    trace_bt_virt_peer_smp(d[0], len);
+    switch (d[0]) {
+    case SMP_PAIRING_REQ:
+        if (len != 7) {
+            smp_fail(p, SMP_ERR_UNSPECIFIED);
+            return;
+        }
+        memcpy(p->preq, d, 7);
+        p->pres[0] = SMP_PAIRING_RSP;
+        p->pres[1] = 0x03;              /* NoInputNoOutput */
+        p->pres[2] = 0x00;              /* no OOB */
+        p->pres[3] = d[3] & 0x01;       /* bonding if asked; no MITM/SC */
+        p->pres[4] = 16;
+        p->pres[5] = d[5] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY |
+                             SMP_DIST_SIGN);
+        p->pres[6] = d[6] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY);
+        p->smp_active = true;
+        p->stk_valid = false;
+        p->keys_pending = false;
+        smp_send(p, p->pres, 7);
+        return;
+    case SMP_PAIRING_CONFIRM:
+        if (!p->smp_active || len != 17) {
+            smp_fail(p, SMP_ERR_UNSPECIFIED);
+            return;
+        }
+        memcpy(p->mconfirm, d + 1, 16);
+        qemu_guest_getrandom_nofail(p->srand, 16);
+        r[0] = SMP_PAIRING_CONFIRM;
+        smp_confirm_value(p, p->srand, &r[1]);
+        smp_send(p, r, 17);
+        return;
+    case SMP_PAIRING_RANDOM:
+        if (!p->smp_active || len != 17) {
+            smp_fail(p, SMP_ERR_UNSPECIFIED);
+            return;
+        }
+        smp_confirm_value(p, d + 1, r);
+        if (memcmp(r, p->mconfirm, 16)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "bt-virt-peer: SMP confirm value mismatch\n");
+            smp_fail(p, SMP_ERR_CONFIRM_FAILED);
+            return;
+        }
+        bt_smp_s1(tk, p->srand, d + 1, p->stk);
+        p->stk_valid = true;
+        r[0] = SMP_PAIRING_RANDOM;
+        memcpy(&r[1], p->srand, 16);
+        smp_send(p, r, 17);
+        return;
+    case SMP_PAIRING_FAILED:
+        p->smp_active = false;
+        p->stk_valid = false;
+        return;
+    case SMP_ENCRYPT_INFO:
+    case SMP_CENTRAL_IDENT:
+    case SMP_IDENT_INFO:
+    case SMP_IDENT_ADDR_INFO:
+    case SMP_SIGN_INFO:
+        /* the host's keys: we derive what we need from its address */
+        return;
+    default:
+        smp_fail(p, SMP_ERR_PAIRING_NOTSUPP);
+        return;
+    }
+}
+
+bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
+                               uint16_t ediv, const uint8_t ltk[16])
+{
+    static const uint8_t zero8[8];
+    uint8_t key[16], r[8];
+    uint16_t e;
+
+    if (!ediv && !memcmp(rand, zero8, 8)) {
+        /* STK from the pairing in progress */
+        if (!p->stk_valid || memcmp(ltk, p->stk, 16)) {
+            return false;
+        }
+        p->keys_pending = true;
+        return true;
+    }
+    peer_ltk(p, key, &e, r);
+    return e == ediv && !memcmp(r, rand, 8) && !memcmp(key, ltk, 16);
+}
+
+void bt_virt_peer_le_encrypted(BTVirtPeer *p)
+{
+    uint8_t r[17];
+    uint16_t ediv;
+
+    p->encrypted = true;
+    if (!p->keys_pending) {
+        return;
+    }
+    p->keys_pending = false;
+    p->stk_valid = false;
+    p->smp_active = false;
+
+    if (p->pres[6] & SMP_DIST_ENC_KEY) {
+        uint8_t ltk[16], rnd[8];
+
+        peer_ltk(p, ltk, &ediv, rnd);
+        r[0] = SMP_ENCRYPT_INFO;
+        memcpy(&r[1], ltk, 16);
+        smp_send(p, r, 17);
+        r[0] = SMP_CENTRAL_IDENT;
+        stw_le_p(&r[1], ediv);
+        memcpy(&r[3], rnd, 8);
+        smp_send(p, r, 11);
+    }
+    if (p->pres[6] & SMP_DIST_ID_KEY) {
+        r[0] = SMP_IDENT_INFO;
+        peer_derive_key(p, p->host_addr, 0x04, &r[1]);
+        smp_send(p, r, 17);
+        r[0] = SMP_IDENT_ADDR_INFO;
+        r[1] = 0x01;                    /* static random */
+        memcpy(&r[2], p->addr, 6);
+        smp_send(p, r, 8);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Link                                                               */
+
+void bt_virt_peer_connected(BTVirtPeer *p, const uint8_t host_addr[6],
+                            uint8_t host_addr_type, bool initiator)
+{
+    int i;
+
+    p->connected = true;
+    memcpy(p->host_addr, host_addr, 6);
+    p->host_addr_type = host_addr_type;
+    p->att_mtu = 23;
+    p->encrypted = false;
+    p->smp_active = false;
+    p->stk_valid = false;
+    p->keys_pending = false;
+    p->hid_protocol = 1;
+    for (i = 0; i < MAX_CHANS; i++) {
+        memset(&p->chans[i], 0, sizeof(p->chans[i]));
+    }
+    p->hid_ctrl = p->hid_intr = NULL;
+    p->initiator = initiator;
+}
+
+void bt_virt_peer_link_ready(BTVirtPeer *p)
+{
+    if (p->initiator && p->kind == BT_PEER_HID_KEYBOARD && !p->hid_ctrl) {
+        chan_connect(p, PSM_HID_CTRL);
+    }
+}
+
+void bt_virt_peer_disconnected(BTVirtPeer *p)
+{
+    int i;
+
+    p->connected = false;
+    for (i = 0; i < MAX_CHANS; i++) {
+        if (p->chans[i].used) {
+            chan_close(p, &p->chans[i]);
+        }
+    }
+    g_byte_array_set_size(p->hid_queue, 0);
+    timer_del(p->hid_timer);
+    p->encrypted = false;
+    p->smp_active = false;
+    p->initiator = false;
+}
+
+void bt_virt_peer_recv(BTVirtPeer *p, uint16_t cid, const uint8_t *d,
+                       size_t len)
+{
+    L2CAPChan *c;
+
+    trace_bt_virt_peer_rx(p->kind, cid, len);
+    if (p->kind == BT_PEER_LE_PERIPHERAL) {
+        switch (cid) {
+        case L2CAP_CID_ATT:
+            att_recv(p, d, len);
+            break;
+        case L2CAP_CID_LE_SIGNALING:
+            l2cap_le_sig_recv(p, d, len);
+            break;
+        case L2CAP_CID_SMP:
+            smp_recv(p, d, len);
+            break;
+        }
+        return;
+    }
+
+    if (cid == L2CAP_CID_SIGNALING) {
+        l2cap_sig_recv(p, d, len);
+        return;
+    }
+    c = chan_by_lcid(p, cid);
+    if (!c || !c->open) {
+        return;
+    }
+    switch (c->psm) {
+    case PSM_SDP:
+        sdp_recv(p, c, d, len);
+        break;
+    case PSM_HID_CTRL:
+        hid_ctrl_recv(p, d, len);
+        break;
+    case PSM_HID_INTR:
+        hid_intr_recv(p, d, len);
+        break;
+    }
+}
+
+BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
+                             const char *name, const BTVirtPeerOps *ops,
+                             void *opaque)
+{
+    BTVirtPeer *p = g_new0(BTVirtPeer, 1);
+
+    p->kind = kind;
+    p->ops = ops;
+    p->opaque = opaque;
+    memcpy(p->addr, addr, 6);
+    pstrcpy(p->name, sizeof(p->name), name);
+    p->hid_queue = g_byte_array_new();
+    p->hid_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, hid_timer_cb, p);
+    p->battery = 87;
+    p->att_mtu = 23;
+    if (kind == BT_PEER_HID_KEYBOARD) {
+        sdp_build_keyboard(p);
+    } else {
+        gatt_build(p);
+    }
+    return p;
+}
+
+void bt_virt_peer_free(BTVirtPeer *p)
+{
+    int i, j;
+
+    if (!p) {
+        return;
+    }
+    for (i = 0; i < p->nsdp; i++) {
+        for (j = 0; j < p->sdp[i].nattrs; j++) {
+            g_byte_array_free(p->sdp[i].attrs[j].val, true);
+        }
+    }
+    timer_free(p->hid_timer);
+    g_byte_array_free(p->hid_queue, true);
+    g_free(p);
+}

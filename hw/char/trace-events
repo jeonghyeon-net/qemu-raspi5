@@ -145,3 +145,16 @@ htif_uart_unknown_device_command(uint8_t device, uint8_t cmd, uint64_t payload) 
 
 # bcm43xx_bt.c
 bcm43xx_bt_cmd(uint16_t opcode, uint8_t plen) "HCI command 0x%04x plen %u"
+bcm43xx_bt_conn(uint16_t handle, int peer, int up, uint8_t reason) "handle 0x%03x peer %d up %d reason 0x%02x"
+bcm43xx_bt_acl(uint16_t handle, int in, uint16_t len) "handle 0x%03x host->ctrl %d len %u"
+
+# bt_virt_peer.c
+bt_virt_peer_tx(int kind, uint16_t cid, size_t len) "peer %d -> host cid 0x%04x len %zu"
+bt_virt_peer_rx(int kind, uint16_t cid, size_t len) "peer %d <- host cid 0x%04x len %zu"
+bt_virt_peer_l2cap_sig(uint8_t code, uint8_t ident, uint16_t len) "signalling code 0x%02x ident %u len %u"
+bt_virt_peer_chan(uint16_t psm, uint16_t lcid, uint16_t rcid, int open) "psm 0x%04x lcid 0x%04x rcid 0x%04x open %d"
+bt_virt_peer_sdp(uint8_t pdu, uint16_t tid) "SDP pdu 0x%02x tid %u"
+bt_virt_peer_hidp_ctrl(uint8_t hdr) "HIDP control 0x%02x"
+bt_virt_peer_hid_leds(uint8_t leds) "keyboard LEDs 0x%02x"
+bt_virt_peer_att(uint8_t op, uint16_t arg) "ATT op 0x%02x 0x%04x"
+bt_virt_peer_smp(uint8_t code, size_t len) "SMP code 0x%02x len %zu"
