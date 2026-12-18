@@ -37,6 +37,12 @@ typedef struct XHCIEPContext XHCIEPContext;
 
 enum xhci_flags {
     XHCI_FLAG_ENABLE_STREAMS = 1,
+    /*
+     * Latch the event ring segment table on the ERSTBA low write
+     * (DWC3 behaviour, which Linux handles by writing ERSTBA hi-then-lo)
+     * instead of on the high write.
+     */
+    XHCI_FLAG_ERSTBA_LO_LATCH,
 };
 
 typedef enum TRBType {
