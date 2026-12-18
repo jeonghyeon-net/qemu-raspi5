@@ -290,6 +290,7 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_XLNX_VERSAL') ? ['xlnx-canfd-test', 'xlnx-versal-trng-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RASPI') ? ['bcm2835-dma-test', 'bcm2835-i2c-test', 'bcm2835-ic-test'] : []) +  \
   (config_all_devices.has_key('CONFIG_RP1_AUDIO_TESTBENCH') and host_os != 'windows' ? ['rp1-audio-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_RASPI5') ? ['rp1-pio-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RASPI') and host_os != 'windows' ?
     ['bcm2838-genet-test'] : []) + \
   (config_all_accel.has_key('CONFIG_TCG') and                                            \
