@@ -11,7 +11,10 @@
  *  - DW CSI-2 host + D-PHY (reg 1): a register file with the version,
  *    lanes in stop state and no errors;
  *  - MIPICFG (reg 2): interrupt raw/enable/force/status for the CSI2 DMA
- *    (bit 0) and the Front End (bit 4);
+ *    (bit 0) and the Front End (bit 4).  The block is shared with the DSI
+ *    host of the same MIPI port (rp1-dsi, dsi@110000/dsi@128000 map this
+ *    MIPICFG too): its DSI DMA interrupt comes in on the
+ *    RP1_CFE_DSI_DMA_IRQ GPIO input as INTR bit 1;
  *  - CSI2 DMA (reg 0): four channels matching a virtual channel and data
  *    type. A channel writes a frame to the buffer last armed by an ADDR0
  *    write (CSI-2 packed, re-mapped to 16 bits, or PiSP-compressed), or
@@ -89,6 +92,7 @@ enum {
 #define MIPICFG_INTF            0x030
 #define MIPICFG_INTS            0x034
 #define MIPICFG_INT_CSI_DMA     BIT(0)
+#define MIPICFG_INT_DSI_DMA     BIT(1)
 #define MIPICFG_INT_CSI_HOST    BIT(2)
 #define MIPICFG_INT_PISP_FE     BIT(4)
 
@@ -128,6 +132,9 @@ static void rp1_cfe_update_irq(RP1CFEState *s)
 
     if (s->csi2[CSI2_STATUS / 4]) {
         intr |= MIPICFG_INT_CSI_DMA;
+    }
+    if (s->dsi_dma_irq) {
+        intr |= MIPICFG_INT_DSI_DMA;
     }
     if (s->fe[FE_INT_STATUS / 4] & s->fe[FE_INT_EN / 4]) {
         intr |= MIPICFG_INT_PISP_FE;
@@ -821,6 +828,14 @@ static void rp1_cfe_reset_exit(Object *obj, ResetType type)
     rp1_cfe_update_irq(RP1_CFE(obj));
 }
 
+static void rp1_cfe_dsi_dma_irq(void *opaque, int n, int level)
+{
+    RP1CFEState *s = opaque;
+
+    s->dsi_dma_irq = level;
+    rp1_cfe_update_irq(s);
+}
+
 static void rp1_cfe_init(Object *obj)
 {
     RP1CFEState *s = RP1_CFE(obj);
@@ -844,6 +859,8 @@ static void rp1_cfe_init(Object *obj)
                                 &s->fe_mr);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->container);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_in_named(DEVICE(obj), rp1_cfe_dsi_dma_irq,
+                            RP1_CFE_DSI_DMA_IRQ, 1);
 }
 
 static void rp1_cfe_realize(DeviceState *dev, Error **errp)
@@ -883,7 +900,7 @@ static const VMStateDescription vmstate_rp1_cfe_channel = {
 
 static const VMStateDescription vmstate_rp1_cfe = {
     .name = TYPE_RP1_CFE,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(csi2, RP1CFEState, RP1_CFE_CSI2_REGS),
@@ -897,6 +914,7 @@ static const VMStateDescription vmstate_rp1_cfe = {
                               sizeof(PispFeConfig)),
         VMSTATE_BOOL(fe_queued_valid, RP1CFEState),
         VMSTATE_UINT32(fe_frames, RP1CFEState),
+        VMSTATE_BOOL_V(dsi_dma_irq, RP1CFEState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -25,6 +25,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1CFEState, RP1_CFE)
 #define RP1_CFE_FE_OFFSET       0x14000     /* PiSP Front End */
 #define RP1_CFE_SIZE            0x18000
 
+/*
+ * GPIO input (1 line): the DSI DMA interrupt of the DSI host sharing this
+ * MIPI block (MIPICFG INTR bit 1)
+ */
+#define RP1_CFE_DSI_DMA_IRQ     "dsi-dma-irq"
+
 #define RP1_CFE_NUM_CHANNELS    4
 #define RP1_CFE_CSI2_REGS       (0x200 / 4)
 #define RP1_CFE_DPHY_REGS       (0x200 / 4)
@@ -57,6 +63,7 @@ struct RP1CFEState {
     RP1CFEChannel ch[RP1_CFE_NUM_CHANNELS];
     uint32_t dphy[RP1_CFE_DPHY_REGS];
     uint32_t mipicfg[RP1_CFE_MIPICFG_REGS];
+    bool dsi_dma_irq;           /* input level, MIPICFG INTR bit 1 */
 
     /* PiSP FE */
     uint32_t fe[RP1_CFE_FE_REGS];
