@@ -19,6 +19,8 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/bcm2712.h"
 #include "hw/arm/raspi5_fw.h"
+#include "hw/audio/pisound.h"
+#include "chardev/char.h"
 #include "hw/sd/sd.h"
 #include "hw/char/bcm43xx_bt.h"
 #include "hw/net/bcm43455.h"
@@ -48,6 +50,8 @@ struct Raspi5bMachineState {
     uint32_t fb_bpp;
     uint32_t temperature;       /* m°C */
     bool kms_fallback;
+    char *hat;                  /* HAT on the 40-pin header */
+    char *midi;                 /* chardev id for the HAT's MIDI port */
 };
 
 /* New-style revision code, see Raspberry Pi docs "Revision codes" */
@@ -124,6 +128,42 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
                                   &s->soc.powermgt);
 }
 
+/*
+ * HATs: Pisound on SPI0 (chip select = GPIO8 as with the Pi 5's
+ * cs-gpios; GPIO8 idles high through its reset pull-up) clocking I2S1
+ */
+static void raspi5_attach_hat(Raspi5bMachineState *s)
+{
+    RP1State *rp1 = s->soc.rp1;
+    Chardev *chr = NULL;
+
+    if (s->midi) {
+        chr = qemu_chr_find(s->midi);
+        if (!chr) {
+            error_report("raspi5b: midi: chardev '%s' not found", s->midi);
+            exit(1);
+        }
+    }
+    if (!s->hat || !strcmp(s->hat, "none")) {
+        if (chr) {
+            warn_report("raspi5b: midi= has no effect without a HAT");
+        }
+        return;
+    }
+    if (!strcmp(s->hat, "pisound")) {
+        DeviceState *dev = pisound_attach(rp1_get_spi(rp1, 0)->bus, NULL,
+                                          &rp1->i2s[1], chr, &error_fatal);
+
+        /* chip select: RP1 connects SPI0 CS0 (GPIO8) at machine done */
+        pisound_connect_gpios(dev, DEVICE(rp1), RP1_GPIO_IN_NAME,
+                              RP1_GPIO_OUT_NAME, -1);
+        return;
+    }
+    error_report("raspi5b: unknown hat '%s' (supported: none, pisound)",
+                 s->hat);
+    exit(1);
+}
+
 static void raspi5_init(MachineState *machine)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
@@ -168,7 +208,39 @@ static void raspi5_init(MachineState *machine)
     qdev_prop_set_chr(DEVICE(&s->soc.uarta), "chardev", serial_hd(1) ?:
                       bcm43xx_bt_chardev_new("bcm43455-bt", &error_fatal));
 
+        if (s->fb_bpp != 16 && s->fb_bpp != 32) {
+            error_report("raspi5b: fb-bpp must be 16 or 32");
+            exit(1);
+        }
+        object_property_set_uint(OBJECT(&s->soc), "vcram-size", vc_size,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "xres", s->fb_width,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "yres", s->fb_height,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "bpp", s->fb_bpp,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.property), "serial",
+                                 s->serial, &error_abort);
+        object_property_set_int(OBJECT(&s->soc.thermal), "temperature",
+                                s->temperature, &error_abort);
+
+        s->fw.ram_size = machine->ram_size;
+        s->fw.vc_base = 1 * GiB - vc_size;
+        s->fw.serial = s->serial;
+        s->fw.board_rev = rev;
+        s->fw.fb_base = s->fw.vc_base + 1 * MiB; /* BCM2835_FB_OFFSET */
+        s->fw.fb_width = s->fb_width;
+        s->fw.fb_height = s->fb_height;
+        s->fw.fb_bpp = s->fb_bpp;
+        s->fw.kms_fallback = s->kms_fallback;
+    }
+    if (machine->audiodev) {
+        object_property_set_str(OBJECT(&s->soc), "audiodev",
+                                machine->audiodev, &error_abort);
+    }
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
+    raspi5_attach_hat(s);
     s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
 
     /* microSD card on sdio1 */
@@ -219,6 +291,36 @@ static bool raspi5_get_kms_fallback(Object *obj, Error **errp)
 static void raspi5_set_kms_fallback(Object *obj, bool v, Error **errp)
 {
     RASPI5B_MACHINE(obj)->kms_fallback = v;
+}
+
+static char *raspi5_get_hat(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->hat ?: "none");
+}
+
+static void raspi5_set_hat(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    if (strcmp(v, "none") && strcmp(v, "pisound")) {
+        error_setg(errp, "unknown HAT '%s' (supported: none, pisound)", v);
+        return;
+    }
+    g_free(s->hat);
+    s->hat = g_strdup(v);
+}
+
+static char *raspi5_get_midi(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->midi);
+}
+
+static void raspi5_set_midi(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->midi);
+    s->midi = g_strdup(v);
 }
 
 static void raspi5_instance_init(Object *obj)
@@ -282,6 +384,16 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
                                   raspi5_set_stepping);
     object_class_property_set_description(oc, "stepping",
         "BCM2712 stepping: c1 or d0 (default d0)");
+    object_class_property_add_str(oc, "hat", raspi5_get_hat, raspi5_set_hat);
+    object_class_property_set_description(oc, "hat",
+        "HAT on the GPIO header: none (default) or pisound (SPI0 CE0 + "
+        "I2S1; use with dtoverlay=pisound)");
+    object_class_property_add_str(oc, "midi", raspi5_get_midi,
+                                  raspi5_set_midi);
+    object_class_property_set_description(oc, "midi",
+        "Chardev id for the HAT's MIDI port (raw MIDI bytes)");
+    /* audio backend for RP1's I2S blocks and the HAT */
+    machine_add_audiodev_property(mc);
 }
 
 static const TypeInfo raspi5_machine_type = {

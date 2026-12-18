@@ -332,6 +332,9 @@ static bool bcm2712_realize_rp1(BCM2712State *s, Error **errp)
                           serial_hd(1 + i));
     }
     qemu_configure_nic_device(DEVICE(&s->rp1->gem), true, "rp1-gem");
+    if (s->audiodev) {
+        qdev_prop_set_string(DEVICE(pdev), "audiodev", s->audiodev);
+    }
     if (!pci_realize_and_unref(pdev, bus, errp)) {
         return false;
     }
@@ -517,6 +520,7 @@ static const Property bcm2712_props[] = {
     DEFINE_PROP_UINT32("vcram-base", BCM2712State, vcram_base, 0),
     DEFINE_PROP_UINT32("vcram-size", BCM2712State, vcram_size, 8 * MiB),
     DEFINE_PROP_BOOL("rp1-preinit", BCM2712State, rp1_preinit, true),
+    DEFINE_PROP_STRING("audiodev", BCM2712State, audiodev),
 };
 
 static void bcm2712_class_init(ObjectClass *oc, const void *data)
