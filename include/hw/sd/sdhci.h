@@ -105,6 +105,8 @@ struct SDHCIState {
     bool wp_inverted;
     /* Indicate that SDMA transfer is paused due to hitting the boundary */
     bool sdma_boundary_paused;
+    /* Level of the SDIO card interrupt (DAT[1]) driven by the card */
+    bool sdio_irq_level;
 };
 typedef struct SDHCIState SDHCIState;
 

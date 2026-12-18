@@ -287,6 +287,25 @@ static void sdhci_set_inserted(DeviceState *dev, bool level)
     }
 }
 
+/* Card Interrupt status follows the SDIO DAT[1] level while enabled */
+static void sdhci_update_card_int(SDHCIState *s)
+{
+    if (s->sdio_irq_level && (s->norintstsen & SDHC_NISEN_CARDINT)) {
+        s->norintsts |= SDHC_NIS_CARDINT;
+    } else {
+        s->norintsts &= ~SDHC_NIS_CARDINT;
+    }
+}
+
+static void sdhci_set_sdio_irq(DeviceState *dev, bool level)
+{
+    SDHCIState *s = (SDHCIState *)dev;
+
+    s->sdio_irq_level = level;
+    sdhci_update_card_int(s);
+    sdhci_update_irq(s);
+}
+
 static void sdhci_set_readonly(DeviceState *dev, bool level)
 {
     SDHCIState *s = (SDHCIState *)dev;
@@ -1394,6 +1413,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
         MASKED_WRITE(s->errintstsen, mask >> 16, value >> 16);
         s->norintsts &= s->norintstsen;
         s->errintsts &= s->errintstsen;
+        sdhci_update_card_int(s);
         if (s->errintsts) {
             s->norintsts |= SDHC_NIS_ERR;
         } else {
@@ -1784,6 +1804,7 @@ static void sdhci_bus_class_init(ObjectClass *klass, const void *data)
 
     sbc->set_inserted = sdhci_set_inserted;
     sbc->set_readonly = sdhci_set_readonly;
+    sbc->set_sdio_irq = sdhci_set_sdio_irq;
 }
 
 /* --- qdev i.MX eSDHC --- */

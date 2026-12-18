@@ -20,6 +20,7 @@ sdbus_write(const char *bus_name, const char *hexdump) "@%s data %s"
 sdbus_set_voltage(const char *bus_name, uint16_t millivolts) "@%s %u (mV)"
 sdbus_get_dat_lines(const char *bus_name, uint8_t dat_lines) "@%s dat_lines: %u"
 sdbus_get_cmd_line(const char *bus_name, bool cmd_line) "@%s cmd_line: %u"
+sdbus_set_sdio_irq(const char *bus_name, bool level) "@%s level: %u"
 
 # sdhci.c
 sdhci_set_inserted(const char *level) "card state changed: %s"
@@ -75,3 +76,8 @@ pl181_data_engine_idle(void) "data engine idle"
 # aspeed_sdhci.c
 aspeed_sdhci_read(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
 aspeed_sdhci_write(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
+
+# sdio.c
+sdio_command(uint8_t cmd, uint32_t arg, uint32_t state) "CMD%u arg 0x%08x state %u"
+sdio_rw_direct(bool write, unsigned fn, uint32_t addr, uint8_t data) "CMD52 write %d fn %u addr 0x%05x data 0x%02x"
+sdio_rw_extended(bool write, unsigned fn, uint32_t addr, bool block, uint32_t len) "CMD53 write %d fn %u addr 0x%05x block %d len %u"
