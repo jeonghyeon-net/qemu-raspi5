@@ -1,0 +1,95 @@
+/*
+ * Raspberry Pi 5 (BCM2712) VideoCore firmware: mailbox property channel
+ *
+ * Copyright (c) 2026 A7om (clock table, RTC and gencmd design, from
+ *                         rpi5_machine bcm2712_property.c)
+ * Copyright (c) 2026 raspi5b QEMU contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_MISC_BCM2712_FIRMWARE_H
+#define HW_MISC_BCM2712_FIRMWARE_H
+
+#include "hw/core/sysbus.h"
+#include "net/net.h"
+#include "hw/display/bcm2835_fb.h"
+#include "hw/misc/bcm2838_thermal.h"
+#include "qom/object.h"
+
+#define TYPE_BCM2712_FIRMWARE "bcm2712-firmware"
+OBJECT_DECLARE_SIMPLE_TYPE(BCM2712FirmwareState, BCM2712_FIRMWARE)
+
+#define BCM2712_FW_NUM_CLOCKS   17      /* clock ids 0..16 (16 = DISP) */
+#define BCM2712_FW_NUM_DOMAINS  24      /* power domains 0..23 */
+#define BCM2712_FW_NUM_DEVICES  9       /* legacy power devices */
+#define BCM2712_FW_NUM_GPIOS    8       /* firmware ("expander") GPIOs */
+
+/* OTP as the BCM2712 firmware exposes it (GET/SET_USER_OTP blocks) */
+#define BCM2712_OTP_ROWS        192     /* block 0: raw OTP */
+#define BCM2712_OTP_ROW_SERIAL  31
+#define BCM2712_OTP_ROW_SERIAL_HI 30
+#define BCM2712_OTP_ROW_REV     32
+#define BCM2712_OTP_ROW_BOARDREV_EXT 33
+#define BCM2712_OTP_ROW_CUST    77      /* block 1: customer, 8 rows */
+#define BCM2712_OTP_CUST_ROWS   8
+#define BCM2712_OTP_MAC_ROWS    6       /* block 2: eth/wifi/bt MAC */
+#define BCM2712_OTP_PRIV_ROWS   16      /* block 3: device private key */
+
+struct BCM2712FirmwareState {
+    /*< private >*/
+    SysBusDevice parent_obj;
+    /*< public >*/
+
+    MemoryRegion iomem;
+    qemu_irq mbox_irq;
+    MemoryRegion *dma_mr;
+    AddressSpace dma_as;
+    BCM2835FBState *fbdev;
+    Bcm2838ThermalState *thermal;
+    QEMUTimer *rtc_timer;
+
+    /* properties */
+    uint32_t board_rev;
+    char *command_line;
+    uint64_t serial;
+    uint64_t ram_size;
+    uint32_t fw_revision;
+    uint32_t bootloader_timestamp;
+    MACAddr macaddr;
+
+    /* mailbox */
+    uint32_t addr;
+    bool pending;
+
+    /* firmware state (survives a guest reboot unless noted) */
+    uint32_t clk_rate[BCM2712_FW_NUM_CLOCKS];
+    uint32_t clk_on;
+    uint32_t domain_on;
+    uint32_t device_on;
+    uint32_t turbo;
+    uint32_t display_num;
+    uint32_t reboot_flags;      /* as set by SET_REBOOT_FLAGS, for next boot */
+    uint32_t boot_flags;        /* reboot flags of the current boot */
+    uint32_t boot_count;
+    uint32_t reboot_arg;
+    uint32_t gpio_state[BCM2712_FW_NUM_GPIOS];
+    uint32_t gpio_config[BCM2712_FW_NUM_GPIOS];
+
+    /* RTC (PMIC) */
+    int64_t rtc_offset;         /* seconds: RTC time - rtc_clock */
+    uint32_t rtc_alarm;
+    bool rtc_alarm_enabled;
+    bool rtc_alarm_pending;
+    uint32_t rtc_charge_uv;
+
+    /* OTP */
+    uint32_t otp[BCM2712_OTP_ROWS];
+    uint32_t otp_mac[BCM2712_OTP_MAC_ROWS];
+    uint32_t otp_priv[BCM2712_OTP_PRIV_ROWS];
+};
+
+/* Tryboot flag of the boot in progress (for /chosen/bootloader/tryboot) */
+uint32_t bcm2712_firmware_boot_flags(BCM2712FirmwareState *s);
+
+#endif /* HW_MISC_BCM2712_FIRMWARE_H */

@@ -13,7 +13,7 @@
 #include "hw/char/pl011.h"
 #include "hw/timer/bcm2835_systmr.h"
 #include "hw/misc/bcm2835_mbox.h"
-#include "hw/misc/bcm2835_property.h"
+#include "hw/misc/bcm2712_firmware.h"         /* fw */
 #include "hw/display/bcm2835_fb.h"
 #include "hw/nvram/bcm2835_otp.h"
 #include "hw/misc/bcm2838_rng200.h"
@@ -78,7 +78,7 @@ struct BCM2712State {
     SplitIRQ uart10_irq_split;
     BCM2835SystemTimerState systmr;
     BCM2835MboxState mbox;
-    BCM2835PropertyState property;
+    BCM2712FirmwareState property;  /* fw: Pi 5 firmware property channel */
     BCM2835FBState fb;
     BCM2835OTPState otp;
     BCM2838Rng200State rng;
@@ -90,6 +90,7 @@ struct BCM2712State {
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */
     MemoryRegion ram_alias[4];
+    MemoryRegion gpu_bus_alias;     /* fw: 0xC0000000 alias of the 1st GiB */
     MemoryRegion stepping_mr;
 
     /* properties */

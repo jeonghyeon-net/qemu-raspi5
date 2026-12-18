@@ -67,7 +67,7 @@ static void bcm2712_init(Object *obj)
     object_initialize_child(obj, "otp", &s->otp, TYPE_BCM2835_OTP);
 
     object_initialize_child(obj, "property", &s->property,
-                            TYPE_BCM2835_PROPERTY);
+                            TYPE_BCM2712_FIRMWARE);
     object_property_add_const_link(OBJECT(&s->property), "fb",
                                    OBJECT(&s->fb));
     object_property_add_const_link(OBJECT(&s->property), "dma-mr",
@@ -89,8 +89,13 @@ static uint64_t bcm2712_stepping_read(void *opaque, hwaddr addr, unsigned sz)
 {
     BCM2712State *s = opaque;
 
-    /* SUN_TOP_CTRL product id / revision: 0x2712_00xx */
-    return addr == 0 ? (0x27120000 | s->stepping) : 0;
+    /*
+     * fw: SUN_TOP_CTRL product id / revision at BCM2712_STEPPING_REG
+     * (offset 4 here): 0x2712_00xx with the stepping as major (A=0, B=1,
+     * C=2, D=3) and minor nibble: C1 0x21, D0 0x30
+     */
+    return addr == 4 ? (0x27120000 | (((s->stepping >> 4) - 0xa) << 4) |
+                        (s->stepping & 0xf)) : 0;
 }
 
 static void bcm2712_stepping_write(void *opaque, hwaddr addr, uint64_t v,
@@ -222,6 +227,18 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     memory_region_init_alias(&s->ram_alias[0], OBJECT(s),
                              "bcm2712-gpu-ram-alias", ram, 0, ram_size);
     memory_region_add_subregion(&s->gpu_bus_mr, 0, &s->ram_alias[0]);
+    /*
+     * fw: bare-metal code (Circle, U-Boot) hands the VPU first-GiB
+     * addresses with the 0xC0000000 alias bits set.  Where RAM itself
+     * reaches 3 GiB the firmware device decides per buffer instead.
+     */
+    if (ram_size <= 3 * GiB) {
+        memory_region_init_alias(&s->gpu_bus_alias, OBJECT(s),
+                                 "bcm2712-gpu-ram-uncached", ram, 0,
+                                 MIN(ram_size, 1 * GiB));
+        memory_region_add_subregion_overlap(&s->gpu_bus_mr, 0xc0000000,
+                                            &s->gpu_bus_alias, 1);
+    }
 
     /* Catch-all for every BCM2712 peripheral we do not model */
     map_unimp("bcm2712-axi", BCM2712_AXI_BASE, 0x7c000000);
@@ -291,6 +308,11 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
 
     object_property_set_uint(OBJECT(&s->property), "board-rev", s->board_rev,
                              &error_abort);
+    /* fw: the firmware reads the die temperature from the AVS monitor */
+    object_property_set_uint(OBJECT(&s->property), "ram-size", ram_size,
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->property), "thermal",
+                             OBJECT(&s->thermal), &error_abort);
     object_property_set_str(OBJECT(&s->property), "command-line",
                             s->command_line, &error_abort);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->property), errp)) {
@@ -315,7 +337,10 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->powermgt), 0, BCM2712_PM_BASE,
                             1);
 
-    /* AVS monitor / thermal sensor */
+    /* AVS monitor / thermal sensor (fw: BCM2712 DT calibration) */
+    object_property_set_int(OBJECT(&s->thermal), "slope", -550, &error_abort);
+    object_property_set_int(OBJECT(&s->thermal), "offset", 450000,
+                            &error_abort);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->thermal), errp)) {
         return;
     }
