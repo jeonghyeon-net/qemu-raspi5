@@ -364,6 +364,8 @@ config RASPI5
     select SPLIT_IRQ
     select BRCMSTB_GPIO
     select BRCMSTB_L2_INTC
+    select BRCMSTB_I2C # ddc0/ddc1
+    select BCM2712_DISPLAY # HVS, pixel valves, HDMI
     select DW_AXI_DMAC # RP1 DMA
     select DW_I2S # RP1 I2S0-2
     select DW_APB_SSI # RP1 SPI0-8

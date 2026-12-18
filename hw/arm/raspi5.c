@@ -54,6 +54,7 @@ struct Raspi5bMachineState {
     uint32_t fb_bpp;
     uint32_t temperature;       /* m°C */
     bool kms_fallback;
+    bool hdmi1;                 /* a monitor on HDMI1 too */
     char *hat;                  /* HAT on the 40-pin header */
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
@@ -346,6 +347,15 @@ static void raspi5_init(MachineState *machine)
                                  &error_abort);
         object_property_set_uint(OBJECT(&s->soc.fb), "xres", s->fb_width,
                                  &error_abort);
+        /* The monitors prefer the frame buffer's size */
+        for (int i = 0; i < 2; i++) {
+            object_property_set_uint(OBJECT(&s->soc.hdmi[i]), "xres",
+                                     s->fb_width, &error_abort);
+            object_property_set_uint(OBJECT(&s->soc.hdmi[i]), "yres",
+                                     s->fb_height, &error_abort);
+        }
+        object_property_set_bool(OBJECT(&s->soc.hdmi[1]), "connected",
+                                 s->hdmi1, &error_abort);
         object_property_set_uint(OBJECT(&s->soc.fb), "yres", s->fb_height,
                                  &error_abort);
         object_property_set_uint(OBJECT(&s->soc.fb), "bpp", s->fb_bpp,
@@ -434,6 +444,16 @@ static bool raspi5_get_kms_fallback(Object *obj, Error **errp)
 static void raspi5_set_kms_fallback(Object *obj, bool v, Error **errp)
 {
     RASPI5B_MACHINE(obj)->kms_fallback = v;
+}
+
+static bool raspi5_get_hdmi1(Object *obj, Error **errp)
+{
+    return RASPI5B_MACHINE(obj)->hdmi1;
+}
+
+static void raspi5_set_hdmi1(Object *obj, bool v, Error **errp)
+{
+    RASPI5B_MACHINE(obj)->hdmi1 = v;
 }
 
 static char *raspi5_get_hat(Object *obj, Error **errp)
@@ -580,7 +600,7 @@ static void raspi5_instance_init(Object *obj)
     s->fb_height = 1080;
     s->fb_bpp = 32;
     s->temperature = 45000;
-    s->kms_fallback = true;
+    s->kms_fallback = false;
     object_property_add_uint64_ptr(obj, "serial", &s->serial,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "serial",
@@ -607,7 +627,12 @@ static void raspi5_instance_init(Object *obj)
                              raspi5_set_kms_fallback);
     object_property_set_description(obj, "kms-fallback",
         "With vc4-kms-v3d in the DT, disable the KMS nodes and use a "
-        "simple-framebuffer (default on)");
+        "simple-framebuffer instead of the HVS/HDMI models (default off)");
+    object_property_add_bool(obj, "hdmi1", raspi5_get_hdmi1,
+                             raspi5_set_hdmi1);
+    object_property_set_description(obj, "hdmi1",
+        "A monitor on HDMI1 as well as HDMI0 (default off; hot-plug at run "
+        "time with qom-set /machine/soc/hdmi1 connected)");
 }
 
 static void raspi5_machine_class_init(ObjectClass *oc, const void *data)

@@ -94,6 +94,17 @@ static void bcm2712_init(Object *obj)
     object_initialize_child(obj, "csi1", &s->cfe[1], TYPE_RP1_CFE);
     object_initialize_child(obj, "pispbe", &s->pispbe, TYPE_PISP_BE);
 
+    /* Display pipeline */
+    object_initialize_child(obj, "hvs", &s->hvs, TYPE_BCM2712_HVS);
+    for (n = 0; n < 2; n++) {
+        g_autofree char *hdmi = g_strdup_printf("hdmi%d", n);
+        g_autofree char *ddc = g_strdup_printf("ddc%d", n);
+
+        object_initialize_child(obj, hdmi, &s->hdmi[n], TYPE_BCM2712_HDMI);
+        object_initialize_child(obj, ddc, &s->ddc[n], TYPE_BRCMSTB_I2C);
+    }
+    object_initialize_child(obj, "hdmi-hd", &s->hdmi_hd, TYPE_BCM2712_HDMI_HD);
+
     object_initialize_child(obj, "reset", &s->reset, TYPE_BRCMSTB_RESET);
     object_initialize_child(obj, "pcie-rescal", &s->rescal,
                             TYPE_BRCMSTB_RESCAL);
@@ -367,6 +378,116 @@ static bool bcm2712_realize_rp1(BCM2712State *s, Error **errp)
     return true;
 }
 
+/* soc bus addresses of the display blocks (DT: bcm2712-ds.dtsi) */
+static const hwaddr bcm2712_hdmi_regs[2][BCM2712_HDMI_NUM_MR] = {
+    { 0x7c701400, 0x7c701000, 0x7c701d00, 0x7c702000, 0x7c703800,
+      0x7c704000, 0x7c700100, 0x7d510800 },
+    { 0x7c706400, 0x7c706000, 0x7c706d00, 0x7c707000, 0x7c708800,
+      0x7c709000, 0x7c700180, 0x7d511000 },
+};
+static const int bcm2712_hdmi_aon_irq[2][BCM2712_HDMI_NUM_IRQ] = {
+    { 1, 2, 3, 7, 8 },
+    { 11, 12, 13, 14, 15 },
+};
+#define BCM2712_HVS_ADDR        0x7c580000
+#define BCM2712_PV0_ADDR        0x7c410000
+#define BCM2712_PV1_ADDR        0x7c411000
+#define BCM2712_MOP_ADDR        0x7c500000
+#define BCM2712_MOPLET_ADDR     0x7c501000
+#define BCM2712_HDMI_HD_ADDR    0x7c720000
+#define BCM2712_DVP_ADDR        0x7c700000
+#define BCM2712_DDC0_ADDR       0x7d508200
+#define BCM2712_DDC1_ADDR       0x7d508280
+#define BCM2712_SPI_PV0         101
+#define BCM2712_SPI_PV1         110
+
+static void bcm2712_soc_map(SysBusDevice *sbd, int n, hwaddr soc_addr)
+{
+    sysbus_mmio_map_overlap(sbd, n, BCM2712_SOC_BASE - 0x7c000000 + soc_addr,
+                            1);
+}
+
+static bool bcm2712_realize_display(BCM2712State *s, DeviceState *gicdev,
+                                    Error **errp)
+{
+    DeviceState *disp = DEVICE(&s->glue.l2[BCM2712_GLUE_L2_DISP_INTR]);
+    DeviceState *aon = DEVICE(&s->glue.l2[BCM2712_GLUE_L2_AON_INTR]);
+    DeviceState *bsc = DEVICE(&s->glue.l2[BCM2712_GLUE_L2_BSC]);
+    SysBusDevice *hvs = SYS_BUS_DEVICE(&s->hvs);
+    static const int hvs_disp_irq[] = {
+        [BCM2712_HVS_IRQ_EOF0] = 2, [BCM2712_HVS_IRQ_EOF1] = 9,
+        [BCM2712_HVS_IRQ_EOF2] = 16, [BCM2712_HVS_IRQ_MOP] = 1,
+        [BCM2712_HVS_IRQ_MOPLET] = 0,
+    };
+
+    for (int n = 0; n < 2; n++) {
+        SysBusDevice *sbd = SYS_BUS_DEVICE(&s->hdmi[n]);
+
+        /* DDC: brcm,brcmstb-i2c on bsc_irq bits 1 and 2 */
+        if (!sysbus_realize(SYS_BUS_DEVICE(&s->ddc[n]), errp)) {
+            return false;
+        }
+        bcm2712_soc_map(SYS_BUS_DEVICE(&s->ddc[n]), 0,
+                        n ? BCM2712_DDC1_ADDR : BCM2712_DDC0_ADDR);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->ddc[n]), 0,
+                           qdev_get_gpio_in(bsc, 1 + n));
+
+        qdev_prop_set_uint32(DEVICE(sbd), "port", n);
+        if (!sysbus_realize(sbd, errp)) {
+            return false;
+        }
+        for (int i = 0; i < BCM2712_HDMI_NUM_MR; i++) {
+            bcm2712_soc_map(sbd, i, bcm2712_hdmi_regs[n][i]);
+        }
+        for (int i = 0; i < BCM2712_HDMI_NUM_IRQ; i++) {
+            qdev_connect_gpio_out_named(DEVICE(sbd), "irq", i,
+                qdev_get_gpio_in(aon, bcm2712_hdmi_aon_irq[n][i]));
+        }
+        bcm2712_hdmi_attach_ddc(&s->hdmi[n], s->ddc[n].bus);
+    }
+
+    object_property_set_link(OBJECT(&s->hdmi_hd), "hdmi0",
+                             OBJECT(&s->hdmi[0]), &error_abort);
+    object_property_set_link(OBJECT(&s->hdmi_hd), "hdmi1",
+                             OBJECT(&s->hdmi[1]), &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->hdmi_hd), errp)) {
+        return false;
+    }
+    bcm2712_soc_map(SYS_BUS_DEVICE(&s->hdmi_hd), 0, BCM2712_HDMI_HD_ADDR);
+    bcm2712_soc_map(SYS_BUS_DEVICE(&s->hdmi_hd), 1, BCM2712_DVP_ADDR);
+
+    object_property_set_uint(OBJECT(hvs), "stepping", s->stepping,
+                             &error_abort);
+    object_property_set_link(OBJECT(hvs), "hdmi0", OBJECT(&s->hdmi[0]),
+                             &error_abort);
+    object_property_set_link(OBJECT(hvs), "hdmi1", OBJECT(&s->hdmi[1]),
+                             &error_abort);
+    object_property_set_link(OBJECT(hvs), "fb", OBJECT(&s->fb),
+                             &error_abort);
+    /* The HVS fetches through iommu4 */
+    object_property_set_link(OBJECT(hvs), "dma-mr",
+                             OBJECT(bcm2712_glue_iommu_dma_mr(&s->glue, 4)),
+                             &error_abort);
+    /* An id, so "screendump -d hvs -p 1" can pick the HDMI1 console */
+    DEVICE(hvs)->id = g_strdup("hvs");
+    if (!sysbus_realize(hvs, errp)) {
+        return false;
+    }
+    bcm2712_soc_map(hvs, BCM2712_HVS_MMIO_HVS, BCM2712_HVS_ADDR);
+    bcm2712_soc_map(hvs, BCM2712_HVS_MMIO_PV0, BCM2712_PV0_ADDR);
+    bcm2712_soc_map(hvs, BCM2712_HVS_MMIO_PV1, BCM2712_PV1_ADDR);
+    bcm2712_soc_map(hvs, BCM2712_HVS_MMIO_MOP, BCM2712_MOP_ADDR);
+    bcm2712_soc_map(hvs, BCM2712_HVS_MMIO_MOPLET, BCM2712_MOPLET_ADDR);
+    sysbus_connect_irq(hvs, BCM2712_HVS_IRQ_PV0,
+                       qdev_get_gpio_in(gicdev, BCM2712_SPI_PV0));
+    sysbus_connect_irq(hvs, BCM2712_HVS_IRQ_PV1,
+                       qdev_get_gpio_in(gicdev, BCM2712_SPI_PV1));
+    for (int i = BCM2712_HVS_IRQ_EOF0; i < BCM2712_HVS_NUM_IRQ; i++) {
+        sysbus_connect_irq(hvs, i, qdev_get_gpio_in(disp, hvs_disp_irq[i]));
+    }
+    return true;
+}
+
 static void bcm2712_realize(DeviceState *dev, Error **errp)
 {
     BCM2712State *s = BCM2712(dev);
@@ -536,6 +657,11 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     }
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->glue), 0, BCM2712_GLUE_BASE,
                             1);
+
+    /* HVS, pixel valves, HDMI and their DDC buses */
+    if (!bcm2712_realize_display(s, gicdev, errp)) {
+        return;
+    }
 
     /* PCIe, the MSI controllers and RP1 */
     if (!bcm2712_realize_mips(s, gicdev, errp) ||

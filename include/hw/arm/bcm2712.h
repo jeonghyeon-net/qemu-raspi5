@@ -16,6 +16,9 @@
 #include "hw/misc/bcm2712_firmware.h"         /* fw */
 #include "hw/arm/bcm2712_glue.h"             /* fw */
 #include "hw/display/bcm2835_fb.h"
+#include "hw/display/bcm2712_hdmi.h"
+#include "hw/display/bcm2712_hvs.h"
+#include "hw/i2c/brcmstb_i2c.h"
 #include "hw/nvram/bcm2835_otp.h"
 #include "hw/misc/bcm2838_rng200.h"
 #include "hw/misc/bcm2835_powermgt.h"
@@ -127,6 +130,10 @@ struct BCM2712State {
     SerialMM uarta;            /* Bluetooth HCI UART */
     RP1CFEState cfe[2];        /* RP1 csi0/csi1 (CSI-2 + PiSP FE) */
     PispBeState pispbe;        /* ISP back end */
+    BCM2712HVSState hvs;       /* HVS, pixel valves, MOP/MOPLET */
+    BCM2712HDMIState hdmi[2];
+    BCM2712HDMIHDState hdmi_hd;
+    BrcmstbI2CState ddc[2];    /* HDMI DDC buses */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */

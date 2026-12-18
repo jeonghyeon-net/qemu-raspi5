@@ -16,9 +16,10 @@
  *   /chosen/power;
  * - the Ethernet MAC (local-mac-address) and Bluetooth address of the
  *   board;
- * - a simple-framebuffer in /chosen when no bcm2708-fb node is enabled
- *   (dtoverlay=vc4-kms-v3d), with the KMS nodes disabled since QEMU has
- *   no HVS/HDMI (Raspi5FwDtInfo.kms_fallback);
+ * - with dtoverlay=vc4-kms-v3d, the KMS nodes left to vc4 (the HVS, pixel
+ *   valves, HDMI and DDC are modelled) but for the unmodelled V3D and
+ *   VEC; or, with Raspi5FwDtInfo.kms_fallback, all KMS nodes disabled and
+ *   a simple-framebuffer in /chosen instead;
  * - the HEVC decoder, which is not
  *   modelled, disabled;
  * - the fan (pwm-fan "cooling_fan") enabled when one is connected, which
@@ -241,7 +242,12 @@ static void raspi5_fw_addresses(void *fdt, const Raspi5FwDtInfo *fi)
     }
 }
 
-/* The KMS nodes vc4-kms-v3d enables; none of their hardware is modelled */
+/* The nodes vc4-kms-v3d enables whose hardware is not modelled */
+static const char *const raspi5_fw_kms_unmodelled[] = {
+    "brcm,2712-v3d", "brcm,bcm2712-vec",
+};
+
+/* All the nodes vc4-kms-v3d enables (disabled for kms_fallback) */
 static const char *const raspi5_fw_kms_compat[] = {
     "brcm,bcm2712-vc6", "brcm,bcm2712-hvs", "brcm,bcm2712-hdmi0",
     "brcm,bcm2712-hdmi1", "brcm,bcm2712-pixelvalve0",
@@ -249,6 +255,14 @@ static const char *const raspi5_fw_kms_compat[] = {
     "brcm,2712-v3d", "brcm,bcm2712-vec",
 };
 static const char *const raspi5_fw_kms_labels[] = { "ddc0", "ddc1" };
+
+static void raspi5_fw_disable_compat(void *fdt, const char *compat)
+{
+    for (int node = raspi5_fw_find(fdt, compat); node >= 0;
+         node = fdt_node_offset_by_compatible(fdt, node, compat)) {
+        raspi5_fw_set_status(fdt, node, "disabled");
+    }
+}
 
 static bool raspi5_fw_display(void *fdt, const Raspi5FwDtInfo *fi)
 {
@@ -263,12 +277,7 @@ static bool raspi5_fw_display(void *fdt, const Raspi5FwDtInfo *fi)
     }
     if (raspi5_fw_node_enabled(fdt, vc4) && fi->kms_fallback) {
         for (int i = 0; i < ARRAY_SIZE(raspi5_fw_kms_compat); i++) {
-            for (node = raspi5_fw_find(fdt, raspi5_fw_kms_compat[i]);
-                 node >= 0;
-                 node = fdt_node_offset_by_compatible(fdt, node,
-                                                raspi5_fw_kms_compat[i])) {
-                raspi5_fw_set_status(fdt, node, "disabled");
-            }
+            raspi5_fw_disable_compat(fdt, raspi5_fw_kms_compat[i]);
         }
         for (int i = 0; i < ARRAY_SIZE(raspi5_fw_kms_labels); i++) {
             raspi5_fw_set_status(fdt,
@@ -278,6 +287,9 @@ static bool raspi5_fw_display(void *fdt, const Raspi5FwDtInfo *fi)
         }
     } else if (raspi5_fw_node_enabled(fdt, vc4)) {
         /* vc4 will own the display: no firmware frame buffer */
+        for (int i = 0; i < ARRAY_SIZE(raspi5_fw_kms_unmodelled); i++) {
+            raspi5_fw_disable_compat(fdt, raspi5_fw_kms_unmodelled[i]);
+        }
         return false;
     }
 
