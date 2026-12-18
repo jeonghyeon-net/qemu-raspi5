@@ -371,6 +371,7 @@ config RASPI5
     select IMX219 # camera module v2
     select RP1_CFE # RP1 CSI-2 receivers + PiSP FE
     select PISP_BE # BCM2712 ISP back end
+    select RP1_DISPLAY # RP1 DSI/DPI/VEC, 7" Touch Display
 
     select BRCMSTB_PCIE
     select BCM2712_MIP

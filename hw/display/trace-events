@@ -227,3 +227,14 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+
+# rp1_display.c
+rp1_scanout_write(const char *name, uint64_t addr, uint64_t value) "%s [0x%02" PRIx64 "] <- 0x%08" PRIx64
+rp1_scanout_start(const char *name, uint64_t addr) "%s start at 0x%" PRIx64
+rp1_scanout_stop(const char *name) "%s stopped"
+rp1_dsi_short(unsigned index, unsigned dt, unsigned data) "dsi%u short packet type 0x%02x data 0x%04x"
+rp1_dsi_long(unsigned index, unsigned dt, unsigned wc, uint32_t w0, uint32_t w1) "dsi%u long packet type 0x%02x len %u: 0x%08x 0x%08x"
+
+# rpi_touch_display.c
+rpi_ts_mcu_write(unsigned reg, unsigned value) "reg 0x%02x <- 0x%02x"
+ft5406_touch(int down, int x, int y) "down %d at %d,%d"

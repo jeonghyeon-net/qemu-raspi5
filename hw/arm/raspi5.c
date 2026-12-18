@@ -21,6 +21,7 @@
 #include "hw/arm/bcm2712.h"
 #include "hw/arm/raspi5_fw.h"
 #include "hw/audio/pisound.h"
+#include "hw/display/rp1_display.h"
 #include "hw/i2c/i2c.h"
 #include "hw/media/rp1_cfe.h"
 #include "chardev/char.h"
@@ -57,6 +58,7 @@ struct Raspi5bMachineState {
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
     char *cam_image;            /* PPM scene for the camera(s) */
+    char *dsi_panel[2];         /* what is on the DISP0/DISP1 connectors */
 };
 
 /* New-style revision code, see Raspberry Pi docs "Revision codes" */
@@ -201,6 +203,92 @@ static void raspi5_attach_cameras(Raspi5bMachineState *s)
     }
 }
 
+/*
+ * RP1's display outputs, each with its own graphic console (after the
+ * firmware frame buffer's console 0): DSI0, DSI1, DPI, composite.  The
+ * qdev ids make them addressable by QMP screendump/input-send-event.
+ * A Raspberry Pi 7" Touch Display (TC358762 bridge + ATTINY88 MCU at
+ * 0x45 + FT5406 touch at 0x38) can be connected to either DSI port; its
+ * I2C side is on the port's "i2c_csi_dsi" bus (DISP0: i2c6, DISP1: i2c4).
+ * The connectors are CAM/DISP ports: a camera (cam0/cam1) and a panel
+ * cannot share one, and DISP1's default 7" display yields to a camera.
+ */
+static DeviceState *raspi5_rp1_display(Raspi5bMachineState *s,
+                                       const char *type, const char *id)
+{
+    DeviceState *dev = qdev_new(type);
+
+    dev->id = g_strdup(id);
+    object_property_add_child(OBJECT(s), id, OBJECT(dev));
+    object_property_set_link(OBJECT(dev), "dma",
+                             OBJECT(rp1_get_dma_mr(s->soc.rp1)),
+                             &error_abort);
+    return dev;
+}
+
+static void raspi5_attach_displays(Raspi5bMachineState *s)
+{
+    RP1State *rp1 = s->soc.rp1;
+    SysBusDevice *sbd;
+    DeviceState *dpi, *vec;
+
+    for (int i = 0; i < 2; i++) {
+        bool cam = s->cam[i] && strcmp(s->cam[i], "none");
+        const char *panel = s->dsi_panel[i] ?: (i && !cam ? "7inch" : "none");
+        I2CBus *bus = rp1->i2c[i ? 4 : 6].bus;
+        DeviceState *dev = raspi5_rp1_display(s, TYPE_RP1_DSI,
+                                              i ? "rp1-dsi1" : "rp1-dsi0");
+        DeviceState *mcu = NULL;
+
+        if (!strcmp(panel, "7inch")) {
+            if (cam) {
+                error_report("raspi5b: CAM/DISP %d has a camera (cam%d) and "
+                             "a display (dsi%d-panel)", i, i, i);
+                exit(1);
+            }
+            mcu = DEVICE(i2c_slave_create_simple(bus, TYPE_RPI_TS_MCU, 0x45));
+            object_property_set_link(OBJECT(dev), "panel-mcu", OBJECT(mcu),
+                                     &error_abort);
+        } else if (strcmp(panel, "none")) {
+            error_report("raspi5b: unknown dsi%d-panel '%s' (supported: "
+                         "none, 7inch)", i, panel);
+            exit(1);
+        }
+        qdev_prop_set_uint32(dev, "index", i);
+        sbd = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        rp1_map_peripheral(rp1, RP1_MIPI_DMA_BASE(i),
+                           sysbus_mmio_get_region(sbd, 0), 1);
+        rp1_map_peripheral(rp1, RP1_MIPI_DSI_BASE(i),
+                           sysbus_mmio_get_region(sbd, 1), 1);
+        /* MIPICFG (and so the MIPIn interrupt) is csi0/1's, see rp1_cfe.c */
+        sysbus_connect_irq(sbd, 0, qdev_get_gpio_in_named(
+                               DEVICE(&s->soc.cfe[i]), RP1_CFE_DSI_DMA_IRQ, 0));
+        if (mcu) {
+            I2CSlave *ts = i2c_slave_new(TYPE_FT5406, 0x38);
+
+            object_property_set_link(OBJECT(ts), "display", OBJECT(dev),
+                                     &error_abort);
+            i2c_slave_realize_and_unref(ts, bus, &error_fatal);
+        }
+    }
+
+    dpi = raspi5_rp1_display(s, TYPE_RP1_DPI, "rp1-dpi");
+    sbd = SYS_BUS_DEVICE(dpi);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    rp1_map_peripheral(rp1, RP1_DPI_BASE, sysbus_mmio_get_region(sbd, 0), 1);
+    rp1_map_peripheral(rp1, RP1_VIDEO_OUT_CFG_BASE,
+                       sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_connect_irq(sbd, 0, rp1_get_source_irq(rp1, RP1_INT_VIDEO_OUT));
+
+    vec = raspi5_rp1_display(s, TYPE_RP1_VEC, "rp1-vec");
+    sbd = SYS_BUS_DEVICE(vec);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    rp1_map_peripheral(rp1, RP1_VEC_BASE, sysbus_mmio_get_region(sbd, 0), 1);
+    sysbus_connect_irq(sbd, 0,
+                       qdev_get_gpio_in_named(dpi, RP1_DPI_VEC_IRQ, 0));
+}
+
 static void raspi5_init(MachineState *machine)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
@@ -294,6 +382,7 @@ static void raspi5_init(MachineState *machine)
     s->fw.cooling_fan = s->soc.rp1 && s->soc.rp1->fan_max_rpm;
     raspi5_attach_hat(s);
     raspi5_attach_cameras(s);
+    raspi5_attach_displays(s);
     s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
 
     /* microSD card on sdio1 */
@@ -451,6 +540,35 @@ static void raspi5_set_temperature(Object *obj, Visitor *v,
     }
 }
 
+static char *raspi5_get_dsi0_panel(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->dsi_panel[0] ?: "none");
+}
+
+static void raspi5_set_dsi0_panel(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->dsi_panel[0]);
+    s->dsi_panel[0] = g_strdup(v);
+}
+
+static char *raspi5_get_dsi1_panel(Object *obj, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+    bool cam = s->cam[1] && strcmp(s->cam[1], "none");
+
+    return g_strdup(s->dsi_panel[1] ?: (cam ? "none" : "7inch"));
+}
+
+static void raspi5_set_dsi1_panel(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->dsi_panel[1]);
+    s->dsi_panel[1] = g_strdup(v);
+}
+
 static void raspi5_instance_init(Object *obj)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
@@ -537,6 +655,17 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "cam-image",
         "Binary PPM (P6) image the cameras see instead of the built-in "
         "test scene");
+    object_class_property_add_str(oc, "dsi0-panel", raspi5_get_dsi0_panel,
+                                  raspi5_set_dsi0_panel);
+    object_class_property_set_description(oc, "dsi0-panel",
+        "Display on the DISP0 connector: none (default) or 7inch "
+        "(Raspberry Pi Touch Display; dtoverlay=vc4-kms-dsi-7inch,dsi0)");
+    object_class_property_add_str(oc, "dsi1-panel", raspi5_get_dsi1_panel,
+                                  raspi5_set_dsi1_panel);
+    object_class_property_set_description(oc, "dsi1-panel",
+        "Display on the DISP1 connector: 7inch (default unless cam1 is "
+        "set; Raspberry Pi Touch Display, dtoverlay=vc4-kms-dsi-7inch) or "
+        "none");
     /* audio backend for RP1's I2S blocks and the HAT */
     machine_add_audiodev_property(mc);
 }
