@@ -16,9 +16,10 @@
  * Linux driver drivers/pinctrl/pinctrl-rp1.c.
  *
  * Pin level resolution (see rp1_gpio_resolve()):
- *   - peripheral output/OE come from SYS_RIO when FUNCSEL == 5 (SYS_RIO);
- *     every other function is not emulated and drives nothing
- *     (out = 0, oe = 0);
+ *   - peripheral output/OE come from SYS_RIO when FUNCSEL == 5 (SYS_RIO),
+ *     from what an on-chip peripheral model set with rp1_gpio_set_peri()
+ *     for the other functions (PIO, PWM; functions nobody drives give
+ *     out = 0, oe = 0);
  *   - CTRL.OUTOVER / CTRL.OEOVER are applied (peri / invert / low / high);
  *   - PADS.OD forces the output driver off;
  *   - if the driver is on, the pad level is the output value; otherwise
@@ -246,8 +247,13 @@ static void rp1_gpio_pin_output(RP1GPIOState *s, unsigned pin,
     if ((ctrl & CTRL_FUNCSEL_MASK) == FUNCSEL_SYS_RIO) {
         sig->out_from_peri = rp1_bit(s->rio_out[bank], idx);
         sig->oe_from_peri = rp1_bit(s->rio_oe[bank], idx);
+    } else if ((ctrl & CTRL_FUNCSEL_MASK) < RP1_GPIO_NUM_FUNCS) {
+        /* PIO, PWM, ... drive the pin through rp1_gpio_set_peri() */
+        unsigned f = ctrl & CTRL_FUNCSEL_MASK;
+
+        sig->out_from_peri = rp1_bit(s->peri_out[f], pin);
+        sig->oe_from_peri = rp1_bit(s->peri_oe[f], pin);
     } else {
-        /* Other functions are not emulated: they drive nothing */
         sig->out_from_peri = false;
         sig->oe_from_peri = false;
     }
@@ -391,9 +397,67 @@ static void rp1_gpio_update_outputs(RP1GPIOState *s)
 
 static void rp1_gpio_update(RP1GPIOState *s)
 {
+    uint64_t old_in = s->in_level;
+
     rp1_gpio_resolve(s, true);
     rp1_gpio_update_irqs(s);
     rp1_gpio_update_outputs(s);
+    if (s->in_level != old_in) {
+        notifier_list_notify(&s->input_notifiers, NULL);
+    }
+}
+
+void rp1_gpio_set_peri(RP1GPIOState *s, unsigned func, uint64_t mask,
+                       uint64_t out, uint64_t oe)
+{
+    uint64_t o, e;
+
+    assert(func < RP1_GPIO_NUM_FUNCS);
+    o = (s->peri_out[func] & ~mask) | (out & mask);
+    e = (s->peri_oe[func] & ~mask) | (oe & mask);
+    if (o == s->peri_out[func] && e == s->peri_oe[func]) {
+        return;
+    }
+    s->peri_out[func] = o;
+    s->peri_oe[func] = e;
+    rp1_gpio_update(s);
+}
+
+uint64_t rp1_gpio_get_input(RP1GPIOState *s)
+{
+    return s->in_level;
+}
+
+void rp1_gpio_add_input_notifier(RP1GPIOState *s, Notifier *n)
+{
+    notifier_list_add(&s->input_notifiers, n);
+}
+
+void rp1_gpio_modify_ctrl(RP1GPIOState *s, unsigned pin, uint32_t mask,
+                          uint32_t value)
+{
+    assert(pin < RP1_GPIO_NUM_PINS);
+    s->ctrl[pin] = ((s->ctrl[pin] & ~mask) | (value & mask)) & CTRL_WRITABLE;
+    rp1_gpio_update(s);
+}
+
+void rp1_gpio_modify_pad(RP1GPIOState *s, unsigned pin, uint32_t mask,
+                         uint32_t value)
+{
+    assert(pin < RP1_GPIO_NUM_PINS);
+    s->pads[pin] = ((s->pads[pin] & ~mask) | (value & mask)) & PAD_WRITABLE;
+    rp1_gpio_update(s);
+}
+
+void rp1_gpio_set_rio(RP1GPIOState *s, unsigned pin, bool out, bool oe)
+{
+    unsigned bank, idx;
+
+    assert(pin < RP1_GPIO_NUM_PINS);
+    rp1_gpio_pin_location(pin, &bank, &idx);
+    s->rio_out[bank] = deposit32(s->rio_out[bank], idx, 1, out);
+    s->rio_oe[bank] = deposit32(s->rio_oe[bank], idx, 1, oe);
+    rp1_gpio_update(s);
 }
 
 static void rp1_gpio_decode(hwaddr addr, unsigned *bank, unsigned *alias,
@@ -733,6 +797,13 @@ static void rp1_gpio_init(Object *obj)
         sysbus_init_irq(sbd, &s->irq[b]);
     }
 
+    notifier_list_init(&s->input_notifiers);
+    /* For tests and monitors: qom-get .../gpio pad-level */
+    object_property_add_uint64_ptr(obj, "pad-level", &s->pad_level,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "in-level", &s->in_level,
+                                   OBJ_PROP_FLAG_READ);
+
     qdev_init_gpio_in_named(dev, rp1_gpio_set_input, RP1_GPIO_IN_NAME,
                             RP1_GPIO_NUM_PINS);
     qdev_init_gpio_out_named(dev, s->out, RP1_GPIO_OUT_NAME,
@@ -751,7 +822,7 @@ static void rp1_gpio_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_rp1_gpio = {
     .name = TYPE_RP1_GPIO,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ctrl, RP1GPIOState, RP1_GPIO_NUM_PINS),
@@ -770,6 +841,8 @@ static const VMStateDescription vmstate_rp1_gpio = {
         VMSTATE_UINT64(pad_level, RP1GPIOState),
         VMSTATE_UINT64(in_level, RP1GPIOState),
         VMSTATE_UINT64(out_level, RP1GPIOState),
+        VMSTATE_UINT64_ARRAY_V(peri_out, RP1GPIOState, RP1_GPIO_NUM_FUNCS, 2),
+        VMSTATE_UINT64_ARRAY_V(peri_oe, RP1GPIOState, RP1_GPIO_NUM_FUNCS, 2),
         VMSTATE_END_OF_LIST()
     }
 };
