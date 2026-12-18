@@ -62,3 +62,9 @@ allwinner_a10_spi_tx(uint8_t byte) "write 0x%02x"
 allwinner_a10_spi_rx(uint8_t byte) "read 0x%02x"
 allwinner_a10_spi_read(const char* regname, uint32_t value) "reg[%s] => 0x%08x"
 allwinner_a10_spi_write(const char* regname, uint32_t value) "reg[%s] <= 0x%08x"
+
+# dw_apb_ssi.c
+dw_apb_ssi_read(uint64_t addr, uint32_t val) "addr 0x%" PRIx64 " val 0x%08x"
+dw_apb_ssi_write(uint64_t addr, uint32_t val) "addr 0x%" PRIx64 " val 0x%08x"
+dw_apb_ssi_xfer(uint32_t tx, uint32_t rx) "tx 0x%x rx 0x%x"
+dw_apb_ssi_cs(unsigned cs, int asserted) "cs%u asserted %d"
