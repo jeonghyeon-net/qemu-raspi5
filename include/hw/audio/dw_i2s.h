@@ -10,6 +10,7 @@
 #define HW_AUDIO_DW_I2S_H
 
 #include "hw/core/sysbus.h"
+#include "qemu/timer.h"
 #include "qemu/audio.h"
 #include "qom/object.h"
 
@@ -95,6 +96,8 @@ struct DWI2SState {
     uint32_t in_pos;
     uint32_t in_len;
     QEMUBH *flush_bh;
+    QEMUTimer *clk_timer;       /* paces a direction without a voice */
+    int64_t clk_last;
 
     bool irq_level;
     bool tx_req_level;
@@ -103,6 +106,7 @@ struct DWI2SState {
     /* statistics (visible via QOM for debugging/tests) */
     uint64_t frames_out;
     uint64_t frames_in;
+    uint64_t underrun_frames;   /* silence sent while the TX FIFO was empty */
 };
 
 /*

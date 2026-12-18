@@ -222,7 +222,12 @@ static void i2s_flush_out(DWI2SState *s)
 {
     size_t done = 0, total = s->out_len * FRAME_BYTES;
 
-    if (s->vo && s->out_len) {
+    if (!s->vo) {
+        /* no voice: the frames are shifted out to nowhere */
+        s->out_len = 0;
+        return;
+    }
+    if (s->out_len) {
         done = audio_be_write(s->audio_be, s->vo, s->outbuf, total);
     }
     if (done < total) {
@@ -306,7 +311,7 @@ static void i2s_rx_pump(DWI2SState *s)
 {
     int first = i2s_first_rx(s);
 
-    if (!s->rx_on || first < 0 || !s->vi) {
+    if (!s->rx_on || first < 0) {
         return;
     }
     while (!i2s_rx_full(s)) {
@@ -317,8 +322,14 @@ static void i2s_rx_pump(DWI2SState *s)
             if (!want) {
                 break;
             }
-            got = audio_be_read(s->audio_be, s->vi, s->inbuf,
-                                want * FRAME_BYTES) / FRAME_BYTES;
+            if (s->vi) {
+                got = audio_be_read(s->audio_be, s->vi, s->inbuf,
+                                    want * FRAME_BYTES) / FRAME_BYTES;
+            } else {
+                /* no voice: the line input is silent */
+                memset(s->inbuf, 0, want * FRAME_BYTES);
+                got = want;
+            }
             s->rx_budget = got < want ? 0 : s->rx_budget - got;
             if (!got) {
                 break;
@@ -349,18 +360,76 @@ static void i2s_rx_pump(DWI2SState *s)
     }
 }
 
+/*
+ * Frames the backend asked for at the previous callback but that the
+ * FIFO could not supply are an underrun: the real transmitter keeps
+ * clocking, so send silence for them.  This keeps the backend's pacing
+ * (and so the guest's view of time) right while the guest is late or
+ * leaves the transmitter enabled without feeding it.
+ */
+static void i2s_tx_underrun(DWI2SState *s, uint32_t missed)
+{
+    int first = i2s_first_tx(s);
+    uint32_t n;
+
+    if (first < 0 || s->ch[first].tx_count) {
+        return;
+    }
+    n = MIN(missed, s->tx_budget);
+    while (n--) {
+        s->outbuf[s->out_len * 2] = 0;
+        s->outbuf[s->out_len * 2 + 1] = 0;
+        s->out_len++;
+        s->tx_budget--;
+        s->underrun_frames++;
+        if (s->out_len == DW_I2S_BUF_FRAMES) {
+            i2s_flush_out(s);
+        }
+    }
+}
+
 static void i2s_out_cb(void *opaque, int avail)
 {
     DWI2SState *s = opaque;
     uint32_t frames = avail / FRAME_BYTES;
+    uint32_t missed = s->tx_budget;
 
     if (!s->tx_on) {
         return;
     }
     s->tx_budget = frames > s->out_len ? frames - s->out_len : 0;
     i2s_tx_pump(s);
+    i2s_tx_underrun(s, missed);
     i2s_flush_out(s);
     i2s_update(s);
+}
+
+/* Clock for a direction whose voice could not be opened */
+#define I2S_CLK_PERIOD_NS   (1 * SCALE_MS)
+#define I2S_CLK_MAX_BUDGET  4096
+
+static void i2s_clk_timer_cb(void *opaque)
+{
+    DWI2SState *s = opaque;
+    uint32_t rate = dw_i2s_get_sample_rate(s);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t frames;
+
+    if (!rate || !((s->tx_on && !s->vo) || (s->rx_on && !s->vi))) {
+        return;
+    }
+    frames = muldiv64(now - s->clk_last, rate, NANOSECONDS_PER_SECOND);
+    s->clk_last += muldiv64(frames, NANOSECONDS_PER_SECOND, rate);
+    if (s->tx_on && !s->vo) {
+        s->tx_budget = MIN(s->tx_budget + frames, I2S_CLK_MAX_BUDGET);
+        i2s_tx_pump(s);
+    }
+    if (s->rx_on && !s->vi) {
+        s->rx_budget = MIN(s->rx_budget + frames, I2S_CLK_MAX_BUDGET);
+        i2s_rx_pump(s);
+    }
+    i2s_update(s);
+    timer_mod(s->clk_timer, now + I2S_CLK_PERIOD_NS);
 }
 
 static void i2s_in_cb(void *opaque, int avail)
@@ -401,7 +470,8 @@ static void i2s_update_audio(DWI2SState *s)
         .big_endian = HOST_BIG_ENDIAN,
     };
 
-    if (tx && (!s->vo || s->vo_rate != rate) && i2s_audio_ready(s)) {
+    /* (re)open a voice once per rate; without one, i2s_clk_timer_cb paces */
+    if (tx && s->vo_rate != rate && i2s_audio_ready(s)) {
         if (s->vo && s->out_len) {
             i2s_flush_out(s);
         }
@@ -410,7 +480,7 @@ static void i2s_update_audio(DWI2SState *s)
                                   i2s_out_cb, &as);
         s->vo_rate = rate;
     }
-    if (rx && (!s->vi || s->vi_rate != rate) && i2s_audio_ready(s)) {
+    if (rx && s->vi_rate != rate && i2s_audio_ready(s)) {
         trace_dw_i2s_open("in", rate);
         s->vi = audio_be_open_in(s->audio_be, s->vi, "dw-i2s.in", s,
                                  i2s_in_cb, &as);
@@ -418,20 +488,30 @@ static void i2s_update_audio(DWI2SState *s)
         s->in_pos = s->in_len = 0;
     }
 
-    tx &= s->vo != NULL;
-    rx &= s->vi != NULL;
     if (tx != s->tx_on) {
         s->tx_on = tx;
         s->tx_budget = 0;
         trace_dw_i2s_active("out", tx);
-        audio_be_set_active_out(s->audio_be, s->vo, tx);
+        if (s->vo) {
+            audio_be_set_active_out(s->audio_be, s->vo, tx);
+        }
     }
     if (rx != s->rx_on) {
         s->rx_on = rx;
         s->rx_budget = 0;
         s->in_pos = s->in_len = 0;
         trace_dw_i2s_active("in", rx);
-        audio_be_set_active_in(s->audio_be, s->vi, rx);
+        if (s->vi) {
+            audio_be_set_active_in(s->audio_be, s->vi, rx);
+        }
+    }
+    if ((tx && !s->vo) || (rx && !s->vi)) {
+        if (!timer_pending(s->clk_timer)) {
+            s->clk_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            timer_mod(s->clk_timer, s->clk_last + I2S_CLK_PERIOD_NS);
+        }
+    } else {
+        timer_del(s->clk_timer);
     }
 }
 
@@ -864,6 +944,7 @@ static void i2s_realize(DeviceState *dev, Error **errp)
     }
     s->ext_rate = s->default_rate;
     s->flush_bh = qemu_bh_new(i2s_flush_bh, s);
+    s->clk_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2s_clk_timer_cb, s);
 }
 
 static void i2s_init(Object *obj)
@@ -882,6 +963,8 @@ static void i2s_init(Object *obj)
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "frames-in", &s->frames_in,
                                    OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "underrun-frames",
+                                   &s->underrun_frames, OBJ_PROP_FLAG_READ);
 }
 
 static int i2s_post_load(void *opaque, int version_id)

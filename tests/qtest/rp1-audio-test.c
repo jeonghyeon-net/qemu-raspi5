@@ -560,10 +560,11 @@ static void test_i2s_playback(void)
     rmdir(tmpdir);
 }
 
-static void test_i2s_capture(void)
+static void i2s_capture(const char *audiodev)
 {
-    QTestState *qts = tb_init("-audiodev none,id=snd "
-                              "-global dw-i2s.audiodev=snd");
+    g_autofree char *args = g_strdup_printf("%s -global dw-i2s.audiodev=snd",
+                                            audiodev);
+    QTestState *qts = tb_init(args);
     g_autofree uint32_t *buf = g_new(uint32_t, PERIOD_FRAMES * PERIODS * 2);
     int periods = 0;
     int64_t in;
@@ -595,12 +596,30 @@ static void test_i2s_capture(void)
     g_assert_cmpint(in, <=, 9600 + 1024);
     g_assert_cmpint(periods, >=, 7);
 
-    /* the "none" backend records silence */
+    /* the "none" backend records silence, a missing input voice too */
     qtest_memread(qts, BUF_ADDR, buf, PERIOD_FRAMES * PERIODS * 8);
     for (int i = 0; i < PERIOD_FRAMES * PERIODS * 2; i++) {
         g_assert_cmphex(buf[i], ==, 0);
     }
     qtest_quit(qts);
+}
+
+static void test_i2s_capture(void)
+{
+    i2s_capture("-audiodev none,id=snd");
+}
+
+/* The wav backend has no input: the I2S clock keeps running on a timer */
+static void test_i2s_capture_no_input(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("rp1-audio-XXXXXX", NULL);
+    g_autofree char *wav = g_strdup_printf("%s/in.wav", tmpdir);
+    g_autofree char *args = g_strdup_printf("-audiodev wav,id=snd,path=%s",
+                                            wav);
+
+    i2s_capture(args);
+    unlink(wav);
+    rmdir(tmpdir);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -989,6 +1008,8 @@ int main(int argc, char **argv)
     qtest_add_func("/rp1-audio/i2s/regs", test_i2s_regs);
     qtest_add_func("/rp1-audio/i2s/playback-cyclic-dma", test_i2s_playback);
     qtest_add_func("/rp1-audio/i2s/capture-cyclic-dma", test_i2s_capture);
+    qtest_add_func("/rp1-audio/i2s/capture-no-input-voice",
+                   test_i2s_capture_no_input);
     qtest_add_func("/rp1-audio/spi/regs", test_spi_regs);
     qtest_add_func("/rp1-audio/spi/loopback", test_spi_loopback);
     qtest_add_func("/rp1-audio/spi/flash-pio-eeprom-dma", test_spi_flash);
