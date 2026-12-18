@@ -162,3 +162,8 @@ config MAC_PVG_PCI
 config RP1_DISPLAY
     bool
     select I2C
+
+config BCM2712_DISPLAY
+    bool
+    select I2C
+    select FRAMEBUFFER
