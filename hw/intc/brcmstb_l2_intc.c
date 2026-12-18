@@ -18,7 +18,9 @@
  *   first, driven like the second: the driver's level handler acks
  *   through CLEAR and expects an input still high to show in STATUS
  *   again. STATUS follows the inputs, and holds what SET raised until
- *   CLEAR.
+ *   CLEAR.  Inputs in "latch-mask" are event (pulse) sources, as the
+ *   BCM2712 display controllers' frame-end and hot-plug lines are: their
+ *   rising edge latches in STATUS until CLEAR, as with "edge".
  *
  * All have a mask with write-one-to-set and write-one-to-clear views,
  * and one output: the OR of STATUS & ~MASK. Reset masks every input.
@@ -110,7 +112,7 @@ static void brcmstb_l2_set_irq(void *opaque, int n, int level)
 
     trace_brcmstb_l2_intc_set_irq(DEVICE(s)->canonical_path, n, level);
     if (level) {
-        if (s->edge && !(s->input & bit)) {
+        if ((s->edge || (s->latch_mask & bit)) && !(s->input & bit)) {
             s->status |= bit;
         }
         s->input |= bit;
@@ -248,6 +250,7 @@ static const VMStateDescription vmstate_brcmstb_l2 = {
 static const Property brcmstb_l2_properties[] = {
     DEFINE_PROP_BOOL("edge", BrcmstbL2IntcState, edge, false),
     DEFINE_PROP_BOOL("bcm2711", BrcmstbL2IntcState, bcm2711, false),
+    DEFINE_PROP_UINT32("latch-mask", BrcmstbL2IntcState, latch_mask, 0),
 };
 
 static void brcmstb_l2_class_init(ObjectClass *klass, const void *data)

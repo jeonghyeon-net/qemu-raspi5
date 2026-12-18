@@ -36,6 +36,7 @@ struct BrcmstbL2IntcState {
     qemu_irq irq;
     bool edge;
     bool bcm2711;
+    uint32_t latch_mask;    /* inputs whose rising edge latches (pulses) */
 
     uint32_t input;     /* levels of the input lines */
     uint32_t status;    /* latched by edges (edge) or SET (edge, bcm2711) */
