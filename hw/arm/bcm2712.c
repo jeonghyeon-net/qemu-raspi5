@@ -85,6 +85,7 @@ static void bcm2712_init(Object *obj)
     object_initialize_child(obj, "sdio1", &s->sdio1, TYPE_SYSBUS_SDHCI);
     object_initialize_child(obj, "sdio2", &s->sdio2, TYPE_SYSBUS_SDHCI);
     object_initialize_child(obj, "uarta", &s->uarta, TYPE_SERIAL_MM);
+    object_initialize_child(obj, "v3d", &s->v3d, TYPE_BCM2712_V3D);
 
     object_property_add_alias(obj, "sd-bus", OBJECT(&s->sdio1), "sd-bus");
 
@@ -706,6 +707,19 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                             BCM2712_PISPBE_BASE, 2);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->pispbe), 0,
                        qdev_get_gpio_in(gicdev, BCM2712_SPI_PISPBE));
+
+    /* V3D 7.1 GPU: hub, core0 and SMS windows; hub and core0 interrupts */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->v3d), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->v3d), 0, BCM2712_V3D_HUB_BASE, 1);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->v3d), 1, BCM2712_V3D_CORE_BASE,
+                            1);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->v3d), 2, BCM2712_V3D_SMS_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->v3d), 0,
+                       qdev_get_gpio_in(gicdev, SPI(BCM2712_SPI_V3D_HUB)));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->v3d), 1,
+                       qdev_get_gpio_in(gicdev, SPI(BCM2712_SPI_V3D_CORE)));
 
     /* uarta: 8250 (brcm,bcm7271-uart) for Bluetooth, 32-bit spaced regs */
     qdev_prop_set_uint8(DEVICE(&s->uarta), "regshift", 2);

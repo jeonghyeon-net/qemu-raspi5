@@ -27,6 +27,8 @@ struct BCM2835PowerMgtState {
     uint32_t wdog;
     QEMUTimer *wdog_timer;
     bool powered_on;    /* not the first (power-on) reset any more */
+    /* power domain control words (PM_IMAGE, PM_GRAFX, PM_GRAFX_2712...) */
+    uint32_t pd[0x400 / 4];
 };
 
 #endif

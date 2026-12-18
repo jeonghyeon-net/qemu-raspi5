@@ -29,6 +29,17 @@
 #define R_WDOG 0x24
 #define V_WDOG_TIME_MASK 0xfffff
 #define WDOG_TICKS_PER_SECOND 65536
+/*
+ * Power domain words (bcm2835-power): PM_IMAGE 0x108, PM_GRAFX 0x10c,
+ * PM_PROC 0x110, BCM2712 PM_GRAFX_2712 0x304 (V3D).  POWOK follows POWUP and
+ * MRDONE follows MEMREP, so power-up sequences complete at once.
+ */
+#define R_PD_FIRST 0x100
+#define R_PD_LAST 0x3fc
+#define V_PD_POWUP 0x1
+#define V_PD_POWOK 0x2
+#define V_PD_MEMREP 0x8
+#define V_PD_MRDONE 0x10
 
 static void bcm2835_powermgt_expire(void *opaque)
 {
@@ -84,6 +95,13 @@ static uint64_t bcm2835_powermgt_read(void *opaque, hwaddr offset,
         }
         break;
 
+    case R_PD_FIRST ... R_PD_LAST:
+        res = s->pd[offset >> 2];
+        res &= ~(V_PD_POWOK | V_PD_MRDONE);
+        res |= (res & V_PD_POWUP) ? V_PD_POWOK : 0;
+        res |= (res & V_PD_MEMREP) ? V_PD_MRDONE : 0;
+        break;
+
     default:
         qemu_log_mask(LOG_UNIMP,
                       "bcm2835_powermgt_read: Unknown offset 0x%08"HWADDR_PRIx
@@ -125,6 +143,10 @@ static void bcm2835_powermgt_write(void *opaque, hwaddr offset,
         bcm2835_powermgt_update_wdog(s);
         break;
 
+    case R_PD_FIRST ... R_PD_LAST:
+        s->pd[offset >> 2] = value;
+        break;
+
     default:
         qemu_log_mask(LOG_UNIMP,
                       "bcm2835_powermgt_write: Unknown offset 0x%08"HWADDR_PRIx
@@ -159,7 +181,7 @@ static void bcm2835_powermgt_init(Object *obj)
     BCM2835PowerMgtState *s = BCM2835_POWERMGT(obj);
 
     memory_region_init_io(&s->iomem, obj, &bcm2835_powermgt_ops, s,
-                          TYPE_BCM2835_POWERMGT, 0x200);
+                          TYPE_BCM2835_POWERMGT, 0x400);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
     s->wdog_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                  bcm2835_powermgt_expire, s);
@@ -191,6 +213,7 @@ static void bcm2835_powermgt_reset(DeviceState *dev)
         s->powered_on = true;
     }
     s->wdog = 0x00000000;
+    memset(s->pd, 0, sizeof(s->pd));
     timer_del(s->wdog_timer);
 }
 

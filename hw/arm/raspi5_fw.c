@@ -242,9 +242,12 @@ static void raspi5_fw_addresses(void *fdt, const Raspi5FwDtInfo *fi)
     }
 }
 
-/* The nodes vc4-kms-v3d enables whose hardware is not modelled */
+/*
+ * The nodes vc4-kms-v3d enables whose hardware is not modelled.  V3D
+ * (brcm,2712-v3d, the render-only GPU) is: it stays enabled.
+ */
 static const char *const raspi5_fw_kms_unmodelled[] = {
-    "brcm,2712-v3d", "brcm,bcm2712-vec",
+    "brcm,bcm2712-vec",
 };
 
 /* All the nodes vc4-kms-v3d enables (disabled for kms_fallback) */
@@ -252,7 +255,7 @@ static const char *const raspi5_fw_kms_compat[] = {
     "brcm,bcm2712-vc6", "brcm,bcm2712-hvs", "brcm,bcm2712-hdmi0",
     "brcm,bcm2712-hdmi1", "brcm,bcm2712-pixelvalve0",
     "brcm,bcm2712-pixelvalve1", "brcm,bcm2712-mop", "brcm,bcm2712-moplet",
-    "brcm,2712-v3d", "brcm,bcm2712-vec",
+    "brcm,bcm2712-vec",
 };
 static const char *const raspi5_fw_kms_labels[] = { "ddc0", "ddc1" };
 

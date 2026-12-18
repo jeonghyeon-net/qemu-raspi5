@@ -167,3 +167,6 @@ config BCM2712_DISPLAY
     bool
     select I2C
     select FRAMEBUFFER
+
+config BCM2712_V3D
+    bool

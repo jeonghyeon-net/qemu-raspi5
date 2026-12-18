@@ -31,6 +31,7 @@
 #include "hw/pci-host/brcmstb_pcie.h"
 #include "hw/intc/bcm2712_mip.h"
 #include "hw/misc/brcmstb_reset.h"
+#include "hw/display/bcm2712_v3d.h"
 #include "hw/misc/rp1.h"
 #include "hw/media/rp1_cfe.h"
 #include "hw/media/pisp_be.h"
@@ -70,6 +71,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_NUM_MIP         2
 #define BCM2712_MIP_BASE(n)     (0x1000130000ULL + (n) * 0x1000)
 #define BCM2712_RESET_BASE      0x1001504318ULL
+#define BCM2712_V3D_HUB_BASE    0x1002000000ULL /* "hub" */
+#define BCM2712_V3D_CORE_BASE   0x1002008000ULL /* "core0" */
+#define BCM2712_V3D_SMS_BASE    0x1002030800ULL /* "sms" */
+#define BCM2712_SPI_V3D_CORE    249
+#define BCM2712_SPI_V3D_HUB     250
 #define BCM2712_RESET_SIZE      0x30
 /* brcmstb-reset lines of the PCIe bridges ("bridge" resets in the DT) */
 #define BCM2712_RESET_PCIE_BRIDGE(n) (42 + (n))
@@ -136,6 +142,7 @@ struct BCM2712State {
     BCM2712HDMIHDState hdmi_hd;
     BrcmstbI2CState ddc[2];    /* HDMI DDC buses */
     BCM2712DMA40State dma40;   /* DMA channels 6-11 (HDMI audio) */
+    BCM2712V3DState v3d;       /* V3D 7.1 GPU */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */
