@@ -726,8 +726,13 @@ static int bt_chr_ioctl(Chardev *chr, int cmd, void *arg)
 static bool bt_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
 {
     BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(chr);
+    /*
+     * The chip's unprogrammed address (43:45:C5:00:1F:AC): btbcm marks it
+     * invalid, so Linux programs the DT local-bd-address with Write BD ADDR,
+     * as on a real Pi.
+     */
     static const uint8_t default_bdaddr[6] = {
-        0x56, 0x34, 0x12, 0x32, 0xa6, 0xdc      /* DC:A6:32:12:34:56 */
+        0xac, 0x1f, 0x00, 0xc5, 0x45, 0x43
     };
     static const uint8_t peer[6] = {
         0x01, 0xee, 0xff, 0x54, 0x00, 0x52      /* 52:00:54:FF:EE:01 */
