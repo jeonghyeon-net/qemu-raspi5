@@ -1,0 +1,60 @@
+/*
+ * Raspberry Pi 5: what the EEPROM bootloader/VideoCore firmware does to
+ * the device tree before it starts the OS
+ *
+ * Copyright (c) 2026 raspi5b QEMU contributors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_ARM_RASPI5_FW_H
+#define HW_ARM_RASPI5_FW_H
+
+#include "hw/misc/bcm2712_firmware.h"
+#include "hw/misc/bcm2835_powermgt.h"
+
+typedef struct Raspi5FwDtInfo {
+    uint64_t ram_size;
+    uint32_t vc_base;           /* VideoCore carve-out: [vc_base, 1 GiB) */
+    uint64_t serial;
+    uint32_t board_rev;
+    const uint8_t *mac;         /* Ethernet MAC (6 bytes) */
+    uint32_t bootloader_timestamp;
+    /* firmware frame buffer, used for the simple-framebuffer fallback */
+    uint32_t fb_base;
+    uint32_t fb_width;
+    uint32_t fb_height;
+    uint32_t fb_bpp;
+    /*
+     * With dtoverlay=vc4-kms-v3d applied (vc4 enabled, bcm2708-fb
+     * disabled) and no HVS/HDMI model, disable the KMS display nodes so
+     * that vc4 does not take over (and switch off) the simple-framebuffer
+     * console, as the firmware's fallback for a headless KMS boot.
+     */
+    bool kms_fallback;
+} Raspi5FwDtInfo;
+
+/* VideoCore log ("vclog -m"): /chosen/log, at the bottom of the carve-out */
+#define RASPI5_FW_LOG_SIZE      0x10000
+
+/* Patch @fdt as the firmware does; returns true if simplefb was added */
+bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *info);
+
+/* Memory size the boot code should describe for the first RAM bank */
+static inline uint64_t raspi5_fw_first_bank(const Raspi5FwDtInfo *info)
+{
+    return info->vc_base;
+}
+
+/*
+ * Keep the per-boot /chosen/bootloader properties (tryboot, pm_rsts,
+ * partition, count) of the DTB in guest memory up to date across
+ * guest-initiated reboots, and write the VideoCore message log (vclog)
+ * at the bottom of the carve-out.
+ */
+void raspi5_fw_register_boot_state(hwaddr dtb_addr,
+                                   const Raspi5FwDtInfo *info,
+                                   BCM2712FirmwareState *fw,
+                                   BCM2835PowerMgtState *pm);
+
+#endif /* HW_ARM_RASPI5_FW_H */

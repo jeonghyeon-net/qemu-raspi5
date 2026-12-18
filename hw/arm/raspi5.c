@@ -18,6 +18,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/bcm2712.h"
+#include "hw/arm/raspi5_fw.h"
 #include "hw/sd/sd.h"
 #include "system/blockdev.h"
 #include "system/block-backend.h"
@@ -36,6 +37,14 @@ struct Raspi5bMachineState {
     struct arm_boot_info binfo;
     char *stepping;
     uint64_t serial;
+
+    /* fw: firmware-provided display, memory split and sensors */
+    Raspi5FwDtInfo fw;
+    uint32_t fb_width;
+    uint32_t fb_height;
+    uint32_t fb_bpp;
+    uint32_t temperature;       /* m°C */
+    bool kms_fallback;
 };
 
 /* New-style revision code, see Raspberry Pi docs "Revision codes" */
@@ -104,6 +113,12 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
     if (off >= 0 && s->soc.stepping == 0xc1) {
         /* nothing to do: bcm2712-rpi-5-b.dtb is the C1 tree */
     }
+
+    /* fw: memory split, firmware /chosen nodes, display fallback */
+    s->fw.mac = s->soc.property.macaddr.a;
+    raspi5_fw_fixup_fdt(fdt, &s->fw);
+    raspi5_fw_register_boot_state(info->dtb_start, &s->fw, &s->soc.property,
+                                  &s->soc.powermgt);
 }
 
 static void raspi5_init(MachineState *machine)
@@ -145,7 +160,45 @@ static void raspi5_init(MachineState *machine)
                              &error_abort);
     object_property_set_str(OBJECT(&s->soc), "command-line",
                             machine->kernel_cmdline, &error_abort);
+
+    /*
+     * fw: the VideoCore carve-out at the top of the first GiB holds the
+     * firmware frame buffer (at +1 MiB); at least the 4 MiB of a real Pi 5
+     */
+    {
+        uint64_t fb_size = (uint64_t)s->fb_width * s->fb_height *
+                           (s->fb_bpp / 8);
+        uint32_t vc_size = MAX(4 * MiB, ROUND_UP(1 * MiB + fb_size, 4 * MiB));
+
+        if (s->fb_bpp != 16 && s->fb_bpp != 32) {
+            error_report("raspi5b: fb-bpp must be 16 or 32");
+            exit(1);
+        }
+        object_property_set_uint(OBJECT(&s->soc), "vcram-size", vc_size,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "xres", s->fb_width,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "yres", s->fb_height,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "bpp", s->fb_bpp,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.property), "serial",
+                                 s->serial, &error_abort);
+        object_property_set_int(OBJECT(&s->soc.thermal), "temperature",
+                                s->temperature, &error_abort);
+
+        s->fw.ram_size = machine->ram_size;
+        s->fw.vc_base = 1 * GiB - vc_size;
+        s->fw.serial = s->serial;
+        s->fw.board_rev = rev;
+        s->fw.fb_base = s->fw.vc_base + 1 * MiB; /* BCM2835_FB_OFFSET */
+        s->fw.fb_width = s->fb_width;
+        s->fw.fb_height = s->fb_height;
+        s->fw.fb_bpp = s->fb_bpp;
+        s->fw.kms_fallback = s->kms_fallback;
+    }
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
+    s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
 
     /* microSD card on sdio1 */
     di = drive_get(IF_SD, 0, 0);
@@ -159,7 +212,8 @@ static void raspi5_init(MachineState *machine)
     qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
     qdev_realize_and_unref(carddev, bus, &error_fatal);
 
-    s->binfo.ram_size = machine->ram_size;
+    /* fw: Linux gets the RAM below the VideoCore carve-out first */
+    s->binfo.ram_size = raspi5_fw_first_bank(&s->fw);
     s->binfo.loader_start = 0;
     s->binfo.board_id = 0xffffffff;
     s->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
@@ -183,11 +237,53 @@ static void raspi5_set_stepping(Object *obj, const char *v, Error **errp)
     s->stepping = g_strdup(v);
 }
 
+static bool raspi5_get_kms_fallback(Object *obj, Error **errp)
+{
+    return RASPI5B_MACHINE(obj)->kms_fallback;
+}
+
+static void raspi5_set_kms_fallback(Object *obj, bool v, Error **errp)
+{
+    RASPI5B_MACHINE(obj)->kms_fallback = v;
+}
+
 static void raspi5_instance_init(Object *obj)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
 
     s->serial = 0x00000000e5a1c0deULL;
+
+    /* fw: display, sensors */
+    s->fb_width = 1920;
+    s->fb_height = 1080;
+    s->fb_bpp = 32;
+    s->temperature = 45000;
+    s->kms_fallback = true;
+    object_property_add_uint64_ptr(obj, "serial", &s->serial,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "serial",
+        "Board serial number (OTP row 31, DT serial-number)");
+    object_property_add_uint32_ptr(obj, "fb-width", &s->fb_width,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "fb-width",
+        "Firmware frame buffer width (default 1920)");
+    object_property_add_uint32_ptr(obj, "fb-height", &s->fb_height,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "fb-height",
+        "Firmware frame buffer height (default 1080)");
+    object_property_add_uint32_ptr(obj, "fb-bpp", &s->fb_bpp,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "fb-bpp",
+        "Firmware frame buffer depth, 16 or 32 (default 32)");
+    object_property_add_uint32_ptr(obj, "temperature", &s->temperature,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "temperature",
+        "SoC temperature in millidegrees Celsius (default 45000)");
+    object_property_add_bool(obj, "kms-fallback", raspi5_get_kms_fallback,
+                             raspi5_set_kms_fallback);
+    object_property_set_description(obj, "kms-fallback",
+        "With vc4-kms-v3d in the DT, disable the KMS nodes and use a "
+        "simple-framebuffer (default on)");
 }
 
 static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
