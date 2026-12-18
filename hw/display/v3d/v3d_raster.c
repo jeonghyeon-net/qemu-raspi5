@@ -500,7 +500,7 @@ static void add_prim(Assembly *as, int nv, const uint32_t *v, uint32_t prov)
                          (c->x - a->x) * (b->y - a->y);
             const V3DDrawState *st = &rd->d->st;
             bool cw = st->cfg & (1u << 10);
-            bool front = cw ? area > 0 : area < 0;
+            bool front = cw ? area < 0 : area > 0;
             if (area == 0.0f || !isfinite(area)) {
                 return;
             }
@@ -553,7 +553,7 @@ static void add_prim(Assembly *as, int nv, const uint32_t *v, uint32_t prov)
     }
     const V3DDrawState *st = &rd->d->st;
     bool cw = st->cfg & (1u << 10);
-    bool front = cw ? area > 0 : area < 0;
+    bool front = cw ? area < 0 : area > 0;
     if (area == 0.0f || !isfinite(area)) {
         return;
     }
