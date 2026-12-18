@@ -364,6 +364,7 @@ config RASPI5
     select SPLIT_IRQ
     select SERIAL_MM # uarta (Bluetooth)
     select BCM43XX_BT
+    select BCM43455_WLAN # Wi-Fi on sdio2
 
 config STM32F100_SOC
     bool

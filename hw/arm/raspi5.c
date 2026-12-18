@@ -21,6 +21,7 @@
 #include "hw/arm/raspi5_fw.h"
 #include "hw/sd/sd.h"
 #include "hw/char/bcm43xx_bt.h"
+#include "hw/net/bcm43455.h"
 #include "system/system.h"
 #include "system/blockdev.h"
 #include "system/block-backend.h"
@@ -182,8 +183,11 @@ static void raspi5_init(MachineState *machine)
     qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
     qdev_realize_and_unref(carddev, bus, &error_fatal);
 
-    /* fw: Linux gets the RAM below the VideoCore carve-out first */
-    s->binfo.ram_size = raspi5_fw_first_bank(&s->fw);
+    /* CYW43455 Wi-Fi on sdio2 (uplink: -nic <backend>,model=bcm43455) */
+    bcm43455_wlan_create(qdev_get_child_bus(DEVICE(&s->soc.sdio2), "sd-bus"),
+                         &error_fatal);
+
+    s->binfo.ram_size = machine->ram_size;
     s->binfo.loader_start = 0;
     s->binfo.board_id = 0xffffffff;
     s->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
