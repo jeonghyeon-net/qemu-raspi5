@@ -1,0 +1,104 @@
+/*
+ * BCM2712 SoC (Raspberry Pi 5) emulation
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_ARM_BCM2712_H
+#define HW_ARM_BCM2712_H
+
+#include "hw/core/sysbus.h"
+#include "target/arm/cpu.h"
+#include "hw/intc/arm_gic.h"
+#include "hw/char/pl011.h"
+#include "hw/timer/bcm2835_systmr.h"
+#include "hw/misc/bcm2835_mbox.h"
+#include "hw/misc/bcm2835_property.h"
+#include "hw/display/bcm2835_fb.h"
+#include "hw/nvram/bcm2835_otp.h"
+#include "hw/misc/bcm2838_rng200.h"
+#include "hw/misc/bcm2835_powermgt.h"
+#include "hw/misc/bcm2838_thermal.h"
+#include "hw/sd/sdhci.h"
+#include "hw/core/split-irq.h"
+#include "hw/misc/unimp.h"
+#include "qom/object.h"
+
+#define TYPE_BCM2712 "bcm2712"
+OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
+
+#define BCM2712_NCPUS           4
+
+/* CPU physical address map (40-bit) */
+#define BCM2712_AXI_BASE        0x1000000000ULL /* "axi" peripherals */
+#define BCM2712_SOC_BASE        0x107c000000ULL /* "soc" peripherals */
+#define BCM2712_SOC_CHILD(a)    (BCM2712_AXI_BASE + (a)) /* soc ranges */
+
+#define BCM2712_GIC_BASE        0x107fff8000ULL
+#define BCM2712_UART10_BASE     0x107d001000ULL
+#define BCM2712_SYSTMR_BASE     0x107c003000ULL
+#define BCM2712_MBOX_BASE       0x107c013800ULL /* regs at +0x80 */
+#define BCM2712_PM_BASE         0x107d200000ULL
+#define BCM2712_RNG_BASE        0x107d208000ULL
+#define BCM2712_AVS_BASE        0x107d542000ULL
+#define BCM2712_SDIO1_BASE      0x1000fff000ULL
+#define BCM2712_SDIO1_CFG       0x1000fff400ULL
+#define BCM2712_SDIO2_BASE      0x1001100000ULL
+#define BCM2712_SDIO2_CFG       0x1001100400ULL
+#define BCM2712_STEPPING_REG    0x1001504004ULL
+
+/* GIC-400: 32 internal + SPIs. Highest SPI used by the DT is 276. */
+#define BCM2712_GIC_NUM_SPIS    320
+
+/* SPI numbers (GIC "interrupts = <0 N 4>") */
+#define BCM2712_SPI_PMU(n)      (16 + (n))
+#define BCM2712_SPI_MBOX        33
+#define BCM2712_SPI_SYSTMR(n)   (64 + (n))
+#define BCM2712_SPI_UART10_D0   120
+#define BCM2712_SPI_UART10_C1   121
+#define BCM2712_SPI_SDIO1       273
+#define BCM2712_SPI_SDIO2       274
+
+/* PPIs */
+#define BCM2712_PPI_MAINT       9
+#define BCM2712_PPI_HYPTIMER    10
+#define BCM2712_PPI_VIRTTIMER   11
+#define BCM2712_PPI_SECTIMER    13
+#define BCM2712_PPI_PHYSTIMER   14
+
+struct BCM2712State {
+    /*< private >*/
+    SysBusDevice parent_obj;
+    /*< public >*/
+
+    ARMCPU cpu[BCM2712_NCPUS];
+    GICState gic;
+
+    PL011State uart10;
+    SplitIRQ uart10_irq_split;
+    BCM2835SystemTimerState systmr;
+    BCM2835MboxState mbox;
+    BCM2835PropertyState property;
+    BCM2835FBState fb;
+    BCM2835OTPState otp;
+    BCM2838Rng200State rng;
+    BCM2835PowerMgtState powermgt;
+    Bcm2838ThermalState thermal;
+    SDHCIState sdio1;
+    SDHCIState sdio2;
+
+    MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
+    MemoryRegion mbox_mr;      /* mailbox channels */
+    MemoryRegion ram_alias[4];
+    MemoryRegion stepping_mr;
+
+    /* properties */
+    uint32_t enabled_cpus;
+    uint32_t board_rev;
+    uint32_t stepping;         /* 0xC1 or 0xD0 */
+    char *command_line;
+    uint32_t vcram_base;
+    uint32_t vcram_size;
+};
+
+#endif /* HW_ARM_BCM2712_H */

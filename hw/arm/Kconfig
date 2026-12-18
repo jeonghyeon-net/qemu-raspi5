@@ -353,6 +353,16 @@ config RASPI
     select BCM2835_SPI
     select BCM2835_I2C
 
+config RASPI5
+    bool
+    default y
+    depends on TCG && AARCH64
+    select FRAMEBUFFER
+    select PL011 # UART
+    select SDHCI
+    select UNIMP
+    select SPLIT_IRQ
+
 config STM32F100_SOC
     bool
     select ARM_V7M

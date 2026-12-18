@@ -1,0 +1,369 @@
+/*
+ * BCM2712 SoC (Raspberry Pi 5) emulation
+ *
+ * The BCM2712 has four Cortex-A76 cores, a GIC-400, a "soc" peripheral
+ * block at 0x10_7c00_0000 and an "axi" block at 0x10_0000_0000. Most
+ * board I/O lives on the RP1 south bridge behind PCIe2.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/module.h"
+#include "qemu/units.h"
+#include "hw/arm/bcm2712.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/misc/bcm2835_mbox_defs.h"
+#include "hw/arm/raspi_platform.h"
+#include "target/arm/gtimer.h"
+#include "system/system.h"
+
+#define GIC_DIST_OFS            0x1000
+#define GIC_CPU_OFS             0x2000
+#define GIC_VIFACE_THIS_OFS     0x4000
+#define GIC_VIFACE_OTHER_OFS(c) (0x5000 + (c) * 0x200)
+#define GIC_VCPU_OFS            0x6000
+
+#define VIRTUAL_PMU_IRQ         7
+
+/* SDHCI v3, 200 MHz base clock, SDMA + ADMA2, 3.3V/1.8V, high speed */
+#define BCM2712_SDHC_CAPAREG    0x0569c8b4
+
+#define PPI(cpu, irq) (BCM2712_GIC_NUM_SPIS + (cpu) * GIC_INTERNAL + \
+                       GIC_NR_SGIS + (irq))
+#define SPI(n)        (n)
+
+static void bcm2712_init(Object *obj)
+{
+    BCM2712State *s = BCM2712(obj);
+    int n;
+
+    for (n = 0; n < BCM2712_NCPUS; n++) {
+        object_initialize_child(obj, "cpu[*]", &s->cpu[n],
+                                ARM_CPU_TYPE_NAME("cortex-a76"));
+    }
+    object_initialize_child(obj, "gic", &s->gic, TYPE_ARM_GIC);
+
+    object_initialize_child(obj, "uart10", &s->uart10, TYPE_PL011);
+    object_initialize_child(obj, "uart10-irq-split", &s->uart10_irq_split,
+                            TYPE_SPLIT_IRQ);
+    object_initialize_child(obj, "systimer", &s->systmr,
+                            TYPE_BCM2835_SYSTIMER);
+
+    memory_region_init(&s->gpu_bus_mr, obj, "bcm2712-gpu-bus",
+                       (uint64_t)1 << 40);
+    memory_region_init(&s->mbox_mr, obj, "bcm2712-mbox",
+                       MBOX_CHAN_COUNT << MBOX_AS_CHAN_SHIFT);
+
+    object_initialize_child(obj, "mbox", &s->mbox, TYPE_BCM2835_MBOX);
+    object_property_add_const_link(OBJECT(&s->mbox), "mbox-mr",
+                                   OBJECT(&s->mbox_mr));
+
+    object_initialize_child(obj, "fb", &s->fb, TYPE_BCM2835_FB);
+    object_property_add_const_link(OBJECT(&s->fb), "dma-mr",
+                                   OBJECT(&s->gpu_bus_mr));
+
+    object_initialize_child(obj, "otp", &s->otp, TYPE_BCM2835_OTP);
+
+    object_initialize_child(obj, "property", &s->property,
+                            TYPE_BCM2835_PROPERTY);
+    object_property_add_const_link(OBJECT(&s->property), "fb",
+                                   OBJECT(&s->fb));
+    object_property_add_const_link(OBJECT(&s->property), "dma-mr",
+                                   OBJECT(&s->gpu_bus_mr));
+    object_property_add_const_link(OBJECT(&s->property), "otp",
+                                   OBJECT(&s->otp));
+
+    object_initialize_child(obj, "rng", &s->rng, TYPE_BCM2838_RNG200);
+    object_initialize_child(obj, "powermgt", &s->powermgt,
+                            TYPE_BCM2835_POWERMGT);
+    object_initialize_child(obj, "thermal", &s->thermal, TYPE_BCM2838_THERMAL);
+    object_initialize_child(obj, "sdio1", &s->sdio1, TYPE_SYSBUS_SDHCI);
+    object_initialize_child(obj, "sdio2", &s->sdio2, TYPE_SYSBUS_SDHCI);
+
+    object_property_add_alias(obj, "sd-bus", OBJECT(&s->sdio1), "sd-bus");
+}
+
+static uint64_t bcm2712_stepping_read(void *opaque, hwaddr addr, unsigned sz)
+{
+    BCM2712State *s = opaque;
+
+    /* SUN_TOP_CTRL product id / revision: 0x2712_00xx */
+    return addr == 0 ? (0x27120000 | s->stepping) : 0;
+}
+
+static void bcm2712_stepping_write(void *opaque, hwaddr addr, uint64_t v,
+                                   unsigned sz)
+{
+}
+
+static const MemoryRegionOps bcm2712_stepping_ops = {
+    .read = bcm2712_stepping_read,
+    .write = bcm2712_stepping_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static void map_unimp(const char *name, hwaddr base, uint64_t size)
+{
+    create_unimplemented_device(name, base, size);
+}
+
+static bool bcm2712_realize_cpus(BCM2712State *s, Error **errp)
+{
+    DeviceState *gicdev = DEVICE(&s->gic);
+    SysBusDevice *gicsbd = SYS_BUS_DEVICE(&s->gic);
+    int n;
+
+    for (n = 0; n < BCM2712_NCPUS; n++) {
+        Object *cpu = OBJECT(&s->cpu[n]);
+
+        object_property_set_int(cpu, "mp-affinity", n << 8, &error_abort);
+        object_property_set_bool(cpu, "has_el3", false, &error_abort);
+        object_property_set_bool(cpu, "has_el2", true, &error_abort);
+        object_property_set_uint(cpu, "cntfrq", 54000000, &error_abort);
+        object_property_set_bool(cpu, "start-powered-off",
+                                 n >= s->enabled_cpus, &error_abort);
+        if (!qdev_realize(DEVICE(cpu), NULL, errp)) {
+            return false;
+        }
+    }
+
+    object_property_set_uint(OBJECT(&s->gic), "revision", 2, &error_abort);
+    object_property_set_uint(OBJECT(&s->gic), "num-cpu", BCM2712_NCPUS,
+                             &error_abort);
+    object_property_set_uint(OBJECT(&s->gic), "num-irq",
+                             BCM2712_GIC_NUM_SPIS + GIC_INTERNAL,
+                             &error_abort);
+    object_property_set_bool(OBJECT(&s->gic), "has-virtualization-extensions",
+                             true, &error_abort);
+    if (!sysbus_realize(gicsbd, errp)) {
+        return false;
+    }
+    sysbus_mmio_map(gicsbd, 0, BCM2712_GIC_BASE + GIC_DIST_OFS);
+    sysbus_mmio_map(gicsbd, 1, BCM2712_GIC_BASE + GIC_CPU_OFS);
+    sysbus_mmio_map(gicsbd, 2, BCM2712_GIC_BASE + GIC_VIFACE_THIS_OFS);
+    sysbus_mmio_map(gicsbd, 3, BCM2712_GIC_BASE + GIC_VCPU_OFS);
+    for (n = 0; n < BCM2712_NCPUS; n++) {
+        sysbus_mmio_map(gicsbd, 4 + n,
+                        BCM2712_GIC_BASE + GIC_VIFACE_OTHER_OFS(n));
+    }
+
+    for (n = 0; n < BCM2712_NCPUS; n++) {
+        DeviceState *cpudev = DEVICE(&s->cpu[n]);
+
+        sysbus_connect_irq(gicsbd, n, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(gicsbd, n + BCM2712_NCPUS,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        sysbus_connect_irq(gicsbd, n + 2 * BCM2712_NCPUS,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VIRQ));
+        sysbus_connect_irq(gicsbd, n + 3 * BCM2712_NCPUS,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
+        sysbus_connect_irq(gicsbd, n + 4 * BCM2712_NCPUS,
+                           qdev_get_gpio_in(gicdev, PPI(n, BCM2712_PPI_MAINT)));
+
+        qdev_connect_gpio_out(cpudev, GTIMER_PHYS,
+            qdev_get_gpio_in(gicdev, PPI(n, BCM2712_PPI_PHYSTIMER)));
+        qdev_connect_gpio_out(cpudev, GTIMER_VIRT,
+            qdev_get_gpio_in(gicdev, PPI(n, BCM2712_PPI_VIRTTIMER)));
+        qdev_connect_gpio_out(cpudev, GTIMER_HYP,
+            qdev_get_gpio_in(gicdev, PPI(n, BCM2712_PPI_HYPTIMER)));
+        qdev_connect_gpio_out(cpudev, GTIMER_SEC,
+            qdev_get_gpio_in(gicdev, PPI(n, BCM2712_PPI_SECTIMER)));
+        /* The Pi 5 DT routes the A76 PMU to SPIs 16..19 */
+        qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
+            qdev_get_gpio_in(gicdev, SPI(BCM2712_SPI_PMU(n))));
+    }
+    return true;
+}
+
+static bool bcm2712_realize_sdhci(SDHCIState *sd, hwaddr base, int spi,
+                                  DeviceState *gicdev, Error **errp)
+{
+    object_property_set_uint(OBJECT(sd), "sd-spec-version", 3, &error_abort);
+    object_property_set_uint(OBJECT(sd), "capareg", BCM2712_SDHC_CAPAREG,
+                             &error_abort);
+    object_property_set_bool(OBJECT(sd), "pending-insert-quirk", true,
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(sd), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(sd), 0, base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(sd), 0, qdev_get_gpio_in(gicdev, spi));
+    return true;
+}
+
+static void bcm2712_realize(DeviceState *dev, Error **errp)
+{
+    BCM2712State *s = BCM2712(dev);
+    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *gicdev = DEVICE(&s->gic);
+    MemoryRegion *ram;
+    uint64_t ram_size, vcram_base;
+    Object *obj;
+    int n;
+
+    obj = object_property_get_link(OBJECT(dev), "ram", &error_abort);
+    ram = MEMORY_REGION(obj);
+    ram_size = memory_region_size(ram);
+
+    if (!bcm2712_realize_cpus(s, errp)) {
+        return;
+    }
+
+    /*
+     * VideoCore bus view used by the mailbox property interface.
+     * The firmware (and Linux) hand the VPU addresses in the low 1 GiB,
+     * optionally with the 0xC0000000 "uncached" alias bits set.
+     */
+    /* Pi 5: the "soc" node has no dma-ranges, so bus address == phys */
+    memory_region_init_alias(&s->ram_alias[0], OBJECT(s),
+                             "bcm2712-gpu-ram-alias", ram, 0, ram_size);
+    memory_region_add_subregion(&s->gpu_bus_mr, 0, &s->ram_alias[0]);
+
+    /* Catch-all for every BCM2712 peripheral we do not model */
+    map_unimp("bcm2712-axi", BCM2712_AXI_BASE, 0x7c000000);
+    map_unimp("bcm2712-soc", BCM2712_SOC_BASE, 0x04000000);
+
+    memory_region_init_io(&s->stepping_mr, OBJECT(s), &bcm2712_stepping_ops,
+                          s, "bcm2712-sun-top-ctrl", 0x10);
+    memory_region_add_subregion(sysmem, BCM2712_STEPPING_REG - 4,
+                                &s->stepping_mr);
+
+    /* UART10 (PL011 debug UART). IRQ is 121 on C1 and 120 on D0. */
+    qdev_prop_set_chr(DEVICE(&s->uart10), "chardev", serial_hd(0));
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->uart10), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->uart10), 0, BCM2712_UART10_BASE);
+    qdev_prop_set_uint32(DEVICE(&s->uart10_irq_split), "num-lines", 2);
+    if (!qdev_realize(DEVICE(&s->uart10_irq_split), NULL, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->uart10), 0,
+                       qdev_get_gpio_in(DEVICE(&s->uart10_irq_split), 0));
+    qdev_connect_gpio_out(DEVICE(&s->uart10_irq_split), 0,
+                          qdev_get_gpio_in(gicdev, BCM2712_SPI_UART10_C1));
+    qdev_connect_gpio_out(DEVICE(&s->uart10_irq_split), 1,
+                          qdev_get_gpio_in(gicdev, BCM2712_SPI_UART10_D0));
+
+    /* Legacy 1 MHz system timer */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->systmr), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->systmr), 0, BCM2712_SYSTMR_BASE);
+    for (n = 0; n < BCM2835_SYSTIMER_COUNT; n++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->systmr), n,
+                           qdev_get_gpio_in(gicdev, BCM2712_SPI_SYSTMR(n)));
+    }
+
+    /* VideoCore mailbox + framebuffer + property channel */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->mbox), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->mbox), 0, BCM2712_MBOX_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->mbox), 0,
+                       qdev_get_gpio_in(gicdev, BCM2712_SPI_MBOX));
+
+    vcram_base = s->vcram_base;
+    if (vcram_base == 0) {
+        vcram_base = MIN(ram_size, 1 * GiB) - s->vcram_size;
+    }
+    object_property_set_uint(OBJECT(&s->fb), "vcram-base", vcram_base,
+                             &error_abort);
+    object_property_set_uint(OBJECT(&s->fb), "vcram-size", s->vcram_size,
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->fb), errp)) {
+        return;
+    }
+    memory_region_add_subregion(&s->mbox_mr,
+                                MBOX_CHAN_FB << MBOX_AS_CHAN_SHIFT,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->fb),
+                                                       0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->fb), 0,
+                       qdev_get_gpio_in(DEVICE(&s->mbox), MBOX_CHAN_FB));
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->otp), errp)) {
+        return;
+    }
+
+    object_property_set_uint(OBJECT(&s->property), "board-rev", s->board_rev,
+                             &error_abort);
+    object_property_set_str(OBJECT(&s->property), "command-line",
+                            s->command_line, &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->property), errp)) {
+        return;
+    }
+    memory_region_add_subregion(&s->mbox_mr,
+                MBOX_CHAN_PROPERTY << MBOX_AS_CHAN_SHIFT,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->property), 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->property), 0,
+                       qdev_get_gpio_in(DEVICE(&s->mbox), MBOX_CHAN_PROPERTY));
+
+    /* RNG200 */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->rng), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->rng), 0, BCM2712_RNG_BASE, 1);
+
+    /* PM / watchdog */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->powermgt), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->powermgt), 0, BCM2712_PM_BASE,
+                            1);
+
+    /* AVS monitor / thermal sensor */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->thermal), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->thermal), 0, BCM2712_AVS_BASE,
+                            1);
+
+    /* SD card (sdio1) and the Wi-Fi SDIO host (sdio2) */
+    if (!bcm2712_realize_sdhci(&s->sdio1, BCM2712_SDIO1_BASE,
+                               BCM2712_SPI_SDIO1, gicdev, errp)) {
+        return;
+    }
+    if (!bcm2712_realize_sdhci(&s->sdio2, BCM2712_SDIO2_BASE,
+                               BCM2712_SPI_SDIO2, gicdev, errp)) {
+        return;
+    }
+}
+
+static const Property bcm2712_props[] = {
+    DEFINE_PROP_UINT32("enabled-cpus", BCM2712State, enabled_cpus,
+                       BCM2712_NCPUS),
+    DEFINE_PROP_UINT32("board-rev", BCM2712State, board_rev, 0),
+    DEFINE_PROP_UINT32("stepping", BCM2712State, stepping, 0xd0),
+    DEFINE_PROP_STRING("command-line", BCM2712State, command_line),
+    DEFINE_PROP_UINT32("vcram-base", BCM2712State, vcram_base, 0),
+    DEFINE_PROP_UINT32("vcram-size", BCM2712State, vcram_size, 8 * MiB),
+};
+
+static void bcm2712_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = bcm2712_realize;
+    device_class_set_props(dc, bcm2712_props);
+    /* Reason: uses serial_hd() and get_system_memory() */
+    dc->user_creatable = false;
+}
+
+static const TypeInfo bcm2712_type_info = {
+    .name = TYPE_BCM2712,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(BCM2712State),
+    .instance_init = bcm2712_init,
+    .class_init = bcm2712_class_init,
+};
+
+static void bcm2712_register_types(void)
+{
+    type_register_static(&bcm2712_type_info);
+}
+
+type_init(bcm2712_register_types)
