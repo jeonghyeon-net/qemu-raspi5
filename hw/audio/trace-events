@@ -71,3 +71,11 @@ dw_i2s_active(const char *dir, int on) "%s voice active %d"
 dw_i2s_rate(uint32_t rate) "external frame rate %u Hz"
 dw_i2s_drop(uint64_t frames) "dropped %" PRIu64 " frames"
 
+# pisound.c
+pisound_spi(uint8_t tx, uint8_t rx, unsigned pos) "tx 0x%02x rx 0x%02x byte %u"
+pisound_reset(int mcu, int running) "mcu %d running %d"
+pisound_rate(uint32_t rate) "ADC clock %u Hz"
+pisound_midi_out(uint8_t byte) "0x%02x"
+pisound_midi_in(uint8_t byte) "0x%02x"
+pisound_led(uint8_t duration) "flash %u"
+pisound_button(int pressed) "pressed %d"
