@@ -94,6 +94,7 @@ static void bcm2712_init(Object *obj)
     object_initialize_child(obj, "csi0", &s->cfe[0], TYPE_RP1_CFE);
     object_initialize_child(obj, "csi1", &s->cfe[1], TYPE_RP1_CFE);
     object_initialize_child(obj, "pispbe", &s->pispbe, TYPE_PISP_BE);
+    object_initialize_child(obj, "hevc", &s->hevc, TYPE_BCM2712_HEVC);
 
     /* Display pipeline */
     object_initialize_child(obj, "hvs", &s->hvs, TYPE_BCM2712_HVS);
@@ -686,6 +687,19 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     if (!bcm2712_realize_display(s, gicdev, errp)) {
         return;
     }
+
+    /* HEVC decoder, mastering through iommu2 */
+    object_property_set_link(OBJECT(&s->hevc), "dma",
+                             OBJECT(bcm2712_glue_iommu_dma_mr(&s->glue,
+                                                    BCM2712_HEVC_IOMMU_SLOT)),
+                             &error_abort);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->hevc), errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->hevc), 0, BCM2712_HEVC_BASE, 2);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->hevc), 1, BCM2712_HEVC_INTC, 2);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->hevc), 0,
+                       qdev_get_gpio_in(gicdev, BCM2712_SPI_HEVC));
 
     /* PCIe, the MSI controllers and RP1 */
     if (!bcm2712_realize_mips(s, gicdev, errp) ||

@@ -385,6 +385,7 @@ config RASPI5
     select BCM43XX_BT
     select BCM43455_WLAN # Wi-Fi on sdio2
     select BCM2712_V3D # V3D 7.1 GPU
+    select BCM2712_HEVC # HEVC decoder
 
 config RP1_AUDIO_TESTBENCH
     bool

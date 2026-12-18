@@ -333,27 +333,6 @@ static bool raspi5_fw_display(void *fdt, const Raspi5FwDtInfo *fi)
     return true;
 }
 
-/*
- * Devices of the board that QEMU does not model and whose drivers would
- * fail noisily: the HEVC decoder (probe checks its version register).
- */
-static const char *const raspi5_fw_absent_compat[] = {
-    "raspberrypi,hevc-dec",
-};
-
-static void raspi5_fw_absent(void *fdt)
-{
-    for (int i = 0; i < ARRAY_SIZE(raspi5_fw_absent_compat); i++) {
-        int node = raspi5_fw_find(fdt, raspi5_fw_absent_compat[i]);
-
-        for (; node >= 0;
-             node = fdt_node_offset_by_compatible(fdt, node,
-                                            raspi5_fw_absent_compat[i])) {
-            raspi5_fw_set_status(fdt, node, "disabled");
-        }
-    }
-}
-
 bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *fi)
 {
     int root = 0;
@@ -368,7 +347,6 @@ bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *fi)
     fdt_setprop_string(fdt, root, "serial-number", serial);
     raspi5_fw_chosen(fdt, fi);
     raspi5_fw_addresses(fdt, fi);
-    raspi5_fw_absent(fdt);
     if (fi->cooling_fan) {
         int fan = raspi5_fw_symbol(fdt, "fan");
 

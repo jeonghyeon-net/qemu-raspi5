@@ -316,3 +316,6 @@ config RP1
     select USB_DWC3
     select DESIGNWARE_I2C
     select UNIMP
+
+config BCM2712_HEVC
+    bool

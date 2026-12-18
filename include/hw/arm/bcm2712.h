@@ -35,6 +35,7 @@
 #include "hw/misc/rp1.h"
 #include "hw/media/rp1_cfe.h"
 #include "hw/media/pisp_be.h"
+#include "hw/misc/bcm2712_hevc.h"
 #include "qom/object.h"
 
 #define TYPE_BCM2712 "bcm2712"
@@ -59,6 +60,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SDIO2_BASE      0x1001100000ULL
 #define BCM2712_SDIO2_CFG       0x1001100400ULL
 #define BCM2712_STEPPING_REG    0x1001504004ULL
+#define BCM2712_HEVC_BASE       0x1000800000ULL /* "hevc" */
+#define BCM2712_HEVC_INTC       0x1000840000ULL /* "intc" */
+#define BCM2712_HEVC_IOMMU_SLOT 2               /* iommu2 @ 0x10_0000_5100 */
 #define BCM2712_UARTA_BASE      0x107d50c000ULL /* BT UART (8250, bcm7271) */
 #define BCM2712_PISPBE_BASE     0x1000880000ULL /* ISP back end */
 
@@ -89,6 +93,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712State, BCM2712)
 #define BCM2712_SPI_SYSTMR(n)   (64 + (n))
 #define BCM2712_SPI_UART10_D0   120
 #define BCM2712_SPI_UART10_C1   121
+#define BCM2712_SPI_HEVC        98
 #define BCM2712_SPI_SDIO1       273
 #define BCM2712_SPI_SDIO2       274
 #define BCM2712_SPI_MIP0_BASE   128     /* 128..191: MSIs from PCIe2 */
@@ -143,6 +148,7 @@ struct BCM2712State {
     BrcmstbI2CState ddc[2];    /* HDMI DDC buses */
     BCM2712DMA40State dma40;   /* DMA channels 6-11 (HDMI audio) */
     BCM2712V3DState v3d;       /* V3D 7.1 GPU */
+    BCM2712HevcState hevc;     /* HEVC decoder */
 
     MemoryRegion gpu_bus_mr;   /* VideoCore view of the bus (for mbox) */
     MemoryRegion mbox_mr;      /* mailbox channels */
