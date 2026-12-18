@@ -71,5 +71,6 @@ if have_hmp
 endif
 
 system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2838_genet.c'))
+system_ss.add(when: 'CONFIG_BCM43455_WLAN', if_true: files('bcm43455_wlan.c', 'bcm43455_fw.c'))
 
 subdir('can')

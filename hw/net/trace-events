@@ -545,3 +545,18 @@ bcm2838_genet_tx_dma_ring_active(unsigned int ring, const char *ring_state) "rin
 bcm2838_genet_tx_request(unsigned int ring_idx, uint32_t prod_idx, uint32_t cons_idx) "ring %u, PROD_INDEX %u, CONS_INDEX %u"
 bcm2838_genet_tx(unsigned int ring_idx, uint64_t desc_idx, uint32_t desc_status, uint64_t data_addr) "ring %u, descriptor %" PRIu64 ": 0x%08x, data @ 0x%08" PRIx64
 bcm2838_genet_rx_dma_ring_active(unsigned int ring, const char *ring_state) "ring %u is %s"
+
+# bcm43455_wlan.c
+bcm43455_rx_frame(int chan, uint16_t len) "to host: chan %d len %u"
+bcm43455_tx_frame(int chan, uint8_t seq, uint16_t len) "from host: chan %d seq %u len %u"
+bcm43455_fw_state(bool running) "firmware running %d"
+bcm43455_func_enable(unsigned fn, bool on) "function %u enable %d"
+bcm43455_bp_unimp_read(uint32_t addr) "backplane read 0x%08x"
+bcm43455_bp_unimp_write(uint32_t addr, uint32_t val) "backplane write 0x%08x = 0x%x"
+
+# bcm43455_fw.c
+bcm43455_event(uint32_t type, uint32_t status, uint32_t reason) "event %u status %u reason %u"
+bcm43455_iovar(bool set, const char *name) "iovar set=%d %s"
+bcm43455_dcmd(uint32_t cmd, bool set, size_t len) "dcmd %u set=%d len %zu"
+bcm43455_join(uint32_t ssid_len, const char *ssid) "join ssid_len %u ssid %.32s"
+bcm43455_eapol(const char *dir, uint16_t key_info) "%s EAPOL-Key info 0x%04x"
