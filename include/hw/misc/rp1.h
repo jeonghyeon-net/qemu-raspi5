@@ -60,6 +60,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 #define RP1_ETH_BASE            0x100000
 #define RP1_ETH_CFG_BASE        0x104000
 #define RP1_PCIE_APBS_BASE      0x108000
+#define RP1_CSI0_BASE           0x110000    /* MIPI0: CSI-2 + PiSP FE */
+#define RP1_CSI1_BASE           0x128000    /* MIPI1 */
 #define RP1_XOSC_BASE           0x150000
 #define RP1_DMA_BASE            0x188000
 #define RP1_USB_BASE(n)         (0x200000 + (n) * 0x100000)
@@ -79,6 +81,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 #define RP1_INT_DMA             40
 #define RP1_INT_PWM1            41
 #define RP1_INT_UART(n)         ((n) ? 41 + (n) : RP1_INT_UART0)
+#define RP1_INT_MIPI0           47
+#define RP1_INT_MIPI1           48
 #define RP1_INT_ADC_FIFO        52
 #define RP1_INT_SPI6            54
 #define RP1_INT_SPI7            55

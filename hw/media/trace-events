@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# See docs/devel/tracing.rst for syntax documentation.
+
+# imx219.c
+imx219_write(uint16_t reg, uint8_t val) "reg 0x%04x = 0x%02x"
+imx219_streaming(int on) "streaming %d"
+imx219_frame(uint32_t seq, unsigned w, unsigned h, unsigned bits, unsigned exposure_us, unsigned again, unsigned dgain) "frame %u %ux%u RAW%u exposure %uus again %u dgain 0x%x"
+
+# rp1_cfe.c
+rp1_cfe_csi2_reg_write(uint64_t addr, uint64_t val) "csi2 [0x%03" PRIx64 "] = 0x%08" PRIx64
+rp1_cfe_csi2_frame(int ch, unsigned mode, uint32_t seq, unsigned w, unsigned h) "ch%d mode %u frame %u %ux%u"
+rp1_cfe_csi2_drop(int ch, uint32_t seq) "ch%d not armed, frame %u dropped"
+rp1_cfe_fe_control(uint64_t val) "fe control 0x%" PRIx64
+rp1_cfe_fe_frame(uint32_t seq, unsigned w, unsigned h, uint32_t enables, int64_t us) "fe frame %u %ux%u enables 0x%08x in %" PRId64 " us"
+rp1_cfe_fe_drop(uint32_t seq) "fe has no job, frame %u dropped"
+
+# pisp_be.c
+pisp_be_job(unsigned w, unsigned h, uint32_t bayer_en, uint32_t rgb_en, unsigned tiles) "job %ux%u bayer 0x%08x rgb 0x%08x tiles %u"
+pisp_be_output(int i, unsigned w, unsigned h, uint32_t fmt, unsigned cx, unsigned cy, unsigned cw, unsigned ch, int bin) "output%d %ux%u format 0x%08x from %u,%u %ux%u bin %d"
+pisp_be_job_done(int64_t us) "job processed in %" PRId64 " us"

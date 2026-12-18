@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+config CSI2
+    bool
+
+config IMX219
+    bool
+    depends on I2C
+    select CSI2
+
+config PISP
+    bool
+
+config RP1_CFE
+    bool
+    select CSI2
+    select PISP
+
+config PISP_BE
+    bool
+    select PISP

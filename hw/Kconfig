@@ -19,6 +19,7 @@ source intc/Kconfig
 source ipack/Kconfig
 source ipmi/Kconfig
 source isa/Kconfig
+source media/Kconfig
 source mem/Kconfig
 source misc/Kconfig
 source net/Kconfig
