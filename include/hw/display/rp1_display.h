@@ -105,8 +105,7 @@ struct RP1DPIState {
 struct RP1VECState {
     SysBusDevice parent_obj;
 
-    RP1Scanout scanout;
-    qemu_irq irq;
+    RP1Scanout scanout;         /* its irq is the VEC's interrupt line */
 
     MemoryRegion *dma_mr;
 };

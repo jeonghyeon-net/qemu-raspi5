@@ -246,7 +246,7 @@ typedef struct RP1PixFmt {
     unsigned bytes;
     unsigned shift[3];          /* MS bit of R, G, B in the pixel word */
     uint32_t mask[3];           /* 10-bit left-aligned masks */
-    unsigned scale[3];          /* width for bit replication, 0 = none */
+    unsigned bits[3];           /* significant bits of each component */
     bool rgb565_raw;            /* DPI's RGB565 fb -> RGB565 bus case */
 } RP1PixFmt;
 
@@ -264,9 +264,6 @@ static void rp1_scanout_pixfmt(RP1Scanout *s, RP1PixFmt *f)
         f->mask[0] = extract32(imask, 20, 10);
         f->mask[1] = extract32(imask, 10, 10);
         f->mask[2] = extract32(imask, 0, 10);
-        f->scale[0] = extract32(rgbsz, 8, 4);
-        f->scale[1] = extract32(rgbsz, 4, 4);
-        f->scale[2] = extract32(rgbsz, 0, 4);
     } else {
         f->shift[0] = extract32(shift, 0, 5);
         f->shift[1] = extract32(shift, 5, 5);
@@ -274,9 +271,15 @@ static void rp1_scanout_pixfmt(RP1Scanout *s, RP1PixFmt *f)
         f->mask[0] = extract32(imask, 0, 10);
         f->mask[1] = extract32(imask, 10, 10);
         f->mask[2] = extract32(imask, 20, 10);
-        f->scale[0] = extract32(rgbsz, 0, 4);
-        f->scale[1] = extract32(rgbsz, 4, 4);
-        f->scale[2] = extract32(rgbsz, 8, 4);
+    }
+    /*
+     * The RGBSZ scale fields replicate bits to fill the hardware's output
+     * bus format; the console shows each component's significant bits
+     * (as IMASK selects them) replicated to 8, which is what a panel of
+     * that depth shows
+     */
+    for (int c = 0; c < 3; c++) {
+        f->bits[c] = clo32(f->mask[c] << 22);
     }
     /*
      * rp1_dpi_hw.c sends an RGB565 frame buffer to an RGB565 bus as two
@@ -301,10 +304,12 @@ static uint32_t rp1_pixel_rgb(const RP1PixFmt *f, uint32_t w)
         v = f->shift[c] >= 9 ? w >> (f->shift[c] - 9) :
                                w << (9 - f->shift[c]);
         v &= f->mask[c];
-        if (f->scale[c]) {
-            v |= v >> f->scale[c];
+        if (f->bits[c] && f->bits[c] < 8) {
+            v >>= 10 - f->bits[c];
+            rgb[c] = v * 255 / ((1u << f->bits[c]) - 1);
+        } else {
+            rgb[c] = (v & 0x3ff) >> 2;
         }
-        rgb[c] = (v & 0x3ff) >> 2;
     }
     return rgb_to_pixel32(rgb[0], rgb[1], rgb[2]);
 }
@@ -890,7 +895,7 @@ static void rp1_vec_init(Object *obj)
 
     rp1_scanout_init(&s->scanout, obj, RP1_SCANOUT_VEC, "rp1-vec");
     sysbus_init_mmio(sbd, &s->scanout.iomem);
-    sysbus_init_irq(sbd, &s->irq);
+    sysbus_init_irq(sbd, &s->scanout.irq);
 }
 
 static void rp1_vec_realize(DeviceState *dev, Error **errp)
@@ -899,7 +904,6 @@ static void rp1_vec_realize(DeviceState *dev, Error **errp)
     AddressSpace *as = rp1_display_dma_as(dev, s->dma_mr, errp);
 
     if (as) {
-        s->scanout.irq = s->irq;
         rp1_scanout_realize(&s->scanout, dev, &rp1_vec_gfx_ops, as);
     }
 }
@@ -909,7 +913,7 @@ static void rp1_vec_reset_hold(Object *obj, ResetType type)
     RP1VECState *s = RP1_VEC(obj);
 
     rp1_scanout_reset(&s->scanout);
-    qemu_set_irq(s->irq, 0);
+    qemu_set_irq(s->scanout.irq, 0);
 }
 
 static const VMStateDescription vmstate_rp1_vec = {
