@@ -1,11 +1,10 @@
 # raspi5b: RP1 DMA / I2S / SPI and Pisound integration
 
-This note describes the RP1 audio-path device models on branch `audio` and
-how to wire them into the RP1 PCIe endpoint (`hw/misc/rp1.c`) of the
-`raspi5b` machine.  The models are standalone SysBus/SSI devices; until RP1
-integration lands they are exercised by the test machine
-`rp1-audio-testbench` (one CPU that is never started; it exists only for
-qtest) and `tests/qtest/rp1-audio-test.c`.
+This note describes the RP1 audio-path device models (DMA controller, I2S,
+SPI and the Pisound HAT) and how they are wired into the RP1 PCIe endpoint
+(`hw/misc/rp1.c`) of the `raspi5b` machine.  The models are also exercised
+standalone by the test machine `rp1-audio-testbench` (one CPU that is never
+started; it exists only for qtest) and `tests/qtest/rp1-audio-test.c`.
 
 | File | Device (QOM type) | Linux compatible |
 |------|-------------------|------------------|
@@ -166,72 +165,64 @@ mode); the I2S IRQ output exists and may be wired to source 14..16 anyway.
 
 On the Pi 5 the SPI0 node uses `cs-gpios = <&gpio 8 1>, <&gpio 7 1>`:
 Linux keeps SER = BIT(0) and toggles GPIO 8/7.  So the Pisound chip select
-must be the RP1 GPIO 8 *output*, not the DW SSI native `cs` output 0 (leave
-that unconnected, or connect it only when the GPIO model routes the SPI0
-function to pin 8).  The RP1 GPIO model must present an undriven pin 8 as
-high; an undriven-low CS would select the Pisound during transfers to other
-chip selects (e.g. spidev0.1).
+must be the RP1 GPIO 8 *output*; RP1 routes it there (see below) and
+connects the DW SSI `cs` output only while pin 8 is in its SPI0 function.
+The RP1 GPIO model presents an undriven pin 8 as high; an undriven-low CS
+would select the Pisound during transfers to other chip selects (e.g.
+spidev0.1).
 
-## Wiring sketch for `hw/misc/rp1.c`
+## RP1 integration (`hw/misc/rp1.c`)
 
-```c
-#include "hw/dma/dw_axi_dmac.h"
-#include "hw/audio/dw_i2s.h"
-#include "hw/ssi/dw_apb_ssi.h"
-#include "hw/audio/pisound.h"
+`RP1State` embeds `DWAxiDMACState dmac`, `DWI2SState i2s[3]` and
+`DWApbSSIState spi[9]` (children `dmac`, `i2s0..2`, `spi0..3,5,6,8`;
+`spi4`/`spi7` are SPI slaves and are not modelled).  Realize:
 
-/* in RP1State: DWAxiDMACState dmac; DWI2SState i2s[3]; DWApbSSIState spi[9]; */
-
-static void rp1_dreq(RP1State *s, DeviceState *dev, const char *name, int hs)
-{
-    qdev_connect_gpio_out_named(dev, name, 0,
-        qdev_get_gpio_in_named(DEVICE(&s->dmac), DW_AXI_DMAC_DREQ, hs));
-}
-
-/* realize */
-object_property_set_link(OBJECT(&s->dmac), "dma",
-                         OBJECT(rp1_get_dma_mr(s)), &error_abort);
-sysbus_realize(SYS_BUS_DEVICE(&s->dmac), errp);
-rp1_map_peripheral(s, 0x188000,
-                   sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->dmac), 0), 1);
-sysbus_connect_irq(SYS_BUS_DEVICE(&s->dmac), 0, rp1_get_source_irq(s, 40));
-
-for (i = 0; i < 3; i++) {     /* I2S0/1/2 at 0xa0000 + 0x4000 * i */
-    qdev_prop_set_uint32(DEVICE(&s->i2s[i]), "channels", i == 2 ? 2 : 4);
-    qdev_prop_set_bit(DEVICE(&s->i2s[i]), "clock-producer", i == 0);
-    /* audiodev: inherit from the machine, e.g. via -global dw-i2s.audiodev */
-    sysbus_realize(...);
-    rp1_map_peripheral(s, 0xa0000 + 0x4000 * i, <mmio 0>, 1);
-    sysbus_connect_irq(..., 0, rp1_get_source_irq(s, 14 + i));
-    rp1_dreq(s, DEVICE(&s->i2s[i]), DW_I2S_DMA_TX_REQ, 0x20 + 2 * i);
-    rp1_dreq(s, DEVICE(&s->i2s[i]), DW_I2S_DMA_RX_REQ, 0x1f + 2 * i);
-}
-/* RP1 clocks model: dw_i2s_set_sclk_freq(&s->i2s[0], clk_i2s_rate); */
-
-/* SPI0 (num-cs 4); SPI1/2/3/5/6/8 likewise with num-cs from the table */
-qdev_prop_set_string(DEVICE(&s->spi[0]), "bus-name", "rp1-spi0");
-sysbus_realize(...);
-rp1_map_peripheral(s, 0x50000, <mmio 0>, 1);
-sysbus_connect_irq(..., 0, rp1_get_source_irq(s, 19));
-rp1_dreq(s, DEVICE(&s->spi[0]), DW_APB_SSI_DMA_TX_REQ, 0x0d);
-rp1_dreq(s, DEVICE(&s->spi[0]), DW_APB_SSI_DMA_RX_REQ, 0x0c);
-
-/* HAT (machine option, e.g. -M raspi5b,hat=pisound) */
-pisound_attach(s->spi[0].bus, DEVICE(s), &s->i2s[1],
-               qemu_chr_find("midi"), errp);
-```
-
-The test bench (`hw/arm/rp1_audio_testbench.c`) is a complete, compiled
-example of the same wiring (without GPIOs).
+* `dmac`: `dma` link = `rp1_get_dma_mr()` (the RP1 view that reaches host
+  memory through the PCIe outbound window), MMIO at 0x188000, IRQ source 40.
+  Every I2S/SPI DREQ output goes to `DW_AXI_DMAC_DREQ` *n* with the DREQ
+  numbers of the table above.
+* `i2s0..2`: `channels` 4/4/2, `clock-producer` only on I2S0, MMIO at
+  0xa0000/0xa4000/0xa8000, IRQ 14/15/16, DREQs 0x20/0x1f, 0x22/0x21,
+  0x24/0x23.  RP1 property `audiodev` is passed to all three.
+* `spi0..8`: `num-cs` 4/3/2/2/–/2/3/–/2, `bus-name` `rp1-spiN`, `ssi-id`
+  N, MMIO/IRQ/DREQs from the table.
+* I2S0 frame clock: the RP1 clocks block is a register file; on every
+  write (and at reset) `rp1_update_i2s_clock()` derives `clk_i2s` from
+  `CLK_I2S_CTRL` (AUXSRC: xosc / pll_audio / pll_audio_sec), `CLK_I2S_DIV_INT`
+  and the PLL_AUDIO registers (FBDIV, PRIM post-dividers, SEC divider) and
+  calls `dw_i2s_set_sclk_freq(&s->i2s[0], hz)` when it changes.  Linux sets
+  `clk_i2s` to rate × 64 (e.g. 6.144 MHz for 48 kHz) and the producer then
+  runs at `sclk / (2 × wss)`.
+* SPI chip selects: Linux on the Pi 5 drives chip selects as GPIOs
+  (`cs-gpios`, SER stays BIT(0)), bare-metal code may use the controller's
+  own CSn with the pin in its SPI function.  At machine-init-done, RP1
+  connects every SSI peripheral on `rp1-spiN` (by its `cs` index) to a
+  small mux: if the header pin of CSn[k] (SPI0: GPIO 8/7/3/2, SPI1:
+  18/17/16, SPI2: 0/24, SPI3: 4/25, SPI5: 12/26) is not in its SPI
+  function, the device follows the pin level from `rp1-gpio-out`,
+  otherwise the controller's `cs` output.  RP1 GPIO resets with pulls up on
+  GPIO 0–8, so an undriven CS reads high (deselected).  Pins already used
+  by something else (`rp1-gpio-out` connected) keep their user; the CS
+  then follows the controller only (a warning is printed).
+* `hw/arm/raspi5.c` adds machine options `audiodev=` (the standard
+  machine audiodev property; forwarded SoC → RP1 → I2S), `hat=none|pisound`
+  and `midi=<chardev id>`.  `hat=pisound` calls `pisound_attach()` on
+  `rp1-spi0` with I2S1 as the clock consumer and connects the Pisound
+  GPIOs to RP1 `rp1-gpio-in/out` (its chip select is SPI0 CS0 → GPIO 8 via
+  the mux above).  The device is `/machine/pisound`.
 
 ## Command line
 
 ```
+-M raspi5b,hat=pisound,audiodev=snd,midi=midi
 -audiodev coreaudio,id=snd            # or wav,path=out.wav / pa / none ...
--global dw-i2s.audiodev=snd
 -chardev socket,id=midi,path=/tmp/midi.sock,server=on,wait=off
--global pisound.chardev=midi
 ```
+
+Without `hat=`, `-global dw-i2s.audiodev=snd` still works, and any SSI
+peripheral can be put on an RP1 SPI bus, e.g.
+`-drive file=flash.bin,if=none,id=fl,format=raw
+-device sst25vf016b,bus=rp1-spi0,cs=1,drive=fl` (→ `/dev/spidev0.1`).
 
 Button: `qom-set /machine/pisound button true|false`, or
 `qom-set /machine/pisound button-click-ms 100` (single click; hold for
@@ -269,7 +260,7 @@ Expected results:
 
 ```
 $ aplay -l             # stream name = serial (pisound.c sets it)
-card N: pisound [pisound], device 0: PS-0QEMU01 pcm5102a-hifi-0 [...]
+card 0: pisound [pisound], device 0: PS-0QEMU01 snd-soc-dummy-dai-0 [...]
 $ arecord -l           # same card, capture device
 $ amidi -l
 Dir Device    Name
@@ -282,30 +273,61 @@ pisound:   Hardware Version: 1.1
 pisound:   Id:               51454d55504953534f554e44
 ```
 
-(Not verified on the emulator yet; card numbering and the exact codec
-DAI name depend on the kernel and the other enabled audio devices.)  `/sys/kernel/pisound/{serial,id,fw_version,hw_version,led}`
-expose the same values; `pisound-btn` (from the `pisound` package) reacts
-to the emulated button.
+`/sys/kernel/pisound/{serial,id,version,hw_version}` expose the same
+values; `led` is write-only (`echo 5 > led` increments the device's
+`led-flashes` property).
+
+## Verification on Raspberry Pi OS (kernel 6.18.65+rpt-rpi-2712)
+
+Booted with the launcher's DTB (`dtoverlay=pisound` merged) and
+`-M raspi5b,stepping=d0,hat=pisound,audiodev=snd0,midi=midi
+-audiodev wav,id=snd0,path=out.wav`:
+
+* dmesg: `dw_axi_dmac_platform 1f00188000.dma: DesignWare AXI DMA
+  Controller, 8 channels`; `pisound: Detected Pisound card: ... Serial:
+  PS-0QEMU01, Firmware Version: 1.07, Hardware Version: 1.1`.
+* `aplay -l`/`arecord -l`: card 0 pisound as above; `amidi -l`:
+  `IO hw:0,0 pisound MIDI PS-0QEMU01`.
+* `aplay -D hw:0,0` of a 3 s 440/660 Hz S16 file (real 3.7 s): the wav
+  file holds 3 s of 439/659 Hz at the right level; 2 s files at 48 kHz S16,
+  96 kHz S32 and 192 kHz S16 (500/1000/2000 Hz) come out at the right
+  pitch; `speaker-test -c 2 -t sine` gives 1 kHz on L, then on R.
+* `arecord -D hw:0,0 -r 48000 -f S32_LE -d 2` (wav has no input, so the
+  I2S clock runs on a timer and records zeros): 2.09 s, 768044-byte file.
+* MIDI: `amidi -S '90 3C 7F 80 3C 00'` arrives on the chardev; bytes sent
+  into the chardev are printed by `amidi -d`.
+* Button: `qom-set ... button-click-ms` → `gpiomon gpiochip0 17` sees the
+  falling/rising edges (the `pisound-btn` daemon is not installed in the
+  image; it uses the same libgpiod edge events).
+* I2S0 producer: `dtoverlay=hifiberry-dac` → `card 0: sndrpihifiberry`,
+  `clk_i2s` = 6144000, the voice opens at 47999 Hz (integer PLL divider
+  rounding) and 96000 Hz, the tones come out at the right pitch.
+* Plain SPI (`dtparam=spi=on`, sst25vf016b on `rp1-spi0` cs 1): through
+  `/dev/spidev0.1` JEDEC `bf 25 41`, reads of 32/60/64/200/2044 bytes match
+  the image (the larger ones go through the DMAC), SPI_LOOP transfers of
+  3000 bytes loop back; `/dev/spidev0.0` (no device) reads zeros.
+* Ethernet (slirp ping), USB host controllers and boot to login unchanged.
 
 ## Known gaps
 
 * Only the first enabled I2S channel pair reaches the audio backend.
-* Producer (I2S0) frame rate needs `dw_i2s_set_sclk_freq()` from an RP1
-  clock model; without it the `sample-rate` property is used.
+* A backend without input (wav) records silence; the I2S clock then runs
+  on a 1 ms `QEMU_CLOCK_VIRTUAL` timer.  An output voice that runs dry is
+  padded with silence (`underrun-frames`), so the stream keeps time.
+* With the wav backend, 192 kHz playback finishes faster than real time
+  (2 s in about 1.7 s); 48 and 96 kHz are paced correctly.
+* The SPI chip-select mux samples the pin function only when the CS or pin
+  level changes.
 * COMP_PARAM values are derived, not captured from real RP1 hardware.
 * DMAC: reload / shadow-register multi-block types run as single blocks;
   LLI write-back layout (CTL with LLI_VALID cleared, STATUS at +0x30) is
   modelled after the databook; burst timing is not modelled (a burst
   moves as soon as the handshake is asserted); `dma_finish` / last-burst
   single requests are treated as normal requests.
-* SPI transfers complete instantly (no baud-rate timing); dual/quad
-  (enhanced SPI) modes and slave mode are not modelled; Microwire frame
-  format is not implemented.
 * QEMU's audio mixing engine was seen to alter one isolated sample per
   ~2048 frames in the `wav` backend output (the FIFO output of the device
   is exact); the qtest tolerates isolated glitches.
 * SPI4 and SPI7 are slave-only instances on RP1; `dw-apb-ssi` models the
   master configuration only.
-* The full-system path (Raspberry Pi OS + `dtoverlay=pisound` on
-  `-M raspi5b`) has not been run: it needs the RP1 endpoint, its GPIO and
-  clock models from the main tree.
+* `pisound-btn` itself was not run (not in the image); MIDI/LED/button were
+  checked with `amidi`, sysfs and `gpiomon`.
