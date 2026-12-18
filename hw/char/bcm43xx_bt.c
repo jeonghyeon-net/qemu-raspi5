@@ -29,6 +29,8 @@
  * QOM properties (e.g. "qom-set /chardevs/bcm43455-bt hid-type hello\n"):
  *   hid-type       text typed on the virtual keyboard (when connected)
  *   hid-connected  whether the keyboard's HIDP channels are open
+ *   spp-send       text sent from the keyboard's serial port (RFCOMM
+ *                  channel 1, which otherwise echoes what it receives)
  *   battery-level  the LE peripheral's Battery Level (notified if subscribed)
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
@@ -1440,6 +1442,13 @@ static void bt_prop_set_hid_type(Object *obj, const char *text, Error **errp)
     bt_virt_peer_hid_type(s->peers[PEER_KBD], text, errp);
 }
 
+static void bt_prop_set_spp_send(Object *obj, const char *text, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_virt_peer_spp_send(s->peers[PEER_KBD], text, errp);
+}
+
 static bool bt_prop_get_hid_connected(Object *obj, Error **errp)
 {
     BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
@@ -1514,6 +1523,10 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "hid-type",
         "Type this text on the virtual Bluetooth keyboard (US layout; "
         "\\n Enter, \\t Tab, \\b Backspace, \\e Escape)");
+    object_class_property_add_str(oc, "spp-send", bt_prop_get_hid_type,
+                                  bt_prop_set_spp_send);
+    object_class_property_set_description(oc, "spp-send",
+        "Send this text from the virtual device's serial port (RFCOMM)");
     object_class_property_add_bool(oc, "hid-connected",
                                    bt_prop_get_hid_connected, NULL);
     object_class_property_add(oc, "battery-level", "uint8", &uint8_type_info,

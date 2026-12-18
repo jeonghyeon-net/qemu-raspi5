@@ -75,6 +75,9 @@ void bt_virt_peer_le_encrypted(BTVirtPeer *p);
 bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp);
 bool bt_virt_peer_hid_connected(BTVirtPeer *p);
 
+/* Serial port (RFCOMM channel 1 of the keyboard): send @text to the host */
+bool bt_virt_peer_spp_send(BTVirtPeer *p, const char *text, Error **errp);
+
 /* LE peripheral: battery level (notifies the host if subscribed) */
 void bt_virt_peer_set_battery(BTVirtPeer *p, uint8_t level);
 uint8_t bt_virt_peer_get_battery(BTVirtPeer *p);

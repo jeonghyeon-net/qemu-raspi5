@@ -56,6 +56,10 @@
 #define PSM_SDP                 0x0001
 #define PSM_HID_CTRL            0x0011
 #define PSM_HID_INTR            0x0013
+#define PSM_RFCOMM              0x0003
+
+#define SPP_CHANNEL             1
+#define SPP_DLCI                (SPP_CHANNEL << 1)
 
 #define MAX_CHANS               8
 
@@ -89,7 +93,7 @@ typedef struct GattAttr {
 #define ATT_SERVER_MTU          247
 
 /* ---- SDP ---- */
-#define SDP_MAX_RECORDS         4
+#define SDP_MAX_RECORDS         5
 #define SDP_MAX_ATTRS           24
 
 typedef struct SdpAttr {
@@ -122,6 +126,14 @@ struct BTVirtPeer {
     L2CAPChan *hid_ctrl;
     L2CAPChan *hid_intr;
     bool initiator;             /* we paged the host: we open HIDP */
+    /* RFCOMM serial port (echo service) */
+    L2CAPChan *rfcomm;
+    bool rfc_mux_open;
+    bool rfc_dlc_open;
+    bool rfc_cfc;               /* credit based flow control */
+    uint16_t rfc_mtu;
+    int rfc_tx_credits;
+    GByteArray *rfc_txq;
     uint8_t hid_protocol;       /* 0 boot, 1 report */
     uint8_t hid_leds;
     GByteArray *hid_queue;      /* pending 8-byte keyboard reports */
@@ -611,6 +623,46 @@ static void sdp_build_keyboard(BTVirtPeer *p)
     sdp_attr_begin(&d);
     de_bool(&d, true);          /* HIDBootDevice */
     sdp_add_attr(r, 0x020e, &d);
+
+    /* Serial Port (RFCOMM channel 1) */
+    r = &p->sdp[p->nsdp];
+    r->handle = 0x00010000 + p->nsdp - 1;
+    p->nsdp++;
+    sdp_attr_begin(&d);
+    de_u32(&d, r->handle);
+    sdp_add_attr(r, 0x0000, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x1101);
+    de_end(&d);
+    sdp_add_attr(r, 0x0001, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0100);
+    de_end(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0003);
+    de_u8(&d, SPP_CHANNEL);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0004, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x1002);
+    de_end(&d);
+    sdp_add_attr(r, 0x0005, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x1101);
+    de_u16(&d, 0x0102);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0009, &d);
+    sdp_attr_begin(&d);
+    de_str(&d, "QEMU Serial Port");
+    sdp_add_attr(r, 0x0100, &d);
 
     /* Device ID */
     r = sdp_new_record(p, 0x1200, PSM_SDP, 0x0001, 0x0103);
@@ -1179,6 +1231,241 @@ bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp)
 }
 
 /* ------------------------------------------------------------------ */
+/* RFCOMM serial port: a loopback that echoes what the host sends     */
+
+#define RFCOMM_SABM             0x2f
+#define RFCOMM_UA               0x63
+#define RFCOMM_DM               0x0f
+#define RFCOMM_DISC             0x43
+#define RFCOMM_UIH              0xef
+#define RFCOMM_PF               0x10
+
+#define RFCOMM_MCC_PN           0x20
+#define RFCOMM_MCC_TEST         0x08
+#define RFCOMM_MCC_FCON         0x28
+#define RFCOMM_MCC_FCOFF        0x18
+#define RFCOMM_MCC_MSC          0x38
+#define RFCOMM_MCC_RPN          0x24
+#define RFCOMM_MCC_RLS          0x14
+#define RFCOMM_MCC_NSC          0x04
+
+#define RFCOMM_RX_CREDITS       7
+
+/* TS 07.10 FCS: reflected CRC-8 (x^8 + x^2 + x + 1), init 0xff */
+static uint8_t rfcomm_fcs(const uint8_t *d, int len)
+{
+    uint8_t crc = 0xff;
+    int i;
+
+    while (len--) {
+        crc ^= *d++;
+        for (i = 0; i < 8; i++) {
+            crc = crc & 1 ? (crc >> 1) ^ 0xe0 : crc >> 1;
+        }
+    }
+    return 0xff - crc;
+}
+
+/*
+ * Send one frame.  We are never the session initiator: commands and data
+ * carry C/R = 0, responses (UA, DM) C/R = 1.  @credits >= 0 adds a credit
+ * field (UIH with P/F set).
+ */
+static void rfcomm_send(BTVirtPeer *p, uint8_t dlci, uint8_t ctrl, bool cr,
+                        int credits, const uint8_t *data, size_t len)
+{
+    g_autofree uint8_t *f = g_malloc(len + 6);
+    size_t n = 0;
+
+    if (!p->rfcomm || !p->rfcomm->open) {
+        return;
+    }
+    f[n++] = (dlci << 2) | (cr << 1) | 1;
+    f[n++] = ctrl | (credits >= 0 ? RFCOMM_PF : 0);
+    if (len < 128) {
+        f[n++] = (len << 1) | 1;
+    } else {
+        f[n++] = len << 1;
+        f[n++] = len >> 7;
+    }
+    if (credits >= 0) {
+        f[n++] = credits;
+    }
+    memcpy(f + n, data, len);
+    n += len;
+    f[n++] = rfcomm_fcs(f, ctrl == RFCOMM_UIH ? 2 : 3);
+    peer_send(p, p->rfcomm->rcid, f, n);
+}
+
+static void rfcomm_mcc(BTVirtPeer *p, uint8_t type, bool cmd,
+                       const uint8_t *val, size_t len)
+{
+    uint8_t m[16];
+
+    m[0] = (type << 2) | (cmd << 1) | 1;
+    m[1] = (len << 1) | 1;
+    memcpy(&m[2], val, len);
+    rfcomm_send(p, 0, RFCOMM_UIH, false, -1, m, len + 2);
+}
+
+/* Send queued data as far as the host's credits allow */
+static void rfcomm_flush(BTVirtPeer *p)
+{
+    while (p->rfc_dlc_open && p->rfc_txq->len &&
+           (!p->rfc_cfc || p->rfc_tx_credits > 0)) {
+        size_t n = MIN(p->rfc_txq->len, p->rfc_mtu);
+
+        rfcomm_send(p, SPP_DLCI, RFCOMM_UIH, false, p->rfc_cfc ? 1 : -1,
+                    p->rfc_txq->data, n);
+        g_byte_array_remove_range(p->rfc_txq, 0, n);
+        p->rfc_tx_credits--;
+    }
+}
+
+static void rfcomm_reset(BTVirtPeer *p)
+{
+    p->rfc_mux_open = p->rfc_dlc_open = p->rfc_cfc = false;
+    p->rfc_mtu = 127;
+    p->rfc_tx_credits = 0;
+    g_byte_array_set_size(p->rfc_txq, 0);
+}
+
+static void rfcomm_mcc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    uint8_t type, mlen, r[8];
+    bool cmd;
+
+    if (len < 2) {
+        return;
+    }
+    type = d[0] >> 2;
+    cmd = d[0] & 2;
+    mlen = d[1] >> 1;
+    d += 2;
+    len -= 2;
+    if (mlen > len) {
+        return;
+    }
+    if (!cmd) {
+        return;                         /* responses to our MSC etc. */
+    }
+    switch (type) {
+    case RFCOMM_MCC_PN:
+        if (mlen < 8) {
+            return;
+        }
+        memcpy(r, d, 8);
+        if (d[0] == SPP_DLCI) {
+            p->rfc_cfc = (d[1] >> 4) == 0x0f;
+            r[1] = p->rfc_cfc ? 0xe0 : 0x00;
+            p->rfc_mtu = MIN(MAX(lduw_le_p(&d[4]), 23), 600);
+            stw_le_p(&r[4], p->rfc_mtu);
+            p->rfc_tx_credits = p->rfc_cfc ? d[7] & 7 : 0;
+            r[7] = p->rfc_cfc ? RFCOMM_RX_CREDITS : 0;
+        }
+        rfcomm_mcc(p, RFCOMM_MCC_PN, false, r, 8);
+        return;
+    case RFCOMM_MCC_MSC:
+    case RFCOMM_MCC_RPN:
+    case RFCOMM_MCC_RLS:
+    case RFCOMM_MCC_TEST:
+    case RFCOMM_MCC_FCON:
+    case RFCOMM_MCC_FCOFF:
+        rfcomm_mcc(p, type, false, d, MIN(mlen, 8));
+        return;
+    default:
+        r[0] = (type << 2) | 3;
+        rfcomm_mcc(p, RFCOMM_MCC_NSC, false, r, 1);
+        return;
+    }
+}
+
+static void rfcomm_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    uint8_t dlci, ctrl, msc[2];
+    size_t hl = 3, flen;
+    int credits = 0;
+
+    if (len < 4) {
+        return;
+    }
+    dlci = d[0] >> 2;
+    ctrl = d[1] & ~RFCOMM_PF;
+    flen = d[2] >> 1;
+    if (!(d[2] & 1)) {
+        flen |= d[3] << 7;
+        hl = 4;
+    }
+    if (ctrl == RFCOMM_UIH && (d[1] & RFCOMM_PF) && dlci) {
+        credits = d[hl];
+        hl++;
+    }
+    if (hl + flen + 1 > len) {
+        return;
+    }
+    d += hl;
+
+    switch (ctrl) {
+    case RFCOMM_SABM:
+        if (dlci == 0) {
+            p->rfc_mux_open = true;
+            rfcomm_send(p, 0, RFCOMM_UA | RFCOMM_PF, true, -1, NULL, 0);
+        } else if (dlci == SPP_DLCI && p->rfc_mux_open) {
+            p->rfc_dlc_open = true;
+            rfcomm_send(p, dlci, RFCOMM_UA | RFCOMM_PF, true, -1, NULL, 0);
+            msc[0] = (dlci << 2) | 3;   /* our modem status: RTC RTR DV */
+            msc[1] = 0x8d;
+            rfcomm_mcc(p, RFCOMM_MCC_MSC, true, msc, 2);
+            rfcomm_flush(p);
+        } else {
+            rfcomm_send(p, dlci, RFCOMM_DM | RFCOMM_PF, true, -1, NULL, 0);
+        }
+        return;
+    case RFCOMM_DISC:
+        rfcomm_send(p, dlci, RFCOMM_UA | RFCOMM_PF, true, -1, NULL, 0);
+        if (dlci == 0) {
+            rfcomm_reset(p);
+        } else if (dlci == SPP_DLCI) {
+            p->rfc_dlc_open = false;
+            g_byte_array_set_size(p->rfc_txq, 0);
+        }
+        return;
+    case RFCOMM_UIH:
+        if (dlci == 0) {
+            rfcomm_mcc_recv(p, d, flen);
+            return;
+        }
+        if (dlci != SPP_DLCI || !p->rfc_dlc_open) {
+            return;
+        }
+        p->rfc_tx_credits += credits;
+        if (flen) {
+            trace_bt_virt_peer_spp(flen);
+            g_byte_array_append(p->rfc_txq, d, flen);   /* echo */
+            if (p->rfc_cfc) {
+                /* the host used one of our credits: hand it back */
+                rfcomm_send(p, SPP_DLCI, RFCOMM_UIH, false, 1, NULL, 0);
+            }
+        }
+        rfcomm_flush(p);
+        return;
+    default:
+        return;
+    }
+}
+
+bool bt_virt_peer_spp_send(BTVirtPeer *p, const char *text, Error **errp)
+{
+    if (p->kind != BT_PEER_HID_KEYBOARD || !p->rfc_dlc_open) {
+        error_setg(errp, "virtual Bluetooth serial port is not connected");
+        return false;
+    }
+    g_byte_array_append(p->rfc_txq, (const uint8_t *)text, strlen(text));
+    rfcomm_flush(p);
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* L2CAP (BR/EDR dynamic channels)                                    */
 
 static L2CAPChan *chan_by_lcid(BTVirtPeer *p, uint16_t lcid)
@@ -1255,6 +1542,9 @@ static void chan_opened(BTVirtPeer *p, L2CAPChan *c)
         }
     } else if (c->psm == PSM_HID_INTR) {
         p->hid_intr = c;
+    } else if (c->psm == PSM_RFCOMM) {
+        p->rfcomm = c;
+        rfcomm_reset(p);
     }
     if (hid_ready(p) && p->hid_queue->len) {
         /* give the host a moment to create its input device */
@@ -1270,6 +1560,10 @@ static void chan_close(BTVirtPeer *p, L2CAPChan *c)
     }
     if (p->hid_intr == c) {
         p->hid_intr = NULL;
+    }
+    if (p->rfcomm == c) {
+        p->rfcomm = NULL;
+        rfcomm_reset(p);
     }
     memset(c, 0, sizeof(*c));
 }
@@ -1303,7 +1597,8 @@ static void l2cap_sig_cmd(BTVirtPeer *p, uint8_t code, uint8_t ident,
         psm = lduw_le_p(d);
         scid = lduw_le_p(d + 2);
         c = NULL;
-        if (psm == PSM_SDP || psm == PSM_HID_CTRL || psm == PSM_HID_INTR) {
+        if (psm == PSM_SDP || psm == PSM_HID_CTRL || psm == PSM_HID_INTR ||
+            (psm == PSM_RFCOMM && !p->rfcomm)) {
             c = chan_alloc(p, psm, scid);
             if (!c) {
                 result = 0x0004;        /* no resources */
@@ -2165,6 +2460,9 @@ void bt_virt_peer_recv(BTVirtPeer *p, uint16_t cid, const uint8_t *d,
     case PSM_HID_INTR:
         hid_intr_recv(p, d, len);
         break;
+    case PSM_RFCOMM:
+        rfcomm_recv(p, d, len);
+        break;
     }
 }
 
@@ -2180,6 +2478,7 @@ BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
     memcpy(p->addr, addr, 6);
     pstrcpy(p->name, sizeof(p->name), name);
     p->hid_queue = g_byte_array_new();
+    p->rfc_txq = g_byte_array_new();
     p->hid_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, hid_timer_cb, p);
     p->battery = 87;
     p->att_mtu = 23;
@@ -2205,5 +2504,6 @@ void bt_virt_peer_free(BTVirtPeer *p)
     }
     timer_free(p->hid_timer);
     g_byte_array_free(p->hid_queue, true);
+    g_byte_array_free(p->rfc_txq, true);
     g_free(p);
 }
