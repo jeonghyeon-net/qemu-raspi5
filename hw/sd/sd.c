@@ -241,6 +241,21 @@ static bool sd_get_cmd_line(SDState *sd)
     return sd->cmd_line;
 }
 
+/*
+ * UHS-I signal voltage switch: after CMD11 the card drives CMD and DAT[3:0]
+ * low until the host has switched to 1.8 V.  Going back to 3.3 V (the host
+ * does so before it initialises a card) leaves 1.8 V signalling.
+ */
+static void sd_set_signal_1v8(SDState *sd, bool on)
+{
+    sd->signal_1v8 = on;
+    if (sd->voltage_switching) {
+        sd->voltage_switching = false;
+        sd->dat_lines = 0xf;
+        sd->cmd_line = true;
+    }
+}
+
 static void sd_set_voltage(SDState *sd, uint16_t millivolts)
 {
     trace_sdcard_set_voltage(millivolts);
@@ -248,7 +263,16 @@ static void sd_set_voltage(SDState *sd, uint16_t millivolts)
     switch (millivolts) {
     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
+        if (sd->uhs_mode >= UHS_I) {
+            sd_set_signal_1v8(sd, false);
+        }
         break;
+    case 1700 ... 1950: /* SD_VOLTAGE_1_8V */
+        if (sd->uhs_mode >= UHS_I) {
+            sd_set_signal_1v8(sd, true);
+            break;
+        }
+        /* fall through */
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "SD card voltage not supported: %.3fV",
                       millivolts / 1000.f);
@@ -866,6 +890,8 @@ static void sd_reset(DeviceState *dev)
     sd->expecting_acmd = false;
     sd->dat_lines = 0xf;
     sd->cmd_line = true;
+    sd->signal_1v8 = false;
+    sd->voltage_switching = false;
     sd->multi_blk_cnt = 0;
 }
 
@@ -971,6 +997,27 @@ static const VMStateDescription emmc_extcsd_vmstate = {
     },
 };
 
+static bool sd_uhs_vmstate_needed(void *opaque)
+{
+    SDState *sd = opaque;
+
+    return sd->uhs_mode >= UHS_I;
+}
+
+static const VMStateDescription sd_uhs_vmstate = {
+    .name = "sd-card/uhs-state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sd_uhs_vmstate_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(signal_1v8, SDState),
+        VMSTATE_BOOL(voltage_switching, SDState),
+        VMSTATE_UINT8(dat_lines, SDState),
+        VMSTATE_BOOL(cmd_line, SDState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static int sd_vmstate_pre_load(void *opaque)
 {
     SDState *sd = opaque;
@@ -1036,6 +1083,7 @@ static const VMStateDescription sd_vmstate = {
         &sd_ocr_vmstate,
         &emmc_extcsd_vmstate,
         &emmc_rpmb_vmstate,
+        &sd_uhs_vmstate,
         NULL
     },
 };
@@ -1393,9 +1441,19 @@ static void sd_function_switch(SDState *sd, uint32_t arg)
     sd->data[12] = 0x80;    /* Supported group 1 functions */
     sd->data[13] = 0x03;
 
+    if (sd->uhs_mode >= UHS_I && sd->signal_1v8) {
+        /* SDR12, SDR25, SDR50, SDR104 and DDR50 at 1.8 V */
+        sd->data[13] = 0x1f;
+    }
+
     memset(&sd->data[14], 0, 3);
     for (i = 0; i < 6; i ++) {
         new_func = (arg >> (i * 4)) & 0x0f;
+        /* a UHS-I card refuses the functions it doesn't support */
+        if (sd->uhs_mode >= UHS_I && new_func != 0x0f &&
+            !(lduw_be_p(&sd->data[12 - 2 * i]) & (1 << new_func))) {
+            new_func = 0x0f;
+        }
         if (mode && new_func != 0x0f)
             sd->function_group[i] = new_func;
         sd->data[16 - (i >> 1)] |= new_func << ((i % 2) * 4);
@@ -1918,6 +1976,22 @@ static sd_rsp_type_t sd_cmd_READ_SINGLE_BLOCK(SDState *sd, SDRequest req)
     return sd_cmd_to_sendingdata(sd, req, addr, NULL, blk_len);
 }
 
+/* CMD11 */
+static sd_rsp_type_t sd_cmd_VOLTAGE_SWITCH(SDState *sd, SDRequest req)
+{
+    if (sd->uhs_mode < UHS_I) {
+        return sd_cmd_optional(sd, req);
+    }
+    if (sd->state != sd_ready_state) {
+        return sd_invalid_state_for_cmd(sd, req);
+    }
+
+    sd->voltage_switching = true;
+    sd->dat_lines = 0;
+    sd->cmd_line = false;
+    return sd_r1;
+}
+
 /* CMD19 */
 static sd_rsp_type_t sd_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
 {
@@ -2231,6 +2305,12 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
         sd->state = sd_ready_state;
         return sd_r1;
     } else {
+        if (sd->uhs_mode >= UHS_I) {
+            /* switch to 1.8 V if the host asks to and we're not there yet */
+            sd->ocr = FIELD_DP32(sd->ocr, OCR, ACCEPT_SWITCH_1V8,
+                                 FIELD_EX32(req.arg, OCR, ACCEPT_SWITCH_1V8) &&
+                                 !sd->signal_1v8);
+        }
         if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {
             /*
              * We accept any voltage.  10000 V is nothing.
@@ -2905,7 +2985,7 @@ static const SDProto sd_proto_sd = {
         [8]  = {0,  sd_bcr,  "SEND_IF_COND", sd_cmd_SEND_IF_COND},
         [9]  = {0,  sd_ac,   "SEND_CSD", sd_cmd_SEND_CSD},
         [10] = {0,  sd_ac,   "SEND_CID", sd_cmd_SEND_CID},
-        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_optional},
+        [11] = {0,  sd_ac,   "VOLTAGE_SWITCH", sd_cmd_VOLTAGE_SWITCH},
         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
         [15] = {0,  sd_ac,   "GO_INACTIVE_STATE", sd_cmd_GO_INACTIVE_STATE},
@@ -3050,6 +3130,11 @@ static void sd_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "Invalid SD card Spec version: %u", sd->spec_version);
         return;
     }
+    if (sd->uhs_mode > UHS_I ||
+        (sd->uhs_mode && sd->spec_version < SD_PHY_SPECv3_01_VERS)) {
+        error_setg(errp, "UHS-I is the only UHS mode, and needs spec v3.01");
+        return;
+    }
 
     if (sd->blk) {
         if (!blk_supports_write_perm(sd->blk)) {
@@ -3150,6 +3235,8 @@ static const Property sdmmc_common_properties[] = {
 static const Property sd_properties[] = {
     DEFINE_PROP_UINT8("spec_version", SDState,
                       spec_version, SD_PHY_SPECv3_01_VERS),
+    /* UHS-I: 1.8 V signalling (CMD11) and the SDR50/SDR104/DDR50 modes */
+    DEFINE_PROP_UINT8("uhs", SDState, uhs_mode, UHS_NOT_SUPPORTED),
 };
 
 static const Property emmc_properties[] = {

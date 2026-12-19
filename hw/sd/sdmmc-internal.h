@@ -63,6 +63,7 @@ struct SDState {
     /* Static properties */
 
     uint8_t spec_version;
+    uint8_t uhs_mode;           /* sd_uhs_mode_t */
     uint64_t boot_part_size;
     uint64_t rpmb_part_size;
     BlockBackend *blk;
@@ -106,6 +107,8 @@ struct SDState {
     QEMUTimer *ocr_power_timer;
     uint8_t dat_lines;
     bool cmd_line;
+    bool signal_1v8;            /* UHS-I: signalling at 1.8 V */
+    bool voltage_switching;     /* UHS-I: CMD11 done, waiting for 1.8 V */
     char *preset_auth_key;
 };
 
