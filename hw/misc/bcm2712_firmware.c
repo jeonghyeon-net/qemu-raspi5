@@ -1366,34 +1366,51 @@ static int32_t gencmd_read_ring_osc(BCM2712FirmwareState *s, GString *out,
 }
 
 /*
- * LPDDR4X mode registers.  No Pi 5 capture is known: the one consumer
- * (SkatterBencher's rpi5-telemetry) takes the 6th ':' field, a space and
- * the value.  MR4 3 = 1x refresh (normal temperature), MR5 0xff = Micron,
- * MR8 = density per x16 channel.
+ * "readmr [MR [DEVICE [CHANNEL]]]": an LPDDR4X mode register, MR4 by
+ * default.  A Pi 5 answers only MR4-8 ("Bad address: N" for others) and
+ * echoes device and channel without checking them; as read on the
+ * reference board (8 GB):
+ *  - MR4 2: refresh rate field (OP[2:0]) at its ~50 'C;
+ *  - MR5 255 (0xff): manufacturer ID, Micron;
+ *  - MR6 7, MR7 0: revision IDs;
+ *  - MR8 24: x16 channels (OP[7:6] 0), S16 (OP[1:0] 0), density OP[5:2]
+ *    6, 32 Gb a die (JESD209-4: 0 4 Gb, 2 8 Gb, 4 16 Gb, 6 32 Gb): two
+ *    ranks of it make 8 GB.  Other sizes are assumed two ranks too; 16 GB
+ *    would need a code JESD209-4 does not have, 32 Gb is kept.
  */
 static int32_t gencmd_readmr(BCM2712FirmwareState *s, GString *out,
                              int argc, char **argv)
 {
-    uint32_t mr, val = 0, gbit;
+    int32_t mr = argc > 1 ? bcm2712_fw_atoi(argv[1]) : 4;
+    int32_t dev = argc > 2 ? bcm2712_fw_atoi(argv[2]) : 0;
+    int32_t ch = argc > 3 ? bcm2712_fw_atoi(argv[3]) : 0;
+    uint32_t val, gbit = bcm2712_fw_total_mem_mb(s) * 8 / 1024 / 2;
 
-    if (argc < 2 || !bcm2712_fw_parse_u32(argv[1], &mr, 255)) {
+    if (argc > 4) {
         return bcm2712_fw_bad_args(out);
     }
-    /* one 32-bit package: two x16 channels */
-    gbit = bcm2712_fw_total_mem_mb(s) * 8 / 1024 / 2;
     switch (mr) {
     case 4:
-        val = 3;
+        val = 2;
         break;
     case 5:
         val = 0xff;
         break;
+    case 6:
+        val = 7;
+        break;
+    case 7:
+        val = 0;
+        break;
     case 8:
         val = (gbit <= 4 ? 0 : gbit <= 8 ? 2 : gbit <= 16 ? 4 : 6) << 2;
         break;
+    default:
+        g_string_append_printf(out, "Bad address: %d", mr);
+        return 0;
     }
-    g_string_append_printf(out, "MR%u: ch0: rank0: byte0: value: %u",
-                           mr, val);
+    g_string_append_printf(out, "SD: MR addr: %d device: %d channel: %d "
+                           "data: %u", mr, dev, ch, val);
     return 0;
 }
 
