@@ -541,7 +541,7 @@ static void raspi5_fw_vclog(Raspi5FwBootState *b)
     GDateTime *dt = g_date_time_new_from_unix_utc(fw->bootloader_timestamp);
     uint16_t seq = 0;
     uint32_t us = 5421489;              /* the log restarts at ~5.4 s */
-    uint32_t rev = fi->board_rev, temp = 45523;
+    uint32_t rev = fi->board_rev;
     uint32_t vpred = 8701;              /* as "vcgencmd get_config vpred" */
     MachineState *ms = MACHINE(qdev_get_machine());
     uint32_t dtb_size = ms->fdt ? fdt_totalsize(ms->fdt) : 0, os_ms;
@@ -600,9 +600,10 @@ static void raspi5_fw_vclog(Raspi5FwBootState *b)
     LOG(12, "dt-match: compatible: brcm,bcm2712 match: brcm,bcm2712");
     LOG(43, "*** Restart logging");
     LOG(6804, "board: boardrev %06x otp %06x", rev, rev);
-    LOG(13640, "Initial voltage 800000 temp %u", temp);
-    LOG(200347, "avs_2712: AVS pred %u %u temp %u", vpred, vpred * 100,
-        temp + 550);
+    LOG(13640, "Initial voltage 800000 temp %d",
+        bcm2712_firmware_boot_temp(fw, false));
+    LOG(200347, "avs_2712: AVS pred %u %u temp %d", vpred, vpred * 100,
+        bcm2712_firmware_boot_temp(fw, true));
     LOG(3610, "vpred %u mV +0", vpred / 10);
     LOG(4197, "over-voltage idle: 0 avs: %u delta: 0 (0x00000000)",
         vpred * 100 - 760000);

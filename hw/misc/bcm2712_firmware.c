@@ -350,9 +350,45 @@ static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
     return MIN(rate + rate / 85000, UINT32_MAX);
 }
 
+/*
+ * The firmware converts the AVS monitor's ADC code with a calibration of
+ * its own, not the DT "coefficients" Linux uses (-550, 450000): every
+ * avs_temp of the 36 public Pi 5 get_config dumps (20793 ... 59262) is
+ * round(450002.87 - 549.56457 * code), and a Pi 5 prints temp=51.0'C
+ * while Linux reads 50700 (code 726), 50.5'C for 50150 (727).
+ */
+static int32_t bcm2712_fw_temp_of_code(int64_t code)
+{
+    return (45000287000LL - 54956457LL * code + 50000) / 100000;
+}
+
+static int64_t bcm2712_fw_temp_code(BCM2712FirmwareState *s)
+{
+    Bcm2838ThermalState *t = s->thermal;
+
+    if (!t || !t->slope) {
+        return 736;             /* 45.2 'C to Linux */
+    }
+    return (bcm2838_thermal_get_temperature(t) - t->offset) / t->slope;
+}
+
 static int32_t bcm2712_fw_temperature(BCM2712FirmwareState *s)
 {
-    return s->thermal ? bcm2838_thermal_get_temperature(s->thermal) : 45000;
+    return bcm2712_fw_temp_of_code(bcm2712_fw_temp_code(s));
+}
+
+/*
+ * The boot's temperatures, taken once per boot: the firmware logs
+ * "Initial voltage 800000 temp T" and 200 ms later, for the AVS
+ * prediction, "AVS pred ... temp A" with A, avs_temp, a code warmer
+ * (45523 then 46073 on a Pi 5 rev 1.1).
+ */
+int32_t bcm2712_firmware_boot_temp(BCM2712FirmwareState *s, bool avs)
+{
+    if (!s->boot_temp_code) {
+        s->boot_temp_code = bcm2712_fw_temp_code(s);
+    }
+    return bcm2712_fw_temp_of_code(s->boot_temp_code - avs);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -771,7 +807,7 @@ static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
         { "arm_peri_high", 1 },
         { "audio_pwm_mode", 2 },
         /* the AVS monitor's temperature reading at boot */
-        { "avs_temp", bcm2712_fw_temperature(s) },
+        { "avs_temp", bcm2712_firmware_boot_temp(s, true) },
         { "core_freq", bcm2712_fw_clocks[CLK_CORE].max / MHZ(1) },
         { "core_freq_min", bcm2712_fw_clocks[CLK_CORE].min / MHZ(1) },
         { "disable_commandline_tags", 2 },
@@ -1971,6 +2007,7 @@ static void bcm2712_fw_reset_hold(Object *obj, ResetType type)
     s->boot_flags = s->reboot_flags;
     s->reboot_flags = 0;
     s->boot_count = (s->boot_count + 1) & 0xff;
+    s->boot_temp_code = 0;
     memset(s->gpio_state, 0, sizeof(s->gpio_state));
     memset(s->gpio_config, 0, sizeof(s->gpio_config));
 }
@@ -1988,7 +2025,7 @@ static int bcm2712_fw_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_bcm2712_fw = {
     .name = TYPE_BCM2712_FIRMWARE,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = bcm2712_fw_post_load,
     .fields = (const VMStateField[]) {
@@ -2024,6 +2061,7 @@ static const VMStateDescription vmstate_bcm2712_fw = {
                                BCM2712_FW_PMIC_REGS, 2),
         VMSTATE_UINT8_ARRAY_V(pmic_val, BCM2712FirmwareState,
                               BCM2712_FW_PMIC_REGS, 2),
+        VMSTATE_UINT32_V(boot_temp_code, BCM2712FirmwareState, 3),
         VMSTATE_END_OF_LIST()
     }
 };

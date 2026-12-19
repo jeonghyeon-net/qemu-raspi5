@@ -102,6 +102,9 @@ struct BCM2712FirmwareState {
     uint16_t pmic_addr[BCM2712_FW_PMIC_REGS];
     uint8_t pmic_val[BCM2712_FW_PMIC_REGS];
 
+    /* AVS monitor code at boot, 0 until read (bcm2712_firmware_boot_temp) */
+    uint32_t boot_temp_code;
+
     /* OTP */
     uint32_t otp[BCM2712_OTP_ROWS];
     uint32_t otp_mac[BCM2712_OTP_MAC_ROWS];
@@ -121,6 +124,12 @@ const char *bcm2712_firmware_bootloader_config(BCM2712FirmwareState *s);
 /* The QR code in OTP, as the firmware exports it in /chosen/rpi-duid */
 void bcm2712_firmware_duid(BCM2712FirmwareState *s,
                            char buf[BCM2712_DUID_MAX]);
+
+/*
+ * The temperature (millidegrees) the firmware took at boot: the first
+ * reading, or with @avs the AVS prediction's (get_config avs_temp)
+ */
+int32_t bcm2712_firmware_boot_temp(BCM2712FirmwareState *s, bool avs);
 
 /* Tryboot flag of the boot in progress (for /chosen/bootloader/tryboot) */
 uint32_t bcm2712_firmware_boot_flags(BCM2712FirmwareState *s);
