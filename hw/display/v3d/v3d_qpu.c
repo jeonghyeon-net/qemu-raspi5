@@ -690,7 +690,7 @@ static uint16_t xlane_active(V3DQPU *q, uint16_t cond)
 
 static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
                    const uint32_t *a, const uint32_t *b, uint16_t cond,
-                   AluOut *o)
+                   AluOut *restrict o)
 {
     enum v3d_qpu_add_op op = in->alu.add.op;
 
@@ -1153,7 +1153,7 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
 }
 
 static void do_mul(V3DQPU *q, const struct v3d_qpu_instr *in,
-                   const uint32_t *a, const uint32_t *b, AluOut *o)
+                   const uint32_t *a, const uint32_t *b, AluOut *restrict o)
 {
     enum v3d_qpu_mul_op op = in->alu.mul.op;
 
@@ -1632,18 +1632,20 @@ static bool qpu_step(V3DQPU *q)
 
     {
         const struct v3d_qpu_sig *sig = &in->sig;
-        uint32_t a0b[V3D_LANES], b0b[V3D_LANES];
-        uint32_t a1b[V3D_LANES], b1b[V3D_LANES];
-        const uint32_t *a0 = a0b, *b0 = b0b, *a1 = a1b, *b1 = b1b;
+        /* operands an operation does not have read as zero */
+        static const uint32_t none[V3D_LANES];
+        QEMU_UNINITIALIZED uint32_t a0b[V3D_LANES], b0b[V3D_LANES];
+        QEMU_UNINITIALIZED uint32_t a1b[V3D_LANES], b1b[V3D_LANES];
+        const uint32_t *a0 = none, *b0 = none, *a1 = none, *b1 = none;
         AluOut ao, mo;
         uint16_t acond = cond_mask(q, in->flags.ac);
         uint16_t mcond = cond_mask(q, in->flags.mc);
         int an = di->an;
         int mn = di->mn;
-        uint32_t sigval[V3D_LANES], rf0val[V3D_LANES];
+        QEMU_UNINITIALIZED uint32_t sigval[V3D_LANES], rf0val[V3D_LANES];
         bool sig_write = false;
         bool sig_rf0 = false;
-        uint32_t vary_c[V3D_LANES];
+        QEMU_UNINITIALIZED uint32_t vary_c[V3D_LANES];
         bool have_vary = false;
 
         /* sources */
