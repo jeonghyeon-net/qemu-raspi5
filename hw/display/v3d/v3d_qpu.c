@@ -112,13 +112,49 @@ typedef struct DecodedInst {
     uint64_t raw;
     bool valid;
     bool ok;
+    /* precomputed from in */
+    uint8_t an, mn;             /* sources of the add and mul ops */
+    bool add_dst, mul_dst;      /* the ops write their destination */
+    bool imm[4];                /* add a, add b, mul a, mul b */
+    uint32_t immv[4];           /* small immediate, unpacked */
     struct v3d_qpu_instr in;
 } DecodedInst;
 
 /* per thread: the units run shaders concurrently */
 static __thread DecodedInst *dcache;
 
-static const struct v3d_qpu_instr *qpu_decode(uint64_t raw)
+static uint32_t unpack_in(uint32_t v, enum v3d_qpu_input_unpack u);
+static uint32_t small_imm(uint8_t idx);
+
+static void qpu_predecode(DecodedInst *d)
+{
+    const struct v3d_qpu_instr *in = &d->in;
+
+    d->an = d->mn = 0;
+    d->add_dst = d->mul_dst = false;
+    memset(d->imm, 0, sizeof(d->imm));
+    if (in->type != V3D_QPU_INSTR_TYPE_ALU) {
+        return;
+    }
+    d->an = v3d_qpu_add_op_num_src(in->alu.add.op);
+    d->mn = v3d_qpu_mul_op_num_src(in->alu.mul.op);
+    d->add_dst = v3d_qpu_add_op_has_dst(in->alu.add.op);
+    d->mul_dst = v3d_qpu_mul_op_has_dst(in->alu.mul.op);
+    d->imm[0] = in->sig.small_imm_a;
+    d->imm[1] = in->sig.small_imm_b;
+    d->imm[2] = in->sig.small_imm_c;
+    d->imm[3] = in->sig.small_imm_d;
+    d->immv[0] = unpack_in(small_imm(in->alu.add.a.raddr),
+                           in->alu.add.a.unpack);
+    d->immv[1] = unpack_in(small_imm(in->alu.add.b.raddr),
+                           in->alu.add.b.unpack);
+    d->immv[2] = unpack_in(small_imm(in->alu.mul.a.raddr),
+                           in->alu.mul.a.unpack);
+    d->immv[3] = unpack_in(small_imm(in->alu.mul.b.raddr),
+                           in->alu.mul.b.unpack);
+}
+
+static const DecodedInst *qpu_decode(uint64_t raw)
 {
     uint32_t h = (uint32_t)(raw ^ (raw >> 29) ^ (raw >> 47)) * 0x9e3779b1u;
     DecodedInst *d;
@@ -132,8 +168,11 @@ static const struct v3d_qpu_instr *qpu_decode(uint64_t raw)
         d->valid = true;
         memset(&d->in, 0, sizeof(d->in));
         d->ok = v3d_qpu_instr_unpack(&v3d71_devinfo, raw, &d->in);
+        if (d->ok) {
+            qpu_predecode(d);
+        }
     }
-    return d->ok ? &d->in : NULL;
+    return d->ok ? d : NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -142,8 +181,15 @@ void v3d_qpu_init(V3DQPU *q, BCM2712V3DState *s, V3DMem *mem,
                   enum V3DStage stage, uint32_t pc, uint32_t unif,
                   bool single_seg)
 {
+    uint64_t dirty = q->rf_dirty | 0xe;     /* rf1-3: payload */
+
     memset(q, 0, offsetof(V3DQPU, rf));
-    memset(q->rf, 0, sizeof(q->rf));
+    while (dirty) {
+        int r = ctz64(dirty);
+        memset(q->rf[r], 0, sizeof(q->rf[r]));
+        dirty &= dirty - 1;
+    }
+    q->rf_dirty = 0;
     q->fa = q->fb = 0;
     memset(q->msf, 0, sizeof(q->msf));
     q->valid = 0xffff;
@@ -170,6 +216,7 @@ void v3d_qpu_init(V3DQPU *q, BCM2712V3DState *s, V3DMem *mem,
     memset(&q->tmu, 0, sizeof(q->tmu));
     q->tmu_head = q->tmu_count = 0;
     q->icount = 0;
+    q->code_page = q->unif_page = UINT32_MAX;
     q->s = s;
     q->mem = mem;
     q->stage = stage;
@@ -177,7 +224,14 @@ void v3d_qpu_init(V3DQPU *q, BCM2712V3DState *s, V3DMem *mem,
 
 static inline uint32_t unif_next(V3DQPU *q)
 {
-    uint32_t v = v3d_ld32(q->mem, q->unif);
+    uint32_t va = q->unif & ~3u;
+    uint32_t v;
+
+    if (q->unif_page != va >> 12) {
+        q->unif_page = va >> 12;
+        q->unif_host = v3d_mem_page(q->mem, va & ~0xfffu, false);
+    }
+    v = ldl_le_p(q->unif_host + (va & 0xfff));
     q->unif += 4;
     return v;
 }
@@ -469,21 +523,29 @@ static uint32_t small_imm(uint8_t idx)
     return v;
 }
 
-static void read_src(V3DQPU *q, uint8_t raddr, bool is_imm,
-                     enum v3d_qpu_input_unpack u, uint32_t *out)
+/*
+ * The lanes of a source operand: the register itself when it is read as
+ * is (registers are only written once the instruction's ALU ops are
+ * done), else buf filled with the unpacked values.
+ */
+static inline const uint32_t *read_src(V3DQPU *q, uint8_t raddr, bool is_imm,
+                                       uint32_t immv,
+                                       enum v3d_qpu_input_unpack u,
+                                       uint32_t *buf)
 {
     if (is_imm) {
-        uint32_t v = unpack_in(small_imm(raddr), u);
         for (int l = 0; l < V3D_LANES; l++) {
-            out[l] = v;
+            buf[l] = immv;
         }
-    } else if (u == V3D_QPU_UNPACK_NONE) {
-        memcpy(out, q->rf[raddr & 63], sizeof(uint32_t) * V3D_LANES);
-    } else {
-        for (int l = 0; l < V3D_LANES; l++) {
-            out[l] = unpack_in(q->rf[raddr & 63][l], u);
-        }
+        return buf;
     }
+    if (u == V3D_QPU_UNPACK_NONE) {
+        return q->rf[raddr & 63];
+    }
+    for (int l = 0; l < V3D_LANES; l++) {
+        buf[l] = unpack_in(q->rf[raddr & 63][l], u);
+    }
+    return buf;
 }
 
 static inline uint32_t vf16_op(uint32_t a, uint32_t b,
@@ -1215,26 +1277,23 @@ static void do_mul(V3DQPU *q, const struct v3d_qpu_instr *in,
 /* Flag computation */
 static void flags_of(const AluOut *o, uint16_t *z, uint16_t *n, uint16_t *c)
 {
-    *z = *n = 0;
+    uint16_t zz = 0, nn = 0;
+
     *c = o->carry;
-    LANES {
-        if (o->ftype == FL_FLOAT) {
+    if (o->ftype == FL_FLOAT) {
+        LANES {
             float f = v3d_uif(o->v[l]);
-            if (f == 0.0f) {
-                *z |= 1u << l;
-            }
-            if (f < 0.0f) {
-                *n |= 1u << l;
-            }
-        } else {
-            if (o->v[l] == 0) {
-                *z |= 1u << l;
-            }
-            if (o->v[l] & 0x80000000u) {
-                *n |= 1u << l;
-            }
+            zz |= (f == 0.0f) << l;
+            nn |= (f < 0.0f) << l;
+        }
+    } else {
+        LANES {
+            zz |= (o->v[l] == 0) << l;
+            nn |= (o->v[l] >> 31) << l;
         }
     }
+    *z = zz;
+    *n = nn;
 }
 
 static void apply_flags(V3DQPU *q, const AluOut *o, enum v3d_qpu_pf pf,
@@ -1434,6 +1493,7 @@ static void write_dst(V3DQPU *q, InstCtx *ctx, uint8_t waddr, bool magic,
         return;
     }
     uint32_t *r = q->rf[waddr & 63];
+    q->rf_dirty |= 1ull << (waddr & 63);
     if (cond == 0xffff && pack == V3D_QPU_PACK_NONE) {
         memcpy(r, v, sizeof(uint32_t) * V3D_LANES);
         return;
@@ -1498,12 +1558,23 @@ static void qpu_trace(V3DQPU *q, uint32_t pc, uint64_t raw)
 static bool qpu_step(V3DQPU *q)
 {
     uint32_t pc = q->pc;
-    uint8_t *p = v3d_mem_page(q->mem, pc, false);
-    uint64_t raw = ldq_le_p(p);
-    const struct v3d_qpu_instr *in = qpu_decode(raw);
+    uint64_t raw;
+    const DecodedInst *di;
+    const struct v3d_qpu_instr *in;
     InstCtx ctx = { 0 };
     bool rf0_was_pending = q->rf0_pending;
 
+    if (q->code_page != pc >> 12) {
+        q->code_page = pc >> 12;
+        q->code_host = v3d_mem_page(q->mem, pc & ~0xfffu, false);
+    }
+    if ((pc & 0xfff) <= 0xff8) {
+        raw = ldq_le_p(q->code_host + (pc & 0xfff));
+    } else {
+        raw = ldq_le_p(v3d_mem_page(q->mem, pc, false));
+    }
+    di = qpu_decode(raw);
+    in = di ? &di->in : NULL;
     if (!in) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "v3d: undecodable QPU instruction %016" PRIx64
@@ -1561,13 +1632,14 @@ static bool qpu_step(V3DQPU *q)
 
     {
         const struct v3d_qpu_sig *sig = &in->sig;
-        uint32_t a0[V3D_LANES], b0[V3D_LANES];
-        uint32_t a1[V3D_LANES], b1[V3D_LANES];
+        uint32_t a0b[V3D_LANES], b0b[V3D_LANES];
+        uint32_t a1b[V3D_LANES], b1b[V3D_LANES];
+        const uint32_t *a0 = a0b, *b0 = b0b, *a1 = a1b, *b1 = b1b;
         AluOut ao, mo;
         uint16_t acond = cond_mask(q, in->flags.ac);
         uint16_t mcond = cond_mask(q, in->flags.mc);
-        int an = v3d_qpu_add_op_num_src(in->alu.add.op);
-        int mn = v3d_qpu_mul_op_num_src(in->alu.mul.op);
+        int an = di->an;
+        int mn = di->mn;
         uint32_t sigval[V3D_LANES], rf0val[V3D_LANES];
         bool sig_write = false;
         bool sig_rf0 = false;
@@ -1576,20 +1648,20 @@ static bool qpu_step(V3DQPU *q)
 
         /* sources */
         if (an > 0) {
-            read_src(q, in->alu.add.a.raddr, sig->small_imm_a,
-                     in->alu.add.a.unpack, a0);
+            a0 = read_src(q, in->alu.add.a.raddr, di->imm[0], di->immv[0],
+                          in->alu.add.a.unpack, a0b);
         }
         if (an > 1) {
-            read_src(q, in->alu.add.b.raddr, sig->small_imm_b,
-                     in->alu.add.b.unpack, b0);
+            b0 = read_src(q, in->alu.add.b.raddr, di->imm[1], di->immv[1],
+                          in->alu.add.b.unpack, b0b);
         }
         if (mn > 0) {
-            read_src(q, in->alu.mul.a.raddr, sig->small_imm_c,
-                     in->alu.mul.a.unpack, a1);
+            a1 = read_src(q, in->alu.mul.a.raddr, di->imm[2], di->immv[2],
+                          in->alu.mul.a.unpack, a1b);
         }
         if (mn > 1) {
-            read_src(q, in->alu.mul.b.raddr, sig->small_imm_d,
-                     in->alu.mul.b.unpack, b1);
+            b1 = read_src(q, in->alu.mul.b.raddr, di->imm[3], di->immv[3],
+                          in->alu.mul.b.unpack, b1b);
         }
 
         /*
@@ -1670,22 +1742,24 @@ static bool qpu_step(V3DQPU *q)
         }
 
         /* write back */
-        if (ao.has_dst && v3d_qpu_add_op_has_dst(in->alu.add.op)) {
+        if (ao.has_dst && di->add_dst) {
             write_dst(q, &ctx, in->alu.add.waddr, in->alu.add.magic_write,
                       in->alu.add.output_pack, ao.v, acond);
         }
-        if (mo.has_dst && v3d_qpu_mul_op_has_dst(in->alu.mul.op)) {
+        if (mo.has_dst && di->mul_dst) {
             write_dst(q, &ctx, in->alu.mul.waddr, in->alu.mul.magic_write,
                       in->alu.mul.output_pack, mo.v, mcond);
         }
         if (sig_rf0) {
             memcpy(q->rf[0], rf0val, sizeof(rf0val));
+            q->rf_dirty |= 1;
         }
         if (sig_write) {
             if (in->sig_magic) {
                 magic_write(q, &ctx, in->sig_addr, sigval, 0xffff);
             } else {
                 memcpy(q->rf[in->sig_addr & 63], sigval, sizeof(sigval));
+                q->rf_dirty |= 1ull << (in->sig_addr & 63);
             }
         }
         apply_flags(q, &ao, in->flags.apf, in->flags.auf);
@@ -1694,6 +1768,7 @@ static bool qpu_step(V3DQPU *q)
         /* delayed rf0 write from the previous ldvary */
         if (rf0_was_pending) {
             memcpy(q->rf[0], q->rf0_val, sizeof(q->rf0_val));
+            q->rf_dirty |= 1;
             q->rf0_pending = false;
         }
         if (have_vary) {

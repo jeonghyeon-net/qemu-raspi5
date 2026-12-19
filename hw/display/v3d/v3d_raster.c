@@ -1312,7 +1312,7 @@ static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
     }
 
     if (!x->q) {
-        x->q = g_new(V3DQPU, 1);
+        x->q = g_new0(V3DQPU, 1);
     }
     q = x->q;
     for (int pass = 0; pass < passes; pass++) {
@@ -2307,7 +2307,7 @@ static void gs_run(V3DRender *r, RDraw *rd, bool bin, const uint32_t *vs_out,
     bool first_pv = rd->d->st.cfg & (1u << 29);
     size_t lane_buf = sizeof(uint32_t) * V3D_LANES * GS_VPM_ROWS;
     uint32_t (*vpm)[V3D_LANES] = g_malloc(lane_buf * ninv);
-    V3DQPU *q = g_new(V3DQPU, 1);
+    V3DQPU *q = g_new0(V3DQPU, 1);
     GSIn in = { .vs_out = vs_out, .pv = (const uint32_t *)pv->data,
                 .nin = nin, .nprims = nprims };
 

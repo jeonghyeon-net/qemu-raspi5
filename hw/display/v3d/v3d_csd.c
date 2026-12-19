@@ -57,7 +57,7 @@ void v3d_exec_csd(BCM2712V3DState *s, V3DJob *job)
             shader, unif, batches_total);
 
     max_batches = DIV_ROUND_UP(wgs_per_sg * wg_size, V3D_LANES);
-    th = g_new(V3DQPU, max_batches);
+    th = g_new0(V3DQPU, max_batches);
     v3d_mem_init(&mem, s, job);
 
     for (uint64_t w0 = 0; w0 < num_wgs; w0 += wgs_per_sg) {

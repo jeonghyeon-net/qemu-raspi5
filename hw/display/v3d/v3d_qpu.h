@@ -62,6 +62,7 @@ struct V3DQPU {
     enum V3DStage stage;
 
     uint32_t rf[64][V3D_LANES];
+    uint64_t rf_dirty;          /* registers written since v3d_qpu_init */
     uint16_t fa, fb;            /* condition flags, one bit per lane */
     uint8_t msf[V3D_LANES];     /* multisample (coverage) flags */
     uint16_t valid;             /* lanes that hold a real item */
@@ -101,8 +102,13 @@ struct V3DQPU {
     unsigned tmu_head, tmu_count;
 
     uint64_t icount;
+
+    /* host pages of the code and uniform streams */
+    uint32_t code_page, unif_page;
+    const uint8_t *code_host, *unif_host;
 };
 
+/* q must be zero-initialised before its first use */
 void v3d_qpu_init(V3DQPU *q, BCM2712V3DState *s, V3DMem *mem,
                   enum V3DStage stage, uint32_t pc, uint32_t unif,
                   bool single_seg);
