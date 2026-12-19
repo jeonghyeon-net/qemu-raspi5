@@ -1004,6 +1004,8 @@ DeviceState *bcm43455_wlan_create(BusState *sdbus, Error **errp)
     qdev_prop_set_uint8(card, "num-functions", 2);
     qdev_prop_set_uint16(card, "max-blksize1", 64);
     qdev_prop_set_uint16(card, "max-blksize2", 512);
+    /* SDIO 3.0: the Pi 5 runs it at DDR50 */
+    qdev_prop_set_bit(card, "uhs", true);
     if (!qdev_realize_and_unref(card, sdbus, errp)) {
         return NULL;
     }
