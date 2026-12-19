@@ -1545,7 +1545,7 @@ static bool qpu_step(V3DQPU *q)
         uint16_t mcond = cond_mask(q, in->flags.mc);
         int an = v3d_qpu_add_op_num_src(in->alu.add.op);
         int mn = v3d_qpu_mul_op_num_src(in->alu.mul.op);
-        uint32_t sigval[V3D_LANES];
+        uint32_t sigval[V3D_LANES], rf0val[V3D_LANES];
         bool sig_write = false;
         bool sig_rf0 = false;
         uint32_t vary_c[V3D_LANES];
@@ -1569,18 +1569,30 @@ static bool qpu_step(V3DQPU *q)
                      in->alu.mul.b.unpack, b1);
         }
 
-        /* signals that load values */
+        /*
+         * Signals that load values.  ldunif/ldunifa write rf0 implicitly
+         * and may be combined with one signal that has a write address
+         * (ldtmu, ldvary, ...), so they are kept apart.
+         */
         if (sig->ldunif || sig->ldunifrf) {
             uint32_t v = unif_next(q);
-            LANES sigval[l] = v;
-            sig_write = true;
-            sig_rf0 = sig->ldunif;
+            if (sig->ldunif) {
+                LANES rf0val[l] = v;
+                sig_rf0 = true;
+            } else {
+                LANES sigval[l] = v;
+                sig_write = true;
+            }
         } else if (sig->ldunifa || sig->ldunifarf) {
             uint32_t v = v3d_ld32(q->mem, q->unifa);
             q->unifa += 4;
-            LANES sigval[l] = v;
-            sig_write = true;
-            sig_rf0 = sig->ldunifa;
+            if (sig->ldunifa) {
+                LANES rf0val[l] = v;
+                sig_rf0 = true;
+            } else {
+                LANES sigval[l] = v;
+                sig_write = true;
+            }
         }
         if (sig->ldtmu) {
             if (q->tmu_count) {
@@ -1643,10 +1655,11 @@ static bool qpu_step(V3DQPU *q)
             write_dst(q, &ctx, in->alu.mul.waddr, in->alu.mul.magic_write,
                       in->alu.mul.output_pack, mo.v, mcond);
         }
+        if (sig_rf0) {
+            memcpy(q->rf[0], rf0val, sizeof(rf0val));
+        }
         if (sig_write) {
-            if (sig_rf0) {
-                memcpy(q->rf[0], sigval, sizeof(sigval));
-            } else if (in->sig_magic) {
+            if (in->sig_magic) {
                 magic_write(q, &ctx, in->sig_addr, sigval, 0xffff);
             } else {
                 memcpy(q->rf[in->sig_addr & 63], sigval, sizeof(sigval));

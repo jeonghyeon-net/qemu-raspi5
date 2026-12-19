@@ -246,6 +246,13 @@ static void shade_vertices(V3DRender *r, RDraw *rd, bool coord,
                           "v3d: %s shader at 0x%08x did not finish\n",
                           coord ? "coordinate" : "vertex", pc);
         }
+        if (r->s->debug & V3D_DBG_TMU) {
+            fprintf(stderr, "v3d: %cs out lane0:", coord ? 'c' : 'v');
+            for (unsigned o = 0; o < out_rows; o++) {
+                fprintf(stderr, " %08x", r->vpm_out[o][0]);
+            }
+            fprintf(stderr, "\n");
+        }
         for (unsigned l = 0; l < cnt; l++) {
             for (unsigned o = 0; o < out_rows; o++) {
                 out[(base + l) * out_rows + o] = r->vpm_out[o][l];
