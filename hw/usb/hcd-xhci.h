@@ -43,6 +43,20 @@ enum xhci_flags {
      * instead of on the high write.
      */
     XHCI_FLAG_ERSTBA_LO_LATCH,
+    /*
+     * HCCPARAMS1 capabilities beyond the base set, each off by default:
+     * port power control (PORTSC.PP switches the port), light HC reset
+     * (USBCMD.LHCRST), latency tolerance messaging (the Set Latency
+     * Tolerance Value command), and three that need nothing more of an
+     * xHC that runs a TD in one go and honours the Frame ID of every
+     * isoch TD: Stopped - Short Packet, Stopped EDTLA, contiguous Frame ID.
+     */
+    XHCI_FLAG_PPC,
+    XHCI_FLAG_LHRC,
+    XHCI_FLAG_LTC,
+    XHCI_FLAG_SPC,
+    XHCI_FLAG_SEC,
+    XHCI_FLAG_CFC,
 };
 
 typedef enum TRBType {
@@ -190,6 +204,7 @@ typedef struct XHCIState {
     MemoryRegion mem_oper;
     MemoryRegion mem_runtime;
     MemoryRegion mem_doorbell;
+    MemoryRegion mem_xecp;
 
     /* properties */
     uint32_t numports_2;
@@ -201,6 +216,8 @@ typedef struct XHCIState {
     uint32_t hcsparams2;
     uint32_t hcsparams3;    /* U1/U2 device exit latencies */
     uint32_t context_size;  /* 32 or 64 bytes (HCCPARAMS1.CSZ) */
+    uint32_t max_psa_size;  /* HCCPARAMS1.MaxPSASize, with streams on */
+    uint32_t xecp;          /* offset of the extended capabilities */
     uint32_t flags;
     uint32_t max_pstreams_mask;
     void (*intr_update)(XHCIState *s, int n, bool enable);

@@ -33,9 +33,12 @@
 
 #define USBCMD_RS               (1 << 0)
 #define USBCMD_HCRST            (1 << 1)
+#define USBCMD_LHCRST           (1 << 7)
 #define USBSTS_HCH              (1 << 0)
 #define USBSTS_HCE              (1 << 12)
 #define PORTSC_CCS              (1 << 0)
+#define PORTSC_PED              (1 << 1)
+#define PORTSC_CSC              (1 << 17)
 #define PORTSC_PR               (1 << 4)
 #define PORTSC_PP               (1 << 9)
 #define CRCR_RCS                (1 << 0)
@@ -58,7 +61,9 @@
 #define CR_EVALUATE_CONTEXT     13
 #define CR_STOP_ENDPOINT        15
 #define CR_SET_TR_DEQUEUE       16
+#define CR_SET_LATENCY_TOLERANCE 20
 #define CR_NOOP                 23
+#define ER_PORT_STATUS_CHANGE   34
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
 #define CC_SUCCESS              1
@@ -695,6 +700,83 @@ static void test_xhci_event_ring_segments(void)
     xhci_test_end(&x);
 }
 
+/*
+ * The optional HCCPARAMS1 capabilities, as the Raspberry Pi 5's RP1 xHCs
+ * report them, and what they make the controller do.
+ */
+static void test_xhci_capabilities(void)
+{
+    uint32_t status, control, portsc;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    /* without them: Set Latency Tolerance Value is not a command */
+    xhci_test_init(&x, "-device usb-kbd");
+    g_assert_cmphex(xhci_readl(&x, XHCI_HCCPARAMS1), ==, 0x00087001);
+    g_assert_cmphex(xhci_readl(&x, 0x20), ==, 0x02000402);
+    g_assert_cmpuint(xhci_submit_command(&x, 0,
+                                         TRB_TYPE(CR_SET_LATENCY_TOLERANCE),
+                                         NULL), ==, CC_TRB_ERROR);
+    xhci_test_end(&x);
+
+    xhci_test_init_opts(&x, ",context-size=64,port-power-control=on,"
+                        "light-reset=on,latency-tolerance=on,"
+                        "stopped-short-packet=on,stopped-edtla=on,"
+                        "contiguous-frame-id=on,max-psa-size=15,xecp=0x900",
+                        1, "-device usb-kbd");
+    g_assert_cmphex(xhci_readl(&x, XHCI_HCCPARAMS1), ==, 0x0240fe6d);
+    /* the extended capabilities moved to xECP */
+    g_assert_cmphex(xhci_readl(&x, 0x20), ==, 0);
+    g_assert_cmphex(xhci_readl(&x, 0x900), ==, 0x02000402);
+    g_assert_cmphex(xhci_readl(&x, 0x910), ==, 0x03000002);
+
+    /* LTC */
+    g_assert_cmpuint(xhci_submit_command(&x, 0,
+                                         TRB_TYPE(CR_SET_LATENCY_TOLERANCE),
+                                         NULL), ==, CC_SUCCESS);
+
+    /* PPC: switching the port off disconnects the keyboard */
+    portsc = xhci_readl(&x, x.oper + XHCI_PORTSC(x.port));
+    g_assert_cmphex(portsc & (PORTSC_PP | PORTSC_CCS | PORTSC_PED), ==,
+                    PORTSC_PP | PORTSC_CCS | PORTSC_PED);
+    xhci_writel(&x, x.oper + XHCI_PORTSC(x.port), PORTSC_PP | PORTSC_CSC);
+    xhci_writel(&x, x.oper + XHCI_PORTSC(x.port), 0);
+    portsc = xhci_readl(&x, x.oper + XHCI_PORTSC(x.port));
+    g_assert_cmphex(portsc & (PORTSC_PP | PORTSC_CCS | PORTSC_PED |
+                              PORTSC_CSC), ==, PORTSC_CSC);
+    g_assert_true(xhci_next_event(&x, NULL, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_PORT_STATUS_CHANGE);
+    xhci_writel(&x, x.oper + XHCI_PORTSC(x.port), PORTSC_CSC);
+    /* and back on, it is there again */
+    xhci_writel(&x, x.oper + XHCI_PORTSC(x.port), PORTSC_PP);
+    portsc = xhci_readl(&x, x.oper + XHCI_PORTSC(x.port));
+    g_assert_cmphex(portsc & (PORTSC_PP | PORTSC_CCS | PORTSC_CSC), ==,
+                    PORTSC_PP | PORTSC_CCS | PORTSC_CSC);
+    g_assert_true(xhci_next_event(&x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_PORT_STATUS_CHANGE);
+
+    /* LHRC: a light reset keeps the ports */
+    xhci_writel(&x, x.oper + XHCI_PORTSC(x.port), PORTSC_PP | PORTSC_PR);
+    g_assert_true(xhci_readl(&x, x.oper + XHCI_PORTSC(x.port)) & PORTSC_PED);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, 0);
+    g_assert_true(xhci_readl(&x, x.oper + XHCI_USBSTS) & USBSTS_HCH);
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_LHCRST);
+    g_assert_false(xhci_readl(&x, x.oper + XHCI_USBCMD) & USBCMD_LHCRST);
+    g_assert_cmphex(xhci_readl(&x, x.oper + XHCI_DCBAAP), ==, 0);
+    portsc = xhci_readl(&x, x.oper + XHCI_PORTSC(x.port));
+    g_assert_cmphex(portsc & (PORTSC_PP | PORTSC_CCS | PORTSC_PED), ==,
+                    PORTSC_PP | PORTSC_CCS | PORTSC_PED);
+    /* a full one does not */
+    xhci_writel(&x, x.oper + XHCI_USBCMD, USBCMD_HCRST);
+    portsc = xhci_readl(&x, x.oper + XHCI_PORTSC(x.port));
+    g_assert_cmphex(portsc & (PORTSC_PP | PORTSC_CCS | PORTSC_PED), ==,
+                    PORTSC_PP | PORTSC_CCS);
+    xhci_test_end(&x);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -720,6 +802,7 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/context-size-64", test_xhci_context_size_64);
     qtest_add_func("/xhci/pci/event-ring-segments",
                    test_xhci_event_ring_segments);
+    qtest_add_func("/xhci/pci/capabilities", test_xhci_capabilities);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"

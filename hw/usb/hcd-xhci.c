@@ -64,7 +64,20 @@
 #endif
 
 /* bit definitions */
+#define HCCPARAMS1_AC64 (1 << 0)
 #define HCCPARAMS1_CSZ  (1 << 2)
+#define HCCPARAMS1_PPC  (1 << 3)
+#define HCCPARAMS1_LHRC (1 << 5)
+#define HCCPARAMS1_LTC  (1 << 6)
+#define HCCPARAMS1_SPC  (1 << 9)
+#define HCCPARAMS1_SEC  (1 << 10)
+#define HCCPARAMS1_CFC  (1 << 11)
+#define HCCPARAMS1_MAXPSASIZE_SHIFT 12
+#define HCCPARAMS1_XECP_SHIFT       16
+
+/* the default place of the extended capabilities, in the capability regs */
+#define XECP_DEFAULT    0x20
+#define LEN_XECP        0x20
 
 #define USBCMD_RS       (1<<0)
 #define USBCMD_HCRST    (1<<1)
@@ -2715,6 +2728,18 @@ static void xhci_process_commands(XHCIState *xhci)
         case CR_GET_PORT_BANDWIDTH:
             event.ccode = xhci_get_port_bandwidth(xhci, trb.parameter);
             break;
+        case CR_SET_LATENCY_TOLERANCE:
+            /*
+             * The Best Effort Latency Tolerance only feeds the LTM messages
+             * of a real link, which emulated devices do not send.
+             */
+            if (xhci_get_flag(xhci, XHCI_FLAG_LTC)) {
+                event.ccode = CC_SUCCESS;
+            } else {
+                trace_usb_xhci_unimplemented("command", type);
+                event.ccode = CC_TRB_ERROR;
+            }
+            break;
         case CR_NOOP:
             event.ccode = CC_SUCCESS;
             break;
@@ -2781,11 +2806,22 @@ static void xhci_port_notify(XHCIPort *port, uint32_t bits)
     xhci_event(port->xhci, &ev, 0);
 }
 
+/* With port power control (PPC) the guest can switch a port off */
+static bool xhci_port_powered(XHCIPort *port)
+{
+    return !xhci_get_flag(port->xhci, XHCI_FLAG_PPC) ||
+           (port->portsc & PORTSC_PP);
+}
+
 static void xhci_port_update(XHCIPort *port, int is_detach)
 {
     uint32_t pls = PLS_RX_DETECT;
 
     assert(port);
+    if (!xhci_port_powered(port)) {
+        /* nothing to see until the port gets power again */
+        return;
+    }
     port->portsc = PORTSC_PP;
     if (!is_detach && xhci_port_have_device(port)) {
         port->portsc |= PORTSC_CCS;
@@ -2818,7 +2854,7 @@ static void xhci_port_reset(XHCIPort *port, bool warm_reset)
 {
     trace_usb_xhci_port_reset(port->portnr, warm_reset);
 
-    if (!xhci_port_have_device(port)) {
+    if (!xhci_port_powered(port) || !xhci_port_have_device(port)) {
         return;
     }
 
@@ -2843,9 +2879,12 @@ static void xhci_port_reset(XHCIPort *port, bool warm_reset)
     xhci_port_notify(port, PORTSC_PRC);
 }
 
-static void xhci_reset(DeviceState *dev)
+/*
+ * Reset the controller.  A light reset (USBCMD.LHCRST) leaves the root hub
+ * ports as they are.
+ */
+static void xhci_reset_hc(XHCIState *xhci, bool light)
 {
-    XHCIState *xhci = XHCI(dev);
     int i;
 
     trace_usb_xhci_reset();
@@ -2866,7 +2905,9 @@ static void xhci_reset(DeviceState *dev)
         xhci_disable_slot(xhci, i+1);
     }
 
-    for (i = 0; i < xhci->numports; i++) {
+    for (i = 0; !light && i < xhci->numports; i++) {
+        /* ports are powered after a reset */
+        xhci->ports[i].portsc |= PORTSC_PP;
         xhci_port_update(xhci->ports + i, 0);
     }
 
@@ -2890,6 +2931,72 @@ static void xhci_reset(DeviceState *dev)
     xhci_mfwrap_update(xhci);
 }
 
+static void xhci_reset(DeviceState *dev)
+{
+    xhci_reset_hc(XHCI(dev), false);
+}
+
+/* The two Supported Protocol capabilities, @reg relative to xECP */
+static uint32_t xhci_xecp_read(XHCIState *xhci, hwaddr reg)
+{
+    switch (reg) {
+    case 0x00: /* Supported Protocol:00 */
+        return 0x02000402; /* USB 2.0 */
+    case 0x04: /* Supported Protocol:04 */
+        return 0x20425355; /* "USB " */
+    case 0x08: /* Supported Protocol:08 */
+        return (xhci->numports_2 << 8) | (xhci->numports_3 + 1);
+    case 0x10: /* Supported Protocol:00 */
+        return 0x03000002; /* USB 3.0 */
+    case 0x14: /* Supported Protocol:04 */
+        return 0x20425355; /* "USB " */
+    case 0x18: /* Supported Protocol:08 */
+        return (xhci->numports_3 << 8) | 1;
+    default: /* Supported Protocol:0c, reserved */
+        return 0;
+    }
+}
+
+static uint64_t xhci_xecp_mem_read(void *ptr, hwaddr reg, unsigned size)
+{
+    XHCIState *xhci = ptr;
+    uint32_t ret = xhci_xecp_read(xhci, reg);
+
+    trace_usb_xhci_cap_read(xhci->xecp + reg, ret);
+    return ret;
+}
+
+static uint32_t xhci_hccparams1(XHCIState *xhci)
+{
+    uint32_t ret = (xhci->xecp / 4) << HCCPARAMS1_XECP_SHIFT;
+
+    if (sizeof(dma_addr_t) != 4) {
+        ret |= HCCPARAMS1_AC64;
+    }
+    if (xhci->context_size == 64) {
+        ret |= HCCPARAMS1_CSZ;
+    }
+    if (xhci_get_flag(xhci, XHCI_FLAG_PPC)) {
+        ret |= HCCPARAMS1_PPC;
+    }
+    if (xhci_get_flag(xhci, XHCI_FLAG_LHRC)) {
+        ret |= HCCPARAMS1_LHRC;
+    }
+    if (xhci_get_flag(xhci, XHCI_FLAG_LTC)) {
+        ret |= HCCPARAMS1_LTC;
+    }
+    if (xhci_get_flag(xhci, XHCI_FLAG_SPC)) {
+        ret |= HCCPARAMS1_SPC;
+    }
+    if (xhci_get_flag(xhci, XHCI_FLAG_SEC)) {
+        ret |= HCCPARAMS1_SEC;
+    }
+    if (xhci_get_flag(xhci, XHCI_FLAG_CFC)) {
+        ret |= HCCPARAMS1_CFC;
+    }
+    return ret | (xhci->max_pstreams_mask << HCCPARAMS1_MAXPSASIZE_SHIFT);
+}
+
 static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
 {
     XHCIState *xhci = ptr;
@@ -2910,14 +3017,7 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         ret = xhci->hcsparams3;
         break;
     case 0x10: /* HCCPARAMS */
-        if (sizeof(dma_addr_t) == 4) {
-            ret = 0x00080000 | (xhci->max_pstreams_mask << 12);
-        } else {
-            ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
-        }
-        if (xhci->context_size == 64) {
-            ret |= HCCPARAMS1_CSZ;
-        }
+        ret = xhci_hccparams1(xhci);
         break;
     case 0x14: /* DBOFF */
         ret = OFF_DOORBELL;
@@ -2926,30 +3026,14 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         ret = OFF_RUNTIME;
         break;
 
-    /* extended capabilities */
-    case 0x20: /* Supported Protocol:00 */
-        ret = 0x02000402; /* USB 2.0 */
+    case 0x1c: /* HCCPARAMS2 (xHCI 1.1), no capabilities */
+        ret = 0;
         break;
-    case 0x24: /* Supported Protocol:04 */
-        ret = 0x20425355; /* "USB " */
-        break;
-    case 0x28: /* Supported Protocol:08 */
-        ret = (xhci->numports_2 << 8) | (xhci->numports_3 + 1);
-        break;
-    case 0x2c: /* Supported Protocol:0c */
-        ret = 0x00000000; /* reserved */
-        break;
-    case 0x30: /* Supported Protocol:00 */
-        ret = 0x03000002; /* USB 3.0 */
-        break;
-    case 0x34: /* Supported Protocol:04 */
-        ret = 0x20425355; /* "USB " */
-        break;
-    case 0x38: /* Supported Protocol:08 */
-        ret = (xhci->numports_3 << 8) | 1;
-        break;
-    case 0x3c: /* Supported Protocol:0c */
-        ret = 0x00000000; /* reserved */
+
+    /* extended capabilities, unless they are elsewhere */
+    case XECP_DEFAULT ... XECP_DEFAULT + LEN_XECP - 1:
+        ret = xhci->xecp == XECP_DEFAULT ?
+            xhci_xecp_read(xhci, reg - XECP_DEFAULT) : 0;
         break;
     default:
         trace_usb_xhci_unimplemented("cap read", reg);
@@ -2958,6 +3042,33 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
 
     trace_usb_xhci_cap_read(reg, ret);
     return ret;
+}
+
+/*
+ * The guest switched port power (PORTSC.PP, with PPC) to what @portsc says.
+ * A powered-off port shows no device; powering it on again finds the
+ * device that is plugged in, if any.
+ */
+static void xhci_port_power(XHCIPort *port, uint32_t portsc)
+{
+    bool connected = port->portsc & PORTSC_CCS;
+
+    trace_usb_xhci_port_power(port->portnr, !!(portsc & PORTSC_PP));
+    if (portsc & PORTSC_PP) {
+        port->portsc = portsc;
+        xhci_port_update(port, 0);
+        return;
+    }
+    if (connected) {
+        xhci_detach_slot(port->xhci, port->uport);
+    }
+    portsc &= ~(PORTSC_CCS | PORTSC_PED | PORTSC_PR |
+                (PORTSC_SPEED_MASK << PORTSC_SPEED_SHIFT));
+    set_field(&portsc, PLS_DISABLED, PORTSC_PLS);
+    port->portsc = portsc;
+    if (connected) {
+        xhci_port_notify(port, PORTSC_CSC);
+    }
 }
 
 static uint64_t xhci_port_read(void *ptr, hwaddr reg, unsigned size)
@@ -3044,6 +3155,11 @@ static void xhci_port_write(void *ptr, hwaddr reg,
         /* read/write bits */
         portsc &= ~(PORTSC_PP|PORTSC_WCE|PORTSC_WDE|PORTSC_WOE);
         portsc |= (val & (PORTSC_PP|PORTSC_WCE|PORTSC_WDE|PORTSC_WOE));
+        if (xhci_get_flag(port->xhci, XHCI_FLAG_PPC) &&
+            (portsc ^ port->portsc) & PORTSC_PP) {
+            xhci_port_power(port, portsc);
+            break;
+        }
         port->portsc = portsc;
         if (notify) {
             xhci_port_notify(port, notify);
@@ -3137,6 +3253,9 @@ static void xhci_oper_write(void *ptr, hwaddr reg,
         xhci_mfwrap_update(xhci);
         if (val & USBCMD_HCRST) {
             xhci_reset(DEVICE(xhci));
+        } else if ((val & USBCMD_LHCRST) &&
+                   xhci_get_flag(xhci, XHCI_FLAG_LHRC)) {
+            xhci_reset_hc(xhci, true);
         }
         xhci_intr_update(xhci, 0);
         break;
@@ -3368,6 +3487,16 @@ static void xhci_cap_write(void *opaque, hwaddr addr, uint64_t val,
 {
     /* nothing */
 }
+
+static const MemoryRegionOps xhci_xecp_ops = {
+    .read = xhci_xecp_mem_read,
+    .write = xhci_cap_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
 
 static const MemoryRegionOps xhci_cap_ops = {
     .read = xhci_cap_read,
@@ -3619,8 +3748,23 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
     if (xhci->numslots < 1) {
         xhci->numslots = 1;
     }
+    if (xhci->max_psa_size > 15 ||
+        (xhci->max_psa_size & (xhci->max_psa_size + 1))) {
+        error_setg(errp, "xhci: max-psa-size must be 0, 1, 3, 7 or 15");
+        return;
+    }
+    if (xhci->xecp != XECP_DEFAULT &&
+        (xhci->xecp & 3 ||
+         xhci->xecp < OFF_OPER + 0x400 + 0x10 * XHCI_MAXPORTS ||
+         xhci->xecp + LEN_XECP > OFF_RUNTIME)) {
+        error_setg(errp, "xhci: xecp 0x%x is not 0x%x or a dword between "
+                   "the port and the runtime registers", xhci->xecp,
+                   XECP_DEFAULT);
+        return;
+    }
     if (xhci_get_flag(xhci, XHCI_FLAG_ENABLE_STREAMS)) {
-        xhci->max_pstreams_mask = 7; /* == 256 primary streams */
+        /* 2 << max_psa_size primary streams, 256 by default */
+        xhci->max_pstreams_mask = xhci->max_psa_size;
     } else {
         xhci->max_pstreams_mask = 0;
     }
@@ -3642,6 +3786,11 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(&xhci->mem, OFF_OPER,     &xhci->mem_oper);
     memory_region_add_subregion(&xhci->mem, OFF_RUNTIME,  &xhci->mem_runtime);
     memory_region_add_subregion(&xhci->mem, OFF_DOORBELL, &xhci->mem_doorbell);
+    if (xhci->xecp != XECP_DEFAULT) {
+        memory_region_init_io(&xhci->mem_xecp, OBJECT(dev), &xhci_xecp_ops,
+                              xhci, "extended-capabilities", LEN_XECP);
+        memory_region_add_subregion(&xhci->mem, xhci->xecp, &xhci->mem_xecp);
+    }
 
     for (i = 0; i < xhci->numports; i++) {
         XHCIPort *port = &xhci->ports[i];
@@ -3673,6 +3822,9 @@ static void usb_xhci_unrealize(DeviceState *dev)
     memory_region_del_subregion(&xhci->mem, &xhci->mem_oper);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_runtime);
     memory_region_del_subregion(&xhci->mem, &xhci->mem_doorbell);
+    if (xhci->xecp != XECP_DEFAULT) {
+        memory_region_del_subregion(&xhci->mem, &xhci->mem_xecp);
+    }
 
     for (i = 0; i < xhci->numports; i++) {
         XHCIPort *port = &xhci->ports[i];
@@ -3875,6 +4027,18 @@ static const Property xhci_properties[] = {
     DEFINE_PROP_UINT32("hcsparams2", XHCIState, hcsparams2, 0x0000000f),
     DEFINE_PROP_UINT32("hcsparams3", XHCIState, hcsparams3, 0),
     DEFINE_PROP_UINT32("context-size", XHCIState, context_size, 32),
+    DEFINE_PROP_UINT32("max-psa-size", XHCIState, max_psa_size, 7),
+    DEFINE_PROP_UINT32("xecp", XHCIState, xecp, XECP_DEFAULT),
+    DEFINE_PROP_BIT("port-power-control", XHCIState, flags,
+                    XHCI_FLAG_PPC, false),
+    DEFINE_PROP_BIT("light-reset", XHCIState, flags, XHCI_FLAG_LHRC, false),
+    DEFINE_PROP_BIT("latency-tolerance", XHCIState, flags,
+                    XHCI_FLAG_LTC, false),
+    DEFINE_PROP_BIT("stopped-short-packet", XHCIState, flags,
+                    XHCI_FLAG_SPC, false),
+    DEFINE_PROP_BIT("stopped-edtla", XHCIState, flags, XHCI_FLAG_SEC, false),
+    DEFINE_PROP_BIT("contiguous-frame-id", XHCIState, flags,
+                    XHCI_FLAG_CFC, false),
     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,
                      DeviceState *),
 };
