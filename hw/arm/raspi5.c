@@ -335,6 +335,29 @@ static void raspi5_attach_displays(Raspi5bMachineState *s)
                        qdev_get_gpio_in_named(dpi, RP1_DPI_VEC_IRQ, 0));
 }
 
+/*
+ * The microSD card's CID: a generic Phison-controller card as sold under
+ * many brands (MID 0x27, OID "PH"), named after its size like those
+ * ("SD32G"), product revision 3.0, a fixed serial number, made 06/2024
+ */
+static char *raspi5_sd_cid(int64_t size)
+{
+    int64_t gib = MAX(size, 0) >> 30;
+    g_autofree char *pnm = gib < 100 ?
+        g_strdup_printf("SD%02" PRId64 "G", gib) :
+        g_strdup_printf("SD%03" PRId64, MIN(gib, 999));
+    GString *cid = g_string_new("27");
+
+    g_string_append_printf(cid, "%02x%02x", 'P', 'H');
+    for (int i = 0; i < 5; i++) {
+        g_string_append_printf(cid, "%02x", (uint8_t)pnm[i]);
+    }
+    g_string_append(cid, "30");             /* PRV */
+    g_string_append(cid, "1c5e8a35");       /* PSN */
+    g_string_append_printf(cid, "%03x%x", 2024 - 2000, 6);  /* MDT */
+    return g_string_free(cid, false);
+}
+
 static void raspi5_init(MachineState *machine)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(machine);
@@ -489,6 +512,13 @@ static void raspi5_init(MachineState *machine)
     }
     carddev = qdev_new(TYPE_SD_CARD);
     qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
+    /* a UHS-I card, which Linux runs at SDR104 as on a Pi 5 */
+    qdev_prop_set_uint8(carddev, "uhs", UHS_I);
+    if (blk) {
+        g_autofree char *cid = raspi5_sd_cid(blk_getlength(blk));
+
+        qdev_prop_set_string(carddev, "cid", cid);
+    }
     qdev_realize_and_unref(carddev, bus, &error_fatal);
 
     /* CYW43455 Wi-Fi on sdio2 (uplink: -nic <backend>,model=bcm43455) */
