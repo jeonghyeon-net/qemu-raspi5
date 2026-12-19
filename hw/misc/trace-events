@@ -510,3 +510,6 @@ rp1_pio_fw(unsigned op, unsigned arg0, int rc) "op %u arg0 0x%x rc %d"
 rp1_pwm_out(unsigned ch, int64_t ns, int level) "ch%u t %" PRId64 " ns level %d"
 rp1_pwm_channel(unsigned ch, int en, uint32_t ctrl, uint64_t range, uint32_t duty, uint32_t frac) "ch%u en %d ctrl 0x%x range %" PRIu64 " duty %u high %u/65536"
 rp1_fan(uint32_t drive, uint32_t rpm, uint32_t measured) "drive %u/65536 rpm %u measured %u"
+
+# rp2040_gpio_bridge.c
+rp2040_bridge_gpio(uint32_t level, uint32_t oe) "levels 0x%06x output enable 0x%06x"

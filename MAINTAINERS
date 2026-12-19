@@ -1053,6 +1053,8 @@ F: include/hw/media/sony_ccs.h
 F: hw/media/dw9807.c
 F: include/hw/media/dw9807.h
 F: hw/media/imx296.c
+F: hw/misc/rp2040_gpio_bridge.c
+F: include/hw/misc/rp2040_gpio_bridge.h
 F: docs/system/arm/raspi.rst
 F: tests/functional/arm/test_raspi2.py
 F: tests/functional/aarch64/test_raspi*.py

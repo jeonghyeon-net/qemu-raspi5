@@ -307,6 +307,10 @@ config QCOM_QDSP6SS_CLK
 config BRCMSTB_RESET
     bool
 
+config RP2040_GPIO_BRIDGE
+    bool
+    depends on I2C
+
 config RP1
     bool
     select PCI_EXPRESS
