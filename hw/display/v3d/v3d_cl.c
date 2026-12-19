@@ -763,6 +763,16 @@ static void render_cfg(RenderCtx *c, const uint8_t *p)
     unsigned sub = p[1] & 7;
 
     c->cfg_done = false;
+    /* the clear values may change */
+    c->tile->clean = 0;
+    if (c->snap) {
+        c->snap->clean = 0;
+    }
+    for (int i = 0; i < v3d_pool_workers(c->s->tile_pool); i++) {
+        if (c->workers[i].tile) {
+            c->workers[i].tile->clean = 0;
+        }
+    }
     switch (sub) {
     case 0: {
         struct V3D71_TILE_RENDERING_MODE_CFG_COMMON v;
@@ -920,7 +930,13 @@ static void render_pending_tile(void *opaque, int w, int item)
     }
     if (c->snap_valid) {
         if (!rw->tile) {
-            rw->tile = g_new0(V3DTile, 1);
+            V3DTile **kept = &c->s->worker_tile[w];
+
+            if (!*kept) {
+                *kept = g_new(V3DTile, 1);
+            }
+            rw->tile = *kept;
+            rw->tile->clean = 0;
         }
         /*
          * Tiles start with what the previous tile left in the tile
@@ -960,7 +976,7 @@ static void flush_tiles(RenderCtx *c)
                     v3d_pool_workers(c->s->tile_pool) > 1;
     if (c->snap_valid) {
         if (!c->snap) {
-            c->snap = g_new(V3DTile, 1);
+            c->snap = g_new0(V3DTile, 1);
         }
         v3d_tlb_copy(c->snap, c->tile, &c->f);
     }
@@ -1121,7 +1137,6 @@ out:
         if (c->workers[i].mem_init) {
             v3d_mem_finish(&c->workers[i].mem);
         }
-        g_free(c->workers[i].tile);
     }
     g_free(c->workers);
     g_free(c->wmem);

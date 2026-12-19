@@ -22,68 +22,21 @@
 /* ------------------------------------------------------------------ */
 /* Memory layouts */
 
-uint32_t v3d_utile_w(uint32_t cpp)
-{
-    switch (cpp) {
-    case 1:
-    case 2:
-        return 8;
-    case 4:
-    case 8:
-        return 4;
-    default:
-        return 2;
-    }
-}
-
-uint32_t v3d_utile_h(uint32_t cpp)
-{
-    switch (cpp) {
-    case 1:
-        return 8;
-    case 2:
-    case 4:
-        return 4;
-    default:
-        return 2;
-    }
-}
-
-static inline uint32_t utile_off(uint32_t cpp, uint32_t x, uint32_t y)
-{
-    return x * cpp + y * v3d_utile_w(cpp) * cpp;
-}
-
 uint32_t v3d_tiled_offset(uint32_t layout, uint32_t cpp, uint32_t x,
                           uint32_t y, uint32_t stride, uint32_t mb_h)
 {
-    uint32_t uw = v3d_utile_w(cpp), uh = v3d_utile_h(cpp);
-
-    switch (layout) {
-    case V3D_LAYOUT_RASTER:
-        return y * stride + x * cpp;
-    case V3D_LAYOUT_LINEARTILE:
-        return 64 * (x / uw + y / uh) + utile_off(cpp, x % uw, y % uh);
-    case V3D_LAYOUT_UBLINEAR_1:
-    case V3D_LAYOUT_UBLINEAR_2: {
-        uint32_t n = layout == V3D_LAYOUT_UBLINEAR_1 ? 1 : 2;
-        uint32_t ub_x = x / (uw * 2), ub_y = y / (uh * 2);
-        return 256 * (ub_y * n + ub_x) + ((x & uw) ? 64 : 0) +
-               ((y & uh) ? 128 : 0) + utile_off(cpp, x % uw, y % uh);
-    }
-    case V3D_LAYOUT_UIF_NO_XOR:
-    case V3D_LAYOUT_UIF_XOR:
-    default: {
-        uint32_t mbw = uw * 2, mbh = uh * 2;
-        uint32_t mb_x = x / mbw, mb_y = y / mbh;
-        uint32_t px = x % mbw, py = y % mbh;
-        if (layout == V3D_LAYOUT_UIF_XOR && ((mb_x / 4) & 1)) {
-            mb_y ^= 0x10;
-        }
-        uint32_t mb_id = (mb_x / 4) * ((mb_h - 1) * 4) + mb_x + mb_y * 4;
-        return mb_id * 256 + (py >= uh ? 128 : 0) + (px >= uw ? 64 : 0) +
-               utile_off(cpp, px % uw, py % uh);
-    }
+    /* the layout maths reduces to shifts when cpp is a constant */
+    switch (cpp) {
+    case 1:
+        return v3d_tiled_offset_cpp(layout, 1, x, y, stride, mb_h);
+    case 2:
+        return v3d_tiled_offset_cpp(layout, 2, x, y, stride, mb_h);
+    case 4:
+        return v3d_tiled_offset_cpp(layout, 4, x, y, stride, mb_h);
+    case 8:
+        return v3d_tiled_offset_cpp(layout, 8, x, y, stride, mb_h);
+    default:
+        return v3d_tiled_offset_cpp(layout, cpp, x, y, stride, mb_h);
     }
 }
 
@@ -104,6 +57,14 @@ static inline uint32_t to_unorm(float f, unsigned bits)
         return (1u << bits) - 1;
     }
     return (uint32_t)lrintf(f * (float)((1u << bits) - 1));
+}
+
+/* to_unorm(f, 8) for a loop that the compiler can vectorise */
+static inline uint32_t to_unorm8(float f)
+{
+    f = f > 0.0f ? f : 0.0f;
+    f = f < 1.0f ? f : 1.0f;
+    return (uint32_t)rintf(f * 255.0f);
 }
 
 static float srgb_to_linear(float c)
@@ -131,11 +92,14 @@ static bool type_is_int(uint32_t type)
 /* Quantise a value to what the TLB stores for this render target */
 static void rt_quantize(const V3DRTConfig *rt, V3DColor *c)
 {
+    if (rt->type == V3D_IT_8) {
+        for (int i = 0; i < 4; i++) {
+            c->f[i] = (float)to_unorm8(c->f[i]) / 255.0f;
+        }
+        return;
+    }
     for (int i = 0; i < 4; i++) {
         switch (rt->type) {
-        case V3D_IT_8:
-            c->f[i] = unorm(to_unorm(c->f[i], 8), 8);
-            break;
         case V3D_IT_16F: {
             float f = c->f[i];
             if (rt->clamp_norm) {
@@ -297,6 +261,10 @@ static void clear_rt(V3DTile *t, const V3DFrame *f, unsigned rt)
     V3DColor c;
     int gw, gh;
 
+    if (t->clean & V3D_CLEAN_RT(rt)) {
+        return;
+    }
+    t->clean |= V3D_CLEAN_RT(rt);
     memcpy(c.u, f->rt[rt].clear, sizeof(c.u));
     tile_grid(f, &gw, &gh);
     for (int y = 0; y < gh; y++) {
@@ -317,8 +285,10 @@ void v3d_tlb_clear(V3DTile *t, const V3DFrame *f, bool color, bool zs)
             clear_rt(t, f, rt);
         }
     }
-    if (zs) {
+    if (zs && !(t->clean & V3D_CLEAN_ZS)) {
         float z = v3d_depth_quantize(f->depth_type, f->z_clear);
+
+        t->clean |= V3D_CLEAN_ZS;
         for (int y = 0; y < gh; y++) {
             for (int x = 0; x < gw; x++) {
                 t->z[y * V3D_TILE_GRID + x] = z;
@@ -331,20 +301,31 @@ void v3d_tlb_clear(V3DTile *t, const V3DFrame *f, bool color, bool zs)
 /* Copy the tile buffer contents the frame uses */
 void v3d_tlb_copy(V3DTile *dst, const V3DTile *src, const V3DFrame *f)
 {
+    /* clean in both: the same contents */
+    uint32_t same = dst->clean & src->clean;
     int gw, gh;
 
     tile_grid(f, &gw, &gh);
     dst->x0 = src->x0;
     dst->y0 = src->y0;
-    for (int y = 0; y < gh; y++) {
-        unsigned o = y * V3D_TILE_GRID;
-        for (unsigned rt = 0; rt < f->num_rts && rt < V3D_MAX_RT; rt++) {
+    for (unsigned rt = 0; rt < f->num_rts && rt < V3D_MAX_RT; rt++) {
+        if (same & V3D_CLEAN_RT(rt)) {
+            continue;
+        }
+        for (int y = 0; y < gh; y++) {
+            unsigned o = y * V3D_TILE_GRID;
             memcpy(&dst->color[rt][o], &src->color[rt][o],
                    gw * sizeof(V3DColor));
         }
-        memcpy(&dst->z[o], &src->z[o], gw * sizeof(float));
-        memcpy(&dst->st[o], &src->st[o], gw);
     }
+    if (!(same & V3D_CLEAN_ZS)) {
+        for (int y = 0; y < gh; y++) {
+            unsigned o = y * V3D_TILE_GRID;
+            memcpy(&dst->z[o], &src->z[o], gw * sizeof(float));
+            memcpy(&dst->st[o], &src->st[o], gw);
+        }
+    }
+    dst->clean = src->clean;
 }
 
 /* Output image formats */
@@ -799,6 +780,73 @@ static void xfer_va(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                pg->r ? pg->r + off : NULL, cpp, rc);
 }
 
+/* Ways to move the rows of a utile other than pixel by pixel */
+typedef struct UtileXfer {
+    enum {
+        UX_PIXELS,              /* xfer_pixel() for each */
+        UX_FILL,                /* store of a cleared colour buffer */
+        UX_STORE_RGBA8,         /* float colours to 8-bit unorm */
+        UX_LOAD_RGBA8,          /* 8-bit unorm to an 8-bit buffer */
+    } kind;
+    uint8_t fill[16];
+} UtileXfer;
+
+static void utile_setup(UtileXfer *u, V3DTile *t, const V3DFrame *f,
+                        const TileXfer *x, bool store, uint32_t cpp)
+{
+    u->kind = UX_PIXELS;
+    if (x->buffer >= V3D_MAX_RT) {
+        return;
+    }
+    if (store && (t->clean & V3D_CLEAN_RT(x->buffer))) {
+        xfer_pixel(t, f, x, true, 0, u->fill, NULL, cpp, NULL);
+        u->kind = UX_FILL;
+    } else if (x->fmt == OF_RGBA8) {
+        uint8_t type = f->rt[x->buffer].type;
+        if (store && !type_is_int(type)) {
+            u->kind = UX_STORE_RGBA8;
+        } else if (!store && type == V3D_IT_8) {
+            u->kind = UX_LOAD_RGBA8;
+        }
+    }
+}
+
+/* Move n pixels of a utile row between p and tile buffer index idx on */
+static void utile_row(const UtileXfer *u, V3DTile *t, const TileXfer *x,
+                      uint8_t *p, int idx, unsigned n, uint32_t cpp)
+{
+    V3DColor *c = &t->color[x->buffer][idx];
+    /* the channels that byte 0 and byte 2 hold */
+    unsigned c0 = x->rb_swap ? 2 : 0, c2 = 2 - c0;
+
+    switch (u->kind) {
+    case UX_FILL:
+        for (unsigned i = 0; i < n; i++) {
+            memcpy(p + i * cpp, u->fill, cpp);
+        }
+        break;
+    case UX_STORE_RGBA8:
+        for (unsigned i = 0; i < n; i++) {
+            stl_le_p(p + i * 4, to_unorm8(c[i].f[c0]) |
+                                to_unorm8(c[i].f[1]) << 8 |
+                                to_unorm8(c[i].f[c2]) << 16 |
+                                to_unorm8(c[i].f[3]) << 24);
+        }
+        break;
+    case UX_LOAD_RGBA8:
+        for (unsigned i = 0; i < n; i++) {
+            uint32_t v = ldl_le_p(p + i * 4);
+            c[i].f[c0] = (float)(v & 0xff) / 255.0f;
+            c[i].f[1] = (float)((v >> 8) & 0xff) / 255.0f;
+            c[i].f[c2] = (float)((v >> 16) & 0xff) / 255.0f;
+            c[i].f[3] = x->force_a1 ? 1.0f : (float)(v >> 24) / 255.0f;
+        }
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
 static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                      const uint8_t *packet, bool store)
 {
@@ -818,6 +866,10 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         x.fmt = OF_S8;
     }
     cpp = of_cpp(x.fmt);
+    if (!store) {
+        t->clean &= x.buffer < V3D_MAX_RT ? ~V3D_CLEAN_RT(x.buffer) :
+                                            ~V3D_CLEAN_ZS;
+    }
     if (x.layout == V3D_LAYOUT_RASTER) {
         stride = x.stride_or_ub;
     } else {
@@ -831,18 +883,63 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
          * a time, the pixels of a utile follow each other in memory.
          */
         uint32_t uw = v3d_utile_w(cpp), uh = v3d_utile_h(cpp);
+        UtileXfer u;
+
+        utile_setup(&u, t, f, &x, store, cpp);
         for (uint32_t by = 0; by < h; by += uh) {
             for (uint32_t bx = 0; bx < w; bx += uw) {
                 uint32_t base = x.addr +
                     v3d_tiled_offset(x.layout, cpp, t->x0 + bx, t->y0 + by,
                                      stride, mb_h);
+                if (u.kind != UX_PIXELS && !(base & 63)) {
+                    uint8_t *p = v3d_mem_page(mem, base, store);
+                    unsigned nx = MIN(uw, w - bx), ny = MIN(uh, h - by);
+
+                    for (unsigned y = 0; y < ny; y++) {
+                        utile_row(&u, t, &x, p + y * uw * cpp,
+                                  (by + y) * V3D_TILE_GRID + bx, nx, cpp);
+                    }
+                    continue;
+                }
                 for (uint32_t py = by; py < MIN(by + uh, h); py++) {
                     for (uint32_t px = bx; px < MIN(bx + uw, w); px++) {
+                        uint32_t off = v3d_utile_off(cpp, px - bx, py - by);
+
                         xfer_va(mem, t, f, &x, store, py * V3D_TILE_GRID + px,
-                                base + utile_off(cpp, px - bx, py - by), cpp,
-                                NULL, &pg);
+                                base + off, cpp, NULL, &pg);
                     }
                 }
+            }
+        }
+        goto done;
+    }
+    if (!f->msaa && x.decimate != V3D_DECIMATE_MODE_ALL_SAMPLES &&
+        x.layout == V3D_LAYOUT_RASTER) {
+        /* the same for a raster image: up to the end of a page at a time */
+        UtileXfer u;
+
+        utile_setup(&u, t, f, &x, store, cpp);
+        for (uint32_t py = 0; py < h; py++) {
+            uint32_t my = t->y0 + py;
+            uint32_t va, px = 0;
+
+            if (x.flip_y && x.height) {
+                my = x.height - 1 - my;
+            }
+            va = x.addr + my * stride + t->x0 * cpp;
+            while (px < w) {
+                unsigned n = MIN((4096 - (va & 0xfff)) / cpp, w - px);
+                int idx = py * V3D_TILE_GRID + px;
+
+                if (u.kind != UX_PIXELS && n) {
+                    utile_row(&u, t, &x, v3d_mem_page(mem, va, store), idx, n,
+                              cpp);
+                } else {
+                    n = 1;
+                    xfer_va(mem, t, f, &x, store, idx, va, cpp, NULL, &pg);
+                }
+                px += n;
+                va += n * cpp;
             }
         }
         goto done;
@@ -1006,6 +1103,8 @@ void v3d_tlb_color_write(V3DTile *t, const V3DFrame *f,
     V3DColor res = *src;
     uint32_t wmask = (st->color_mask >> (rt * 4)) & 0xf;
     bool is_int = type_is_int(cfg->type);
+
+    t->clean &= ~V3D_CLEAN_RT(rt);
 
     if (!is_int && (st->cfg & (1u << 27)) && (st->blend_enables & (1u << rt))) {
         const V3DBlendCfg *b = &st->blend[rt];

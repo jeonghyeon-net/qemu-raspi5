@@ -68,6 +68,7 @@ struct BCM2712V3DState {
     V3DBinCache *bins;
 
     V3DPool *tile_pool;         /* host threads rendering tiles */
+    struct V3DTile **worker_tile;   /* tile buffer of each, or NULL */
     uint32_t mem_epoch;         /* bumped when memory contents may change */
 
     /* properties */

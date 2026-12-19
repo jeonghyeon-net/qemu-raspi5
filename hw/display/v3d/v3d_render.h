@@ -53,8 +53,13 @@ typedef union V3DColor {
 #define V3D_TILE_SAMPLES    (V3D_TILE_GRID * V3D_TILE_GRID)
 #define V3D_MAX_SAMPLES     4
 
+/* V3DTile.clean: buffers that hold the clear value of the frame all over */
+#define V3D_CLEAN_RT(rt)    (1u << (rt))
+#define V3D_CLEAN_ZS        (1u << V3D_MAX_RT)
+
 typedef struct V3DTile {
     int x0, y0;                 /* pixel origin of the current tile */
+    uint32_t clean;             /* V3D_CLEAN_*, reset when written */
     V3DColor color[V3D_MAX_RT][V3D_TILE_SAMPLES];
     float z[V3D_TILE_SAMPLES];
     uint8_t st[V3D_TILE_SAMPLES];

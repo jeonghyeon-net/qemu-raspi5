@@ -822,6 +822,8 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
         s->render_threads = MIN(MAX(n, 1), 32);
     }
     s->tile_pool = v3d_pool_new(s->render_threads - 1);
+    s->worker_tile = g_new0(struct V3DTile *,
+                            v3d_pool_workers(s->tile_pool));
 }
 
 static void bcm2712_v3d_unrealize(DeviceState *dev)
@@ -835,6 +837,11 @@ static void bcm2712_v3d_unrealize(DeviceState *dev)
     for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
         qemu_thread_join(&s->unit[i].thread);
     }
+    for (int i = 0; i < v3d_pool_workers(s->tile_pool); i++) {
+        g_free(s->worker_tile[i]);
+    }
+    g_free(s->worker_tile);
+    s->worker_tile = NULL;
     v3d_pool_free(s->tile_pool);
     s->tile_pool = NULL;
     qemu_bh_delete(s->irq_bh);

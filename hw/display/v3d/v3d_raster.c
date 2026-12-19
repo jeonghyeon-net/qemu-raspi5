@@ -921,6 +921,9 @@ static bool ds_test(V3DRender *r, RDraw *rd, bool back, int idx, float z)
     bool sten = st->cfg & (1u << 26);
 
     z = v3d_depth_quantize(r->f->depth_type, z);
+    if (sten || zwrite) {
+        t->clean &= ~V3D_CLEAN_ZS;
+    }
     if (sten) {
         const V3DStencilCfg *sc = &st->stencil[back ? 1 : 0];
         uint8_t s = t->st[idx];
@@ -1220,7 +1223,9 @@ static void fs_tlb_read(V3DQPU *q, uint32_t *out, bool has_cfg, uint32_t cfg)
                     continue;
                 }
                 int rt = 7 - ((spec >> 3) & 7);
-                V3DColor *c = &r->t->color[rt][idx];
+                static const V3DColor none;
+                const V3DColor *c = rt < (int)r->f->num_rts ?
+                                    &r->t->color[rt][idx] : &none;
                 if (type == 3) {
                     bool swap = spec & 2;
                     for (unsigned w = 0; w < 2 && w < words; w++) {
