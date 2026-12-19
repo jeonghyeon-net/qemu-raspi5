@@ -950,7 +950,8 @@ static const MemoryRegionOps i2s_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 1,
-        .max_access_size = 4,
+        /* split in two, low word first: a Pi 5 takes LTHR+RTHR as one */
+        .max_access_size = 8,
     },
     .impl = {
         .min_access_size = 1,
