@@ -340,6 +340,8 @@ static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *gicdev,
         qdev_prop_set_uint32(dev, "max-link-speed", 2);
         qdev_prop_set_bit(dev, "aspm-l0s", cfg[i].aspm_l0s);
         qdev_prop_set_bit(dev, "l1ss", cfg[i].l1ss);
+        qdev_prop_set_uint8(dev, "rp-revision",
+                            s->stepping >= 0xd0 ? 0x30 : 0x21);
         qdev_prop_set_bit(dev, "preinit", i == 2 && s->rp1_preinit);
         /* RP1's masters reach memory through iommu5 (CFE, DSI, ...) */
         dma = i == 2 ? bcm2712_glue_iommu_dma_mr(&s->glue, 5) :

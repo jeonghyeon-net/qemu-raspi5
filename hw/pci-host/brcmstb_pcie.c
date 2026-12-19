@@ -60,7 +60,10 @@
 #include "system/address-spaces.h"
 #include "trace.h"
 
-/* The BCM2712's root port, C1 stepping (lspci: "BCM2712 PCIe Bridge") */
+/*
+ * The BCM2712's root port (lspci: "BCM2712 PCIe Bridge"), revision 0x21
+ * on the C1 stepping and 0x30 on D0
+ */
 #define BRCMSTB_PCIE_VENDOR_ID      0x14e4      /* Broadcom */
 #define BRCMSTB_PCIE_DEVICE_ID      0x2712
 #define BRCMSTB_PCIE_REVISION       0x21
@@ -982,6 +985,7 @@ static void brcmstb_pcie_host_realize(DeviceState *dev, Error **errp)
     slot->chassis = s->domain;
     PCI_BRIDGE(&s->root)->bus_name = s->bus_name;
     s->root.l1ss = s->l1ss;
+    s->root.revision = s->rp_revision;
     if (!qdev_realize(DEVICE(&s->root), BUS(pci->bus), errp)) {
         return;
     }
@@ -1147,6 +1151,8 @@ static const Property brcmstb_pcie_host_properties[] = {
                        max_link_speed, 2),
     DEFINE_PROP_BOOL("aspm-l0s", BrcmstbPCIeHostState, aspm_l0s, false),
     DEFINE_PROP_BOOL("l1ss", BrcmstbPCIeHostState, l1ss, false),
+    DEFINE_PROP_UINT8("rp-revision", BrcmstbPCIeHostState, rp_revision,
+                      BRCMSTB_PCIE_REVISION),
     DEFINE_PROP_BOOL("preinit", BrcmstbPCIeHostState, preinit, false),
     DEFINE_PROP_UINT32("hw-revision", BrcmstbPCIeHostState, hw_revision,
                        0x0303),
@@ -1178,6 +1184,109 @@ static void brcmstb_pcie_host_class_init(ObjectClass *klass,
  * The root port: a type-1 header with the capabilities of the BCM2712's,
  * without a slot, and a link whose speed and width the host sets
  */
+/*
+ * What else the BCM2712's root port shows (lspci -vvv on a Pi 5): no I/O
+ * window; ASPM and the common clock under the host's control, with the
+ * slot clock; CRS software visibility and PME interrupts; completion
+ * timeout ranges A-D, LTR and OBFF via WAKE#, no TLP prefixes; 2.5 and
+ * 5 GT/s with DRS; DScale 1; SERR forwarding hardwired off; VC0 enabled
+ * for every traffic class; and with L1 substates, their timings set
+ */
+static void brcmstb_pcie_root_port_regs_init(PCIDevice *d)
+{
+    BrcmstbPCIeRootPortState *rp = BRCMSTB_PCIE_ROOT_PORT(d);
+    uint8_t *exp_cap = d->config + d->exp.exp_cap;
+    uint8_t *exp_wmask = d->wmask + d->exp.exp_cap;
+    uint8_t *aer = d->config + BRCMSTB_PCIE_AER_OFFSET;
+
+    pci_set_word(d->wmask + PCI_IO_BASE, 0);
+    pci_set_word(d->wmask + PCI_IO_BASE_UPPER16, 0);
+    pci_set_word(d->wmask + PCI_IO_LIMIT_UPPER16, 0);
+    pci_word_test_and_clear_mask(d->wmask + PCI_BRIDGE_CONTROL,
+                                 PCI_BRIDGE_CTL_SERR);
+
+    /* error reporting is the root complex's: these stay clear */
+    pci_word_test_and_clear_mask(exp_wmask + PCI_EXP_DEVCTL,
+                                 PCI_EXP_DEVCTL_CERE | PCI_EXP_DEVCTL_NFERE |
+                                 PCI_EXP_DEVCTL_FERE | PCI_EXP_DEVCTL_URRE);
+    pci_word_test_and_set_mask(exp_wmask + PCI_EXP_DEVCTL,
+                               PCI_EXP_DEVCTL_PAYLOAD |
+                               PCI_EXP_DEVCTL_READRQ |
+                               PCI_EXP_DEVCTL_RELAX_EN |
+                               PCI_EXP_DEVCTL_AUX_PME |
+                               PCI_EXP_DEVCTL_NOSNOOP_EN);
+    pci_word_test_and_set_mask(exp_wmask + PCI_EXP_LNKCTL,
+                               PCI_EXP_LNKCTL_ASPMC | PCI_EXP_LNKCTL_CCC);
+    pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA, PCI_EXP_LNKSTA_SLC);
+    pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKSTA,
+                                 PCI_EXP_LNKSTA_DLLLA);
+    pci_word_test_and_set_mask(exp_cap + PCI_EXP_RTCAP,
+                               PCI_EXP_RTCAP_CRSVIS);
+    pci_word_test_and_set_mask(exp_wmask + PCI_EXP_RTCTL,
+                               PCI_EXP_RTCTL_PMEIE | PCI_EXP_RTCTL_CRSSVE);
+    pci_long_test_and_clear_mask(exp_cap + PCI_EXP_DEVCAP2,
+                                 PCI_EXP_DEVCAP2_EFF |
+                                 PCI_EXP_DEVCAP2_EETLPP);
+    pci_long_test_and_set_mask(exp_cap + PCI_EXP_DEVCAP2,
+                               0xf /* completion timeout ranges A-D */ |
+                               PCI_EXP_DEVCAP2_COMP_TMOUT_DIS |
+                               PCI_EXP_DEVCAP2_LTR |
+                               PCI_EXP_DEVCAP2_OBFF_WAKE);
+    pci_word_test_and_clear_mask(exp_wmask + PCI_EXP_DEVCTL2,
+                                 PCI_EXP_DEVCTL2_EETLPPB);
+    pci_set_long(exp_cap + PCI_EXP_LNKCAP2,
+                 PCI_EXP_LNKCAP2_SLS_2_5GB | PCI_EXP_LNKCAP2_SLS_5_0GB |
+                 BIT(31) /* DRS supported */);
+    pci_set_word(exp_cap + PCI_EXP_LNKSTA2, 4 << 12);  /* "Link Up - Present" */
+
+    pci_word_test_and_set_mask(d->config + d->pm_cap + PCI_PM_CTRL,
+                               1 << 13);              /* DScale 1 */
+
+    pci_long_test_and_clear_mask(aer + PCI_ERR_UNCOR_MASK,
+                                 PCI_ERR_UNC_TLP_PRF_BLOCKED);
+    pci_long_test_and_clear_mask(aer + PCI_ERR_COR_MASK,
+                                 PCI_ERR_COR_INTERNAL |
+                                 PCI_ERR_COR_HL_OVERFLOW);
+    pci_long_test_and_clear_mask(aer + PCI_ERR_CAP, PCI_ERR_CAP_MHRC);
+    pci_long_test_and_clear_mask(d->wmask + BRCMSTB_PCIE_AER_OFFSET +
+                                 PCI_ERR_CAP, PCI_ERR_CAP_MHRE);
+
+    /* VC0: enabled, TC0-7 mapped to it */
+    pci_set_long(d->config + BRCMSTB_PCIE_VC_OFFSET + PCI_VC_RES_CTRL,
+                 PCI_VC_RES_CTRL_ENABLE | 0xff);
+    if (rp->l1ss) {
+        /* T_CommonMode 1us; T_POWER_ON 10us */
+        pci_long_test_and_set_mask(d->config + BRCMSTB_PCIE_L1SS_OFFSET +
+                                   PCI_L1SS_CTL1, 1 << 8);
+        pci_set_long(d->config + BRCMSTB_PCIE_L1SS_OFFSET + PCI_L1SS_CTL2,
+                     1 | 1 << 3);
+    }
+}
+
+/*
+ * At reset: no I/O window (base and limit read zero), the memory window
+ * the boot firmware leaves (bus 0x80000000-0xbfffffff), relaxed ordering,
+ * no snoop and aux power PM on, 512-byte reads, ASPM off
+ */
+static void brcmstb_pcie_root_port_reset_hold(Object *obj, ResetType type)
+{
+    BrcmstbPCIeRootPortClass *brpc = BRCMSTB_PCIE_ROOT_PORT_GET_CLASS(obj);
+    PCIDevice *d = PCI_DEVICE(obj);
+    uint8_t *exp_cap = d->config + d->exp.exp_cap;
+
+    if (brpc->parent_phases.hold) {
+        brpc->parent_phases.hold(obj, type);
+    }
+    pci_set_word(d->config + PCI_IO_BASE, 0);
+    pci_set_word(d->config + PCI_MEMORY_BASE, 0x8000);
+    pci_set_word(d->config + PCI_MEMORY_LIMIT, 0xbff0);
+    pci_set_word(exp_cap + PCI_EXP_DEVCTL,
+                 PCI_EXP_DEVCTL_RELAX_EN | PCI_EXP_DEVCTL_AUX_PME |
+                 PCI_EXP_DEVCTL_NOSNOOP_EN | PCI_EXP_DEVCTL_READRQ_512B);
+    pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKCTL,
+                                 PCI_EXP_LNKCTL_ASPMC);
+}
+
 static void brcmstb_pcie_root_port_realize(PCIDevice *d, Error **errp)
 {
     BrcmstbPCIeRootPortClass *rpc = BRCMSTB_PCIE_ROOT_PORT_GET_CLASS(d);
@@ -1187,10 +1296,13 @@ static void brcmstb_pcie_root_port_realize(PCIDevice *d, Error **errp)
     uint8_t ssvid;
 
     PCIE_SLOT(d)->hotplug = false;
-    d->cap_present &= ~QEMU_PCIE_SLTCAP_PCP;
+    d->cap_present &= ~(QEMU_PCIE_SLTCAP_PCP | QEMU_PCIE_LNKSTA_DLLLA);
     rpc->parent_realize(d, errp);
     if (*errp) {
         return;
+    }
+    if (rp->revision) {
+        pci_config_set_revision(d->config, rp->revision);
     }
 
     /* No slot: the link goes to a connector or a soldered-down device */
@@ -1289,6 +1401,8 @@ static void brcmstb_pcie_root_port_realize(PCIDevice *d, Error **errp)
     pcie_add_capability(d, PCI_EXT_CAP_ID_SECPCI, 1,
                         BRCMSTB_PCIE_SPCIE_OFFSET,
                         PCI_SECPCI_LE_CTRL + 2 * 16);
+
+    brcmstb_pcie_root_port_regs_init(d);
 }
 
 static const VMStateDescription vmstate_brcmstb_pcie_root_port = {
@@ -1317,6 +1431,9 @@ static void brcmstb_pcie_root_port_class_init(ObjectClass *klass,
 
     brpc->parent_realize = k->realize;
     k->realize = brcmstb_pcie_root_port_realize;
+    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL,
+                                       brcmstb_pcie_root_port_reset_hold,
+                                       NULL, &brpc->parent_phases);
     k->vendor_id = BRCMSTB_PCIE_VENDOR_ID;
     k->device_id = BRCMSTB_PCIE_DEVICE_ID;
     k->revision = BRCMSTB_PCIE_REVISION;

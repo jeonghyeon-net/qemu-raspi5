@@ -39,6 +39,7 @@ struct BrcmstbPCIeRootPortState {
     PCIESlot parent_obj;
 
     bool l1ss;                  /* has the L1 PM Substates capability */
+    uint8_t revision;           /* by stepping: 0x21 C1, 0x30 D0 */
 };
 
 struct BrcmstbPCIeRootPortClass {
@@ -47,6 +48,7 @@ struct BrcmstbPCIeRootPortClass {
 
     /*< public >*/
     void (*parent_realize)(PCIDevice *dev, Error **errp);
+    ResettablePhases parent_phases;
 };
 
 /*
@@ -99,6 +101,7 @@ struct BrcmstbPCIeHostState {
     uint32_t max_link_speed;    /* PCIe generation */
     bool aspm_l0s;
     bool l1ss;                  /* L1 PM Substates */
+    uint8_t rp_revision;        /* the root port's revision ID */
     bool preinit;               /* start as the boot firmware leaves it */
     uint32_t hw_revision;       /* MISC_REVISION */
     MemoryRegion *dma_mr;
