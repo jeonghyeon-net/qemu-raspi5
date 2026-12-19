@@ -372,6 +372,9 @@ config RASPI5
     select DW_APB_SSI # RP1 SPI0-8
     select PISOUND # Pisound HAT
     select IMX219 # camera module v2
+    select SONY_CCS # camera module 3 (imx708), HQ (imx477), AI (imx500)
+    select IMX296 # global shutter camera
+    select RP2040_GPIO_BRIDGE # AI camera
     select RP1_CFE # RP1 CSI-2 receivers + PiSP FE
     select PISP_BE # BCM2712 ISP back end
     select RP1_DISPLAY # RP1 DSI/DPI/VEC, 7" Touch Display

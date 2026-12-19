@@ -25,7 +25,10 @@
 #include "hw/display/rp1_display.h"
 #include "hw/display/rpi_touch_display2.h"
 #include "hw/i2c/i2c.h"
+#include "hw/media/dw9807.h"
 #include "hw/media/rp1_cfe.h"
+#include "hw/media/sony_ccs.h"
+#include "hw/misc/rp2040_gpio_bridge.h"
 #include "chardev/char.h"
 #include "hw/sd/sd.h"
 #include "hw/char/bcm43xx_bt.h"
@@ -180,32 +183,90 @@ static void raspi5_attach_hat(Raspi5bMachineState *s)
 
 /*
  * Camera modules on the two CAM/DISP connectors: CAM1 (the overlays'
- * default) is wired to RP1 I2C4 and csi1, CAM0 to I2C6 and csi0.
+ * default) is wired to RP1 I2C4 and csi1, CAM0 to I2C6 and csi0.  The
+ * Camera Module 3 (imx708) has its lens's focus motor next to the sensor
+ * on the same I2C bus, the AI Camera (imx500) its RP2040 bridge.
  */
+static const struct {
+    const char *name;
+    const char *type;
+    uint8_t addr;
+    bool wide, noir, mono;
+    bool vcm;                   /* DW9817 focus motor at 0x0c */
+    bool bridge;                /* RP2040 GPIO/SPI bridge at 0x40 */
+} raspi5_cameras[] = {
+    { "imx219", "imx219", 0x10 },
+    { "imx708", TYPE_IMX708, 0x1a, .vcm = true },
+    { "imx708-wide", TYPE_IMX708, 0x1a, .wide = true, .vcm = true },
+    { "imx708-noir", TYPE_IMX708, 0x1a, .noir = true, .vcm = true },
+    { "imx708-wide-noir", TYPE_IMX708, 0x1a, .wide = true, .noir = true,
+      .vcm = true },
+    { "imx477", TYPE_IMX477, 0x1a },
+    { "imx296", "imx296", 0x1a },
+    { "imx296-mono", "imx296", 0x1a, .mono = true },
+    { "imx500", TYPE_IMX500, 0x1a, .bridge = true },
+};
+
 static void raspi5_attach_cameras(Raspi5bMachineState *s)
 {
     static const int i2c_bus[2] = { 6, 4 };
     RP1State *rp1 = s->soc.rp1;
 
     for (int i = 0; i < 2; i++) {
+        I2CBus *bus = rp1->i2c[i2c_bus[i]].bus;
         I2CSlave *sensor;
+        int m = -1;
 
         if (!s->cam[i] || !strcmp(s->cam[i], "none")) {
             continue;
         }
-        if (strcmp(s->cam[i], "imx219")) {
+        for (int j = 0; j < ARRAY_SIZE(raspi5_cameras); j++) {
+            if (!strcmp(s->cam[i], raspi5_cameras[j].name)) {
+                m = j;
+            }
+        }
+        if (m < 0) {
+            g_autoptr(GString) names = g_string_new("none");
+
+            for (int j = 0; j < ARRAY_SIZE(raspi5_cameras); j++) {
+                g_string_append_printf(names, ", %s", raspi5_cameras[j].name);
+            }
             error_report("raspi5b: cam%d: unknown camera '%s' (supported: "
-                         "none, imx219)", i, s->cam[i]);
+                         "%s)", i, s->cam[i], names->str);
             exit(1);
         }
-        sensor = i2c_slave_new("imx219", 0x10);
+        sensor = i2c_slave_new(raspi5_cameras[m].type, raspi5_cameras[m].addr);
         if (s->cam_image) {
             qdev_prop_set_string(DEVICE(sensor), "image", s->cam_image);
         }
+        if (raspi5_cameras[m].wide) {
+            qdev_prop_set_bit(DEVICE(sensor), "wide", true);
+        }
+        if (raspi5_cameras[m].noir) {
+            qdev_prop_set_bit(DEVICE(sensor), "noir", true);
+        }
+        if (raspi5_cameras[m].mono) {
+            qdev_prop_set_bit(DEVICE(sensor), "mono", true);
+        }
+        if (raspi5_cameras[m].vcm) {
+            I2CSlave *vcm = i2c_slave_new(TYPE_DW9807, 0x0c);
+
+            object_property_add_child(OBJECT(s), i ? "camera1-vcm" :
+                                      "camera0-vcm", OBJECT(vcm));
+            i2c_slave_realize_and_unref(vcm, bus, &error_fatal);
+            object_property_set_link(OBJECT(sensor), "vcm", OBJECT(vcm),
+                                     &error_abort);
+        }
+        if (raspi5_cameras[m].bridge) {
+            I2CSlave *bridge = i2c_slave_new(TYPE_RP2040_GPIO_BRIDGE, 0x40);
+
+            object_property_add_child(OBJECT(s), i ? "camera1-bridge" :
+                                      "camera0-bridge", OBJECT(bridge));
+            i2c_slave_realize_and_unref(bridge, bus, &error_fatal);
+        }
         object_property_add_child(OBJECT(s), i ? "camera1" : "camera0",
                                   OBJECT(sensor));
-        i2c_slave_realize_and_unref(sensor, rp1->i2c[i2c_bus[i]].bus,
-                                    &error_fatal);
+        i2c_slave_realize_and_unref(sensor, bus, &error_fatal);
         rp1_cfe_connect_sensor(&s->soc.cfe[i], OBJECT(sensor));
     }
 }
@@ -1036,13 +1097,16 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "cam0", raspi5_get_cam0,
                                   raspi5_set_cam0);
     object_class_property_set_description(oc, "cam0",
-        "Camera on CAM/DISP 0: none (default) or imx219 (I2C6, csi0; use "
-        "with dtoverlay=imx219,cam0)");
+        "Camera on CAM/DISP 0 (I2C6, csi0): none (default), imx219 "
+        "(Camera Module 2), imx708[-wide][-noir] (Camera Module 3), imx477 "
+        "(HQ Camera), imx296[-mono] (Global Shutter Camera), imx500 (AI "
+        "Camera, image only); use with "
+        "camera_auto_detect=1 or the sensor's overlay and ,cam0");
     object_class_property_add_str(oc, "cam1", raspi5_get_cam1,
                                   raspi5_set_cam1);
     object_class_property_set_description(oc, "cam1",
-        "Camera on CAM/DISP 1: none (default) or imx219 (I2C4, csi1; use "
-        "with dtoverlay=imx219)");
+        "Camera on CAM/DISP 1 (I2C4, csi1): as cam0; use with "
+        "camera_auto_detect=1 or the sensor's overlay");
     object_class_property_add_str(oc, "cam-image", raspi5_get_cam_image,
                                   raspi5_set_cam_image);
     object_class_property_set_description(oc, "cam-image",
