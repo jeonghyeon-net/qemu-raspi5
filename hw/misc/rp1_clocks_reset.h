@@ -1,7 +1,8 @@
 /*
  * RP1 clock manager register values at Linux handoff, recorded on a
  * Raspberry Pi 500+ (docs/system/arm/evidence/pi500p-rp1-clocks-20261212.txt).
- * Generated; registers not listed reset to zero.
+ * Generated; registers not listed reset to zero.  The video PLL's feedback
+ * divider is left unprogrammed, as on a Pi 5 (clk_summary: pll_video* 0 Hz).
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 static const struct {
@@ -167,7 +168,6 @@ static const struct {
     { 0x0c04c, 0x00000001 },
     { 0x10000, 0x80000001 },
     { 0x10004, 0x00000004 },
-    { 0x10008, 0x00000014 },
     { 0x10010, 0x00077000 },
     { 0x10014, 0x80010000 },
     { 0x10018, 0x00010000 },
