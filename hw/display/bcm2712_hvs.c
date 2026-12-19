@@ -1086,6 +1086,36 @@ static void pv_update_timer(BCM2712HVSOutput *o)
     }
 }
 
+bool bcm2712_hvs_output_mode(BCM2712HVSState *s, int n, BCM2712HVSMode *m)
+{
+    BCM2712HVSOutput *o;
+    uint32_t ha, hb, va, vb;
+
+    if (n < 0 || n >= BCM2712_HVS_OUTPUTS) {
+        return false;
+    }
+    o = &s->out[n];
+    if (!pv_running(o) ||
+        (s->hdmi[n] && !bcm2712_hdmi_connected(s->hdmi[n]))) {
+        return false;
+    }
+    ha = o->regs[PV_HORZA / 4];
+    hb = o->regs[PV_HORZB / 4];
+    va = o->regs[PV_VERTA / 4];
+    vb = o->regs[PV_VERTB / 4];
+    /* HORZA: back porch, sync; HORZB: front porch, active (VERT alike) */
+    m->hactive = hb & 0xffff;
+    m->vactive = vb & 0xffff;
+    m->htotal = (ha >> 16) + (ha & 0xffff) + (hb >> 16) + m->hactive;
+    m->vtotal = (va >> 16) + (va & 0xffff) + (vb >> 16) + m->vactive;
+    m->pixel_rate = s->hdmi[n] ? bcm2712_hdmi_pixel_rate(s->hdmi[n]) : 0;
+    if (!m->pixel_rate && o->period_ns) {
+        m->pixel_rate = (uint64_t)m->htotal * m->vtotal *
+                        NANOSECONDS_PER_SECOND / o->period_ns;
+    }
+    return true;
+}
+
 /* Start of vertical front porch: a new frame for the HVS, and vblank */
 static void pv_tick(void *opaque)
 {

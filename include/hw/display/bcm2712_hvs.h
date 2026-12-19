@@ -95,4 +95,14 @@ struct BCM2712HVSState {
     MemoryRegion *dma_mr;       /* the HVS's view: behind iommu4 */
 };
 
+/* The video timing a pixel valve sends, for the firmware's reports */
+typedef struct BCM2712HVSMode {
+    uint32_t hactive, vactive;
+    uint32_t htotal, vtotal;
+    uint64_t pixel_rate;        /* Hz */
+} BCM2712HVSMode;
+
+/* Whether output @n (pixel valve / HDMI port) runs, and its timing */
+bool bcm2712_hvs_output_mode(BCM2712HVSState *s, int n, BCM2712HVSMode *m);
+
 #endif /* HW_DISPLAY_BCM2712_HVS_H */
