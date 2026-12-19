@@ -102,8 +102,7 @@ void v3d_report_ct_progress(BCM2712V3DState *s, int ct, uint32_t ca)
 /* Signal progress inside a long-running list (the kernel also watches RA) */
 void v3d_report_ct_tick(BCM2712V3DState *s, int ct)
 {
-    qatomic_set(&CORE(V3D_CLE_CT0RA + 4 * ct),
-                qatomic_read(&CORE(V3D_CLE_CT0RA + 4 * ct)) + 4);
+    qatomic_add(&CORE(V3D_CLE_CT0RA + 4 * ct), 4);
 }
 
 void v3d_report_csd_progress(BCM2712V3DState *s, uint32_t batches_left)
@@ -184,6 +183,8 @@ static void *v3d_worker(void *opaque)
         }
         u->busy = true;
         qemu_mutex_unlock(&s->lock);
+        /* jobs see what earlier jobs and the CPU wrote: drop texel caches */
+        qatomic_inc(&s->mem_epoch);
 
         v3d_dbg(s, V3D_DBG_JOBS, "job %d start r0=%08x r1=%08x\n",
                 job->type, job->r[0], job->r[1]);
@@ -678,7 +679,7 @@ uint8_t *v3d_mem_page(V3DMem *m, uint32_t va, bool write)
     V3DMapping *map;
     uint64_t pa;
 
-    if (m->fast[idx].tag == page + 1 && !write) {
+    if (m->fast[idx].tag == page + 1 && (!write || m->fast[idx].written)) {
         return m->fast[idx].host + (va & 0xfff);
     }
     map = g_hash_table_lookup(m->pages, GUINT_TO_POINTER(page));
@@ -721,6 +722,7 @@ uint8_t *v3d_mem_page(V3DMem *m, uint32_t va, bool write)
         map->written = true;
     }
     m->fast[idx].tag = page + 1;
+    m->fast[idx].written = map->written;
     m->fast[idx].host = map->host;
     return map->host + (va & 0xfff);
 }
@@ -811,6 +813,12 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
         qemu_thread_create(&s->unit[i].thread, names[i], v3d_worker,
                            &s->unit[i], QEMU_THREAD_JOINABLE);
     }
+    if (!s->render_threads) {
+        /* half the host CPUs, leaving the rest to the vCPUs */
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        s->render_threads = MIN(MAX(n / 2, 1), 8);
+    }
+    s->tile_pool = v3d_pool_new(s->render_threads - 1);
 }
 
 static void bcm2712_v3d_unrealize(DeviceState *dev)
@@ -824,6 +832,8 @@ static void bcm2712_v3d_unrealize(DeviceState *dev)
     for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
         qemu_thread_join(&s->unit[i].thread);
     }
+    v3d_pool_free(s->tile_pool);
+    s->tile_pool = NULL;
     qemu_bh_delete(s->irq_bh);
 }
 
@@ -832,6 +842,7 @@ static const Property bcm2712_v3d_props[] = {
     DEFINE_PROP_UINT32("compat-rev", BCM2712V3DState, compat_rev, 0),
     DEFINE_PROP_BOOL("exec", BCM2712V3DState, exec, true),
     DEFINE_PROP_UINT32("debug", BCM2712V3DState, debug, 0),
+    DEFINE_PROP_UINT32("render-threads", BCM2712V3DState, render_threads, 0),
     DEFINE_PROP_LINK("dma-mr", BCM2712V3DState, dma_mr, TYPE_MEMORY_REGION,
                      MemoryRegion *),
 };

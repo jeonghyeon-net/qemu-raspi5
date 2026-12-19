@@ -22,6 +22,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712V3DState, BCM2712_V3D)
 
 typedef struct V3DJob V3DJob;
 typedef struct V3DBinCache V3DBinCache;
+typedef struct V3DPool V3DPool;
 typedef struct BCM2712V3DState BCM2712V3DState;
 
 /* One per hardware unit (binner, renderer, CSD, TFU): they run concurrently */
@@ -66,11 +67,15 @@ struct BCM2712V3DState {
     QemuMutex bins_lock;
     V3DBinCache *bins;
 
+    V3DPool *tile_pool;         /* host threads rendering tiles */
+    uint32_t mem_epoch;         /* bumped when memory contents may change */
+
     /* properties */
     uint32_t rev;
     uint32_t compat_rev;
     bool exec;                  /* execute jobs (false: complete them empty) */
     uint32_t debug;
+    uint32_t render_threads;    /* threads rendering tiles, 0: automatic */
 };
 
 #endif

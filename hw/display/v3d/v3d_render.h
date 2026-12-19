@@ -195,6 +195,7 @@ void v3d_bin_release(BCM2712V3DState *s, V3DBinList *b, bool consumed);
 
 /* Tile buffer (v3d_tlb.c) */
 void v3d_tlb_rt_setup(V3DRTConfig *rt);
+void v3d_tlb_copy(V3DTile *dst, const V3DTile *src, const V3DFrame *f);
 void v3d_tlb_clear(V3DTile *t, const V3DFrame *f, bool color, bool zs);
 void v3d_tlb_load(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                   const uint8_t *packet);
@@ -209,7 +210,9 @@ void v3d_tlb_color_write(V3DTile *t, const V3DFrame *f,
 typedef struct V3DRender V3DRender;
 V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
                           V3DTile *tile, V3DBinList *bin);
-void v3d_render_tile(V3DRender *r, int tx, int ty, unsigned layer);
+void v3d_render_prepare(V3DRender *r);
+void v3d_render_tile(V3DRender *shared, V3DTile *tile, V3DMem *mem,
+                     int tx, int ty, unsigned layer);
 void v3d_render_free(V3DRender *r);
 void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
                  V3DTFState *tf);

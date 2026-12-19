@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/log.h"
 #include "v3d_render.h"
 #include "v3d_tiling.h"
@@ -62,6 +63,10 @@ typedef struct RDraw {
     GArray *verts;              /* RVert */
     GArray *vary;               /* uint32_t, nvary per vertex */
     GArray *prims;              /* RPrim */
+    /* primitives touching each tile: tile_prims[tile_start[t]...] */
+    uint32_t *tile_start;
+    uint32_t *tile_prims;
+    unsigned tiles_x, tiles_y;
     uint64_t samples_passed;
     bool prepared;
 } RDraw;
@@ -907,6 +912,8 @@ typedef struct FSCtx {
     uint32_t rcfg;
     unsigned rleft, rn;
     uint32_t rbuf[4 * V3D_MAX_SAMPLES][V3D_LANES];
+    V3DQPU *q;                  /* fragment shader state, reused */
+    uint64_t samples;           /* passing samples of the current draw */
 } FSCtx;
 
 /* Number of samples per pixel in the tile buffer */
@@ -1040,7 +1047,7 @@ static void fs_apply_write(V3DQPU *q, FSCtx *x, uint16_t lanes)
                     z = MIN(MAX(z, 0.0f), 1.0f);
                 }
                 if (ds_test(r, rd, x->p->back, lane_idx(x, l, smp), z)) {
-                    rd->samples_passed++;
+                    x->samples++;
                 } else {
                     m &= ~(1u << smp);
                 }
@@ -1231,7 +1238,7 @@ static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
                     x->smask[l] &= ~(1u << smp);
                 }
             }
-            rd->samples_passed += ctpop8(x->smask[l]);
+            x->samples += ctpop8(x->smask[l]);
             if (!x->smask[l]) {
                 cov &= ~(1u << l);
             }
@@ -1241,7 +1248,10 @@ static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
         return;
     }
 
-    q = g_new(V3DQPU, 1);
+    if (!x->q) {
+        x->q = g_new(V3DQPU, 1);
+    }
+    q = x->q;
     for (int pass = 0; pass < passes; pass++) {
         uint16_t pcov = 0;
         for (int l = 0; l < V3D_LANES; l++) {
@@ -1291,7 +1301,6 @@ static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
                           rd->rec.fragment_shader_code_address);
         }
     }
-    g_free(q);
     if ((++r->fs_batches & 0x3ff) == 0) {
         v3d_report_ct_tick(r->s, 1);
     }
@@ -1652,24 +1661,91 @@ V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
     return r;
 }
 
-void v3d_render_tile(V3DRender *r, int tx, int ty, unsigned layer)
+/* Sort the primitives of a draw into per-tile lists, keeping their order */
+static void bin_prims(V3DRender *r, RDraw *rd)
+{
+    unsigned tw = DIV_ROUND_UP(r->f->width, r->f->tile_w);
+    unsigned th = DIV_ROUND_UP(r->f->height, r->f->tile_h);
+    unsigned n = tw * th;
+    uint32_t total = 0;
+
+    if (!rd->prims || !rd->prims->len || !n) {
+        return;
+    }
+    rd->tiles_x = tw;
+    rd->tiles_y = th;
+    rd->tile_start = g_new0(uint32_t, n + 1);
+    for (int pass = 0; pass < 2; pass++) {
+        for (unsigned k = 0; k < rd->prims->len; k++) {
+            RPrim *p = &g_array_index(rd->prims, RPrim, k);
+            unsigned x1 = MIN(p->tx1, tw - 1), y1 = MIN(p->ty1, th - 1);
+            for (unsigned ty = p->ty0; ty <= y1; ty++) {
+                for (unsigned tx = p->tx0; tx <= x1; tx++) {
+                    unsigned t = ty * tw + tx;
+                    if (pass == 0) {
+                        rd->tile_start[t + 1]++;
+                    } else {
+                        rd->tile_prims[rd->tile_start[t]++] = k;
+                    }
+                }
+            }
+        }
+        if (pass == 0) {
+            for (unsigned t = 0; t < n; t++) {
+                rd->tile_start[t + 1] += rd->tile_start[t];
+            }
+            total = rd->tile_start[n];
+            rd->tile_prims = g_new(uint32_t, MAX(total, 1));
+        }
+    }
+    /* the fill pass advanced each start to the next tile's start */
+    memmove(rd->tile_start + 1, rd->tile_start, n * sizeof(uint32_t));
+    rd->tile_start[0] = 0;
+}
+
+/* Shade and bin the vertices of all draws (before rendering in parallel) */
+void v3d_render_prepare(V3DRender *r)
+{
+    for (unsigned i = 0; i < r->ndraws; i++) {
+        if (!r->draws[i].prepared) {
+            prepare_draw(r, &r->draws[i]);
+            bin_prims(r, &r->draws[i]);
+        }
+    }
+}
+
+/*
+ * Render one tile into tile, with memory accesses through mem. Different
+ * tiles can be rendered concurrently once the draws are prepared.
+ */
+void v3d_render_tile(V3DRender *shared, V3DTile *tile, V3DMem *mem,
+                     int tx, int ty, unsigned layer)
 {
     FSCtx *x = g_new0(FSCtx, 1);
+    V3DRender view = *shared;
+    V3DRender *r = &view;
 
+    v3d_render_prepare(shared);
+    r->t = tile;
+    r->mem = mem;
+    r->fs_batches = 0;
     x->r = r;
     for (unsigned i = 0; i < r->ndraws; i++) {
         RDraw *rd = &r->draws[i];
         Bounds bd;
 
-        if (!rd->prepared) {
-            prepare_draw(r, rd);
-        }
         tile_bounds(r, rd, &bd);
         if (bd.x0 >= bd.x1 || bd.y0 >= bd.y1) {
             continue;
         }
         x->rd = rd;
-        for (unsigned k = 0; k < rd->prims->len; k++) {
+        if (!rd->tile_start || tx < 0 || ty < 0 ||
+            tx >= (int)rd->tiles_x || ty >= (int)rd->tiles_y) {
+            continue;
+        }
+        unsigned t = ty * rd->tiles_x + tx;
+        for (unsigned j = rd->tile_start[t]; j < rd->tile_start[t + 1]; j++) {
+            unsigned k = rd->tile_prims[j];
             RPrim *p = &g_array_index(rd->prims, RPrim, k);
             if (tx < p->tx0 || tx > p->tx1 || ty < p->ty0 || ty > p->ty1 ||
                 p->layer != layer) {
@@ -1688,7 +1764,12 @@ void v3d_render_tile(V3DRender *r, int tx, int ty, unsigned layer)
                 break;
             }
         }
+        if (x->samples) {
+            qatomic_add(&rd->samples_passed, x->samples);
+            x->samples = 0;
+        }
     }
+    g_free(x->q);
     g_free(x);
 }
 
@@ -1701,6 +1782,8 @@ void v3d_render_free(V3DRender *r)
             v3d_st32(r->mem, qa, v3d_ld32(r->mem, qa) +
                      (uint32_t)rd->samples_passed);
         }
+        g_free(rd->tile_start);
+        g_free(rd->tile_prims);
         if (rd->verts) {
             g_array_free(rd->verts, true);
             g_array_free(rd->vary, true);

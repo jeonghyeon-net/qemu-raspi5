@@ -328,6 +328,25 @@ void v3d_tlb_clear(V3DTile *t, const V3DFrame *f, bool color, bool zs)
     }
 }
 
+/* Copy the tile buffer contents the frame uses */
+void v3d_tlb_copy(V3DTile *dst, const V3DTile *src, const V3DFrame *f)
+{
+    int gw, gh;
+
+    tile_grid(f, &gw, &gh);
+    dst->x0 = src->x0;
+    dst->y0 = src->y0;
+    for (int y = 0; y < gh; y++) {
+        unsigned o = y * V3D_TILE_GRID;
+        for (unsigned rt = 0; rt < f->num_rts && rt < V3D_MAX_RT; rt++) {
+            memcpy(&dst->color[rt][o], &src->color[rt][o],
+                   gw * sizeof(V3DColor));
+        }
+        memcpy(&dst->z[o], &src->z[o], gw * sizeof(float));
+        memcpy(&dst->st[o], &src->st[o], gw);
+    }
+}
+
 /* Output image formats */
 enum {
     OF_SRGB8_ALPHA8 = 0, OF_SRGB = 1, OF_RGB10_A2UI = 2, OF_RGB10_A2 = 3,

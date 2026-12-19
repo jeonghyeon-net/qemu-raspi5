@@ -696,7 +696,21 @@ typedef struct RenderCtx {
     int layer;                  /* layer of the bin list being rendered */
     uint32_t tl_block;          /* initial tile list block size, bytes */
     int tx, ty;
+    /* tiles of supertiles waiting to be rendered in parallel */
+    GArray *pending;            /* uint32_t ty << 16 | tx */
+    GHashTable *pending_set;
+    /* per pool worker: tile buffer and memory view */
+    struct RenderWorker *workers;
+    V3DTile *snap;              /* the tile buffer when the batch started */
+    uint64_t batch;
 } RenderCtx;
+
+typedef struct RenderWorker {
+    V3DTile *tile;
+    V3DMem mem;
+    bool mem_init;
+    uint64_t batch;             /* batch whose tile buffer state it has */
+} RenderWorker;
 
 static void render_finish_cfg(RenderCtx *c)
 {
@@ -823,7 +837,8 @@ static bool tile_packet(RenderCtx *c, const uint8_t *p)
                 c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile,
                                            c->bin);
             }
-            v3d_render_tile(c->render, c->tx, c->ty, c->layer);
+            v3d_render_tile(c->render, c->tile, c->mem, c->tx, c->ty,
+                            c->layer);
         }
         return true;
     case OP_END_OF_LOADS:
@@ -863,6 +878,78 @@ static void run_generic_tile_list(RenderCtx *c, int tx, int ty)
     }
 }
 
+/* Render a pending tile on pool worker w */
+static void render_pending_tile(void *opaque, int w, int item)
+{
+    RenderCtx *c = opaque;
+    RenderWorker *rw = &c->workers[w];
+    uint32_t t = g_array_index(c->pending, uint32_t, item);
+    RenderCtx tc = *c;
+
+    if (v3d_job_aborted(c->s, c->job)) {
+        return;
+    }
+    if (w) {
+        if (!rw->tile) {
+            rw->tile = g_new0(V3DTile, 1);
+        }
+        if (!rw->mem_init) {
+            v3d_mem_init(&rw->mem, c->s, c->job);
+            rw->mem_init = true;
+        }
+        if (rw->batch != c->batch) {
+            /*
+             * Tiles start with what the previous tile left in the tile
+             * buffer (normally cleared at its end): start from the state
+             * the buffer had when the batch began.
+             */
+            v3d_tlb_copy(rw->tile, c->snap, &c->f);
+            rw->batch = c->batch;
+        }
+        tc.tile = rw->tile;
+        tc.mem = &rw->mem;
+    }
+    run_generic_tile_list(&tc, t & 0xffff, t >> 16);
+    v3d_report_ct_tick(c->s, 1);
+}
+
+/* Render the pending tiles, spread over the tile pool */
+static void flush_tiles(RenderCtx *c)
+{
+    if (!c->pending->len) {
+        return;
+    }
+    render_finish_cfg(c);
+    if (c->bin && c->layer >= 0 && c->bin->draws->len) {
+        if (!c->render) {
+            c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile, c->bin);
+        }
+        v3d_render_prepare(c->render);
+    }
+    c->batch++;
+    if (c->pending->len > 1 && v3d_pool_workers(c->s->tile_pool) > 1) {
+        if (!c->snap) {
+            c->snap = g_new(V3DTile, 1);
+        }
+        v3d_tlb_copy(c->snap, c->tile, &c->f);
+    }
+    v3d_pool_run(c->s->tile_pool, c->pending->len, render_pending_tile, c);
+    g_array_set_size(c->pending, 0);
+    g_hash_table_remove_all(c->pending_set);
+}
+
+static void queue_tile(RenderCtx *c, unsigned tx, unsigned ty)
+{
+    uint32_t t = ty << 16 | tx;
+
+    if (g_hash_table_contains(c->pending_set, GUINT_TO_POINTER(t + 1))) {
+        /* the same tile again: keep the order */
+        flush_tiles(c);
+    }
+    g_array_append_val(c->pending, t);
+    g_hash_table_add(c->pending_set, GUINT_TO_POINTER(t + 1));
+}
+
 void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
 {
     V3DMem mem;
@@ -875,6 +962,9 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
     c->job = job;
     c->mem = &mem;
     c->tile = g_new0(V3DTile, 1);
+    c->pending = g_array_new(false, false, sizeof(uint32_t));
+    c->pending_set = g_hash_table_new(NULL, NULL);
+    c->workers = g_new0(RenderWorker, v3d_pool_workers(s->tile_pool));
     c->f.tile_w = c->f.tile_h = 64;
     c->st_w = c->st_h = 1;
     r.addr = job->r[0];
@@ -890,6 +980,9 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
         }
         if (v3d_job_aborted(s, job)) {
             break;
+        }
+        if (p[0] != OP_SUPERTILE_COORDINATES) {
+            flush_tiles(c);
         }
         if (tile_packet(c, p)) {
             continue;
@@ -963,8 +1056,9 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
                         (c->frame_th && ty >= c->frame_th)) {
                         continue;
                     }
-                    run_generic_tile_list(c, tx, ty);
-                    v3d_report_ct_tick(s, 1);
+                    if (c->gtl_start) {
+                        queue_tile(c, tx, ty);
+                    }
                 }
             }
             break;
@@ -986,6 +1080,17 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
         }
     }
 out:
+    flush_tiles(c);
+    for (int i = 0; i < v3d_pool_workers(s->tile_pool); i++) {
+        if (c->workers[i].mem_init) {
+            v3d_mem_finish(&c->workers[i].mem);
+        }
+        g_free(c->workers[i].tile);
+    }
+    g_free(c->workers);
+    g_free(c->snap);
+    g_array_free(c->pending, true);
+    g_hash_table_destroy(c->pending_set);
     if (c->render) {
         v3d_render_free(c->render);
     }

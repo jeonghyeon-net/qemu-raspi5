@@ -25,6 +25,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/log.h"
 #include "qemu/host-utils.h"
 #include "v3d_qpu.h"
@@ -39,7 +40,7 @@ static const struct v3d_device_info v3d71_devinfo = {
 /* ------------------------------------------------------------------ */
 /* Half floats */
 
-uint16_t v3d_f32_to_f16(float f)
+uint16_t v3d_f32_to_f16_soft(float f)
 {
     uint32_t x = v3d_fui(f);
     uint32_t sign = (x >> 16) & 0x8000;
@@ -76,7 +77,7 @@ uint16_t v3d_f32_to_f16(float f)
     return sign | h;
 }
 
-float v3d_f16_to_f32(uint16_t h)
+float v3d_f16_to_f32_soft(uint16_t h)
 {
     uint32_t sign = (uint32_t)(h & 0x8000) << 16;
     uint32_t exp = (h >> 10) & 0x1f;
@@ -307,6 +308,10 @@ static void tmu_general(V3DQPU *q, const uint32_t *addr, uint16_t cond,
     for (unsigned i = 0; i < nres; i++) {
         res[i] = v3d_tmu_push(q);
         memset(res[i], 0, sizeof(uint32_t) * V3D_LANES);
+    }
+    if (has_data || !regular) {
+        /* stores and atomics: cached texels may be stale */
+        qatomic_inc(&q->s->mem_epoch);
     }
 
     for (int l = 0; l < V3D_LANES; l++) {

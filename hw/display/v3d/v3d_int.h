@@ -187,6 +187,7 @@ typedef struct V3DMem {
     GHashTable *pages;          /* va page -> V3DMapping */
     struct {
         uint32_t tag;           /* va page + 1, 0 = empty */
+        bool written;           /* writes can take the fast path too */
         uint8_t *host;
     } fast[V3D_MEM_FAST];
     uint8_t *zero;              /* page returned for faulting accesses */
@@ -216,6 +217,13 @@ static inline void v3d_st32(V3DMem *m, uint32_t va, uint32_t v)
 
 /* Progress reporting for the kernel's hang detection (thread-safe) */
 void v3d_report_ct_progress(BCM2712V3DState *s, int ct, uint32_t ca);
+/* Tile rendering thread pool (v3d_pool.c), used by one caller at a time */
+typedef void (*V3DPoolFn)(void *opaque, int worker, int item);
+V3DPool *v3d_pool_new(int nthreads);
+void v3d_pool_free(V3DPool *p);
+int v3d_pool_workers(V3DPool *p);
+void v3d_pool_run(V3DPool *p, int nitems, V3DPoolFn fn, void *opaque);
+
 void v3d_report_ct_tick(BCM2712V3DState *s, int ct);
 void v3d_report_csd_progress(BCM2712V3DState *s, uint32_t batches_left);
 bool v3d_job_aborted(BCM2712V3DState *s, const V3DJob *job);

@@ -117,8 +117,32 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
                      const uint32_t *s_coord);
 
 /* Half-float helpers */
-uint16_t v3d_f32_to_f16(float f);
-float v3d_f16_to_f32(uint16_t h);
+uint16_t v3d_f32_to_f16_soft(float f);
+float v3d_f16_to_f32_soft(uint16_t h);
+
+/* IEEE half floats, round to nearest even; in hardware where possible */
+static inline uint16_t v3d_f32_to_f16(float f)
+{
+#ifdef __ARM_FP16_FORMAT_IEEE
+    __fp16 h = f;
+    uint16_t r;
+    memcpy(&r, &h, sizeof(r));
+    return r;
+#else
+    return v3d_f32_to_f16_soft(f);
+#endif
+}
+
+static inline float v3d_f16_to_f32(uint16_t v)
+{
+#ifdef __ARM_FP16_FORMAT_IEEE
+    __fp16 h;
+    memcpy(&h, &v, sizeof(h));
+    return h;
+#else
+    return v3d_f16_to_f32_soft(v);
+#endif
+}
 
 static inline float v3d_uif(uint32_t u)
 {

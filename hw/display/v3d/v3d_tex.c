@@ -17,6 +17,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/log.h"
 #include "qemu/host-utils.h"
 #include "v3d_qpu.h"
@@ -419,14 +420,33 @@ static uint32_t texel_addr(const TexInfo *ti, unsigned level, int x, int y,
            (ti->is_3d ? z * l->size : z * ti->array_stride);
 }
 
+/*
+ * Decoded texels, per thread: neighbouring fragments and filter taps read
+ * the same texels. Entries are valid for one memory epoch.
+ */
+#define TEXEL_CACHE_BITS 12
+typedef struct TexelCacheEntry {
+    uint64_t key;
+    uint32_t epoch;
+    Texel t;
+} TexelCacheEntry;
+
+static __thread TexelCacheEntry *texel_cache;
+
+static void fetch_texel_raw(V3DQPU *q, const TexInfo *ti, unsigned level,
+                            int x, int y, int z, Texel *o);
+
 static void fetch_texel(V3DQPU *q, const TexInfo *ti, unsigned level,
                         int x, int y, int z, Texel *o)
 {
-    uint8_t buf[16];
+    uint32_t epoch = qatomic_read(&q->s->mem_epoch);
+    unsigned bw = ti->fmt.bw, bh = ti->fmt.bh;
+    uint64_t key;
+    uint32_t h;
+    TexelCacheEntry *e;
 
     if (ti->fmt.kind == TK_UNSUPPORTED) {
-        o->f[0] = o->f[1] = o->f[2] = 0.0f;
-        o->f[3] = 1.0f;
+        fetch_texel_raw(q, ti, level, x, y, z, o);
         return;
     }
     if (ti->ts.flip_texture_x_axis) {
@@ -434,6 +454,35 @@ static void fetch_texel(V3DQPU *q, const TexInfo *ti, unsigned level,
     }
     if (ti->ts.flip_texture_y_axis) {
         y = minify(ti->height, level) - 1 - y;
+    }
+    key = texel_addr(ti, level, x / bw, y / bh, z) |
+          (uint64_t)ti->ts.texture_type << 32 |
+          (uint64_t)((x % bw) | (y % bh) << 4) << 40 | 1ull << 63;
+    if (!texel_cache) {
+        texel_cache = g_new0(TexelCacheEntry, 1u << TEXEL_CACHE_BITS);
+    }
+    h = (uint32_t)((key ^ (key >> 29)) * 0x9e3779b97f4a7c15ull >> 40);
+    e = &texel_cache[h & ((1u << TEXEL_CACHE_BITS) - 1)];
+    if (e->key == key && e->epoch == epoch) {
+        *o = e->t;
+        return;
+    }
+    fetch_texel_raw(q, ti, level, x, y, z, o);
+    e->key = key;
+    e->epoch = epoch;
+    e->t = *o;
+}
+
+/* x, y are after flipping */
+static void fetch_texel_raw(V3DQPU *q, const TexInfo *ti, unsigned level,
+                            int x, int y, int z, Texel *o)
+{
+    uint8_t buf[16];
+
+    if (ti->fmt.kind == TK_UNSUPPORTED) {
+        o->f[0] = o->f[1] = o->f[2] = 0.0f;
+        o->f[3] = 1.0f;
+        return;
     }
     if (ti->fmt.kind == TK_COMPRESSED) {
         unsigned bw = ti->fmt.bw, bh = ti->fmt.bh;
@@ -710,11 +759,35 @@ static void apply_swizzle(const TexInfo *ti, bool is_int, Texel *t)
     memcpy(t->u, out, sizeof(out));
 }
 
-static void load_tex(V3DQPU *q, uint32_t addr, TexInfo *ti, bool is_3d)
+/* Decoded texture states, per thread (the layouts are costly to compute) */
+#define TEX_CACHE_SIZE 16
+typedef struct TexCacheEntry {
+    bool valid;
+    bool is_3d;
+    uint8_t raw[V3D71_TEXTURE_SHADER_STATE_length];
+    TexInfo ti;
+} TexCacheEntry;
+
+static __thread TexCacheEntry *tex_cache;
+
+/* The decoded texture state at addr, valid until the next load_tex() */
+static const TexInfo *load_tex(V3DQPU *q, uint32_t addr, bool is_3d)
 {
     uint8_t buf[V3D71_TEXTURE_SHADER_STATE_length];
+    TexCacheEntry *e;
+    TexInfo *ti;
 
     v3d_mem_read(q->mem, addr, buf, sizeof(buf));
+    if (!tex_cache) {
+        tex_cache = g_new0(TexCacheEntry, TEX_CACHE_SIZE);
+    }
+    e = &tex_cache[((addr >> 5) ^ (addr >> 11)) % TEX_CACHE_SIZE];
+    if (e->valid && e->is_3d == is_3d && !memcmp(e->raw, buf, sizeof(buf))) {
+        return &e->ti;
+    }
+    ti = &e->ti;
+    e->valid = false;
+    memset(ti, 0, sizeof(*ti));
     V3D71_TEXTURE_SHADER_STATE_unpack(buf, &ti->ts);
     ti->fmt = tex_format(ti->ts.texture_type);
     ti->base = ldl_le_p(buf) & ~0x3fu;
@@ -729,6 +802,10 @@ static void load_tex(V3DQPU *q, uint32_t addr, TexInfo *ti, bool is_3d)
                       ti->ts.texture_type);
     }
     tex_layout(ti);
+    e->valid = true;
+    e->is_3d = is_3d;
+    memcpy(e->raw, buf, sizeof(buf));
+    return ti;
 }
 
 static void push_result(V3DQPU *q, const Texel *res, bool is_int,
@@ -770,6 +847,9 @@ static void tex_store(V3DQPU *q, const TexInfo *ti, const uint32_t *s,
     V3DTMUState *t = &q->tmu;
     const TexFormat *f = &ti->fmt;
 
+    /* image stores: cached texels may be stale */
+    qatomic_inc(&q->s->mem_epoch);
+
     if (f->kind == TK_UNSUPPORTED || f->kind == TK_COMPRESSED) {
         return;
     }
@@ -798,7 +878,7 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
     uint32_t p1 = t->ncfg > 1 ? t->cfg[1] : 4;
     uint32_t p2 = t->ncfg > 2 ? t->cfg[2] : (15u << 20);
     struct V3D71_TMU_CONFIG_PARAMETER_2 c2;
-    TexInfo *ti = g_new0(TexInfo, 1);
+    const TexInfo *ti;
     Sampler sm;
     Texel res[V3D_LANES];
     bool cube = waddr == V3D_QPU_WADDR_TMUSCM ||
@@ -829,7 +909,7 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
         sm.ss.wrap_s = sm.ss.wrap_t = sm.ss.wrap_r = 1;
         sm.ss.max_level_of_detail = 15.0f;
     }
-    load_tex(q, p0 & ~0xfu, ti, is_3d);
+    ti = load_tex(q, p0 & ~0xfu, is_3d);
     is_int = fmt_is_int(ti);
     sm.srgb = ti->ts.transfer_func == 1 && !sm.ss.srgb_disable && !is_int;
     words = p0 & 0xf;
@@ -839,7 +919,6 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
 
     if (t->nd > 0) {
         tex_store(q, ti, s_coord, lanes);
-        g_free(ti);
         return;
     }
 
@@ -865,6 +944,11 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
     for (int l = 0; l < V3D_LANES; l++) {
         Texel *o = &res[l];
         int ox = c2.offset_s, oy = c2.offset_t, oz = c2.offset_r;
+
+        if (!(lanes & (1u << l))) {
+            memset(o, 0, sizeof(*o));   /* nobody reads it */
+            continue;
+        }
 
         if (t->written & V3D_TMU_W_OFF) {
             ox += sextract32(t->off[l], 0, 4);
@@ -966,7 +1050,6 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
                 "-> %08x\n", p0 & ~0xfu, ti->ts.texture_type, ti->width,
                 ti->height, ti->nlevels, words, res[0].u[0]);
     }
-    g_free(ti);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1153,6 +1236,7 @@ void v3d_exec_tfu(BCM2712V3DState *s, V3DJob *job)
     /* mipmap generation with a 2x2 box filter */
     for (unsigned lv = 1; lv <= nummm; lv++) {
         uint32_t lw = minify(w, lv), lh = minify(h, lv);
+        qatomic_inc(&s->mem_epoch);     /* level lv - 1 was just written */
         uint32_t pw = minify(w, lv - 1), ph = minify(h, lv - 1);
         for (uint32_t y = 0; y < lh; y++) {
             for (uint32_t x = 0; x < lw; x++) {
