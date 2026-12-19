@@ -30,6 +30,7 @@
 #include "hw/media/sony_ccs.h"
 #include "hw/misc/rp2040_gpio_bridge.h"
 #include "hw/misc/rpi_poe_hat.h"
+#include "hw/nvram/eeprom_at24c.h"
 #include "chardev/char.h"
 #include "hw/sd/sd.h"
 #include "hw/char/bcm43xx_bt.h"
@@ -67,6 +68,7 @@ struct Raspi5bMachineState {
     uint32_t boot_mode;         /* device the boot loader booted from */
     uint32_t reset_status;      /* PM_RSTS of this start, 0: power-on */
     char *hat;                  /* HAT on the 40-pin header */
+    char *hat_eeprom;           /* image of its ID EEPROM */
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *bt_audiodev;          /* what the virtual BT speaker plays to */
     char *bt_wav;               /* ...and the WAV file it writes */
@@ -79,6 +81,8 @@ struct Raspi5bMachineState {
     char *cam_image;            /* PPM scene for the camera(s) */
     char *dsi_panel[2];         /* what is on the DISP0/DISP1 connectors */
 };
+
+#define RASPI5_HAT_EEPROM_SIZE  4096
 
 /* New-style revision code, see Raspberry Pi docs "Revision codes" */
 static uint32_t raspi5_board_rev(uint64_t ram_size, bool d0)
@@ -148,12 +152,38 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
 
 /*
  * HATs: Pisound on SPI0 (chip select = GPIO8 as with the Pi 5's
- * cs-gpios; GPIO8 idles high through its reset pull-up) clocking I2S1
+ * cs-gpios; GPIO8 idles high through its reset pull-up) clocking I2S1.
+ * A HAT's ID EEPROM (a 24C32 at 0x50 on the ID pins, GPIO0/1: RP1
+ * I2C0) holds "hat-eeprom", an eepmake image.
  */
+static void raspi5_attach_hat_eeprom(Raspi5bMachineState *s)
+{
+    g_autofree gchar *data = NULL;
+    g_autoptr(GError) err = NULL;
+    gsize len;
+
+    if (!s->hat_eeprom) {
+        return;
+    }
+    if (!g_file_get_contents(s->hat_eeprom, &data, &len, &err)) {
+        error_report("raspi5b: hat-eeprom: %s", err->message);
+        exit(1);
+    }
+    if (len > RASPI5_HAT_EEPROM_SIZE) {
+        error_report("raspi5b: hat-eeprom: %s is larger than the %d bytes "
+                     "of a 24C32", s->hat_eeprom, RASPI5_HAT_EEPROM_SIZE);
+        exit(1);
+    }
+    at24c_eeprom_init_rom(s->soc.rp1->i2c[0].bus, 0x50,
+                          RASPI5_HAT_EEPROM_SIZE, (uint8_t *)data, len);
+}
+
 static void raspi5_attach_hat(Raspi5bMachineState *s)
 {
     RP1State *rp1 = s->soc.rp1;
     Chardev *chr = NULL;
+
+    raspi5_attach_hat_eeprom(s);
 
     if (s->midi) {
         chr = qemu_chr_find(s->midi);
@@ -733,6 +763,19 @@ static void raspi5_set_hat(Object *obj, const char *v, Error **errp)
     s->hat = g_strdup(v);
 }
 
+static char *raspi5_get_hat_eeprom(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->hat_eeprom);
+}
+
+static void raspi5_set_hat_eeprom(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->hat_eeprom);
+    s->hat_eeprom = g_strdup(v);
+}
+
 static char *raspi5_get_midi(Object *obj, Error **errp)
 {
     return g_strdup(RASPI5B_MACHINE(obj)->midi);
@@ -1065,6 +1108,11 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
         "I2S1; use with dtoverlay=pisound) or poe-plus (PoE+ HAT: fan and "
         "power supply through the firmware or I2C0 0x51; use with "
         "dtoverlay=rpi-poe-plus)");
+    object_class_property_add_str(oc, "hat-eeprom", raspi5_get_hat_eeprom,
+                                  raspi5_set_hat_eeprom);
+    object_class_property_set_description(oc, "hat-eeprom",
+        "Image (eepmake output) of the HAT's ID EEPROM, a 24C32 at 0x50 on "
+        "the ID pins' I2C (RP1 I2C0, GPIO0/1)");
     object_class_property_add_str(oc, "midi", raspi5_get_midi,
                                   raspi5_set_midi);
     object_class_property_set_description(oc, "midi",

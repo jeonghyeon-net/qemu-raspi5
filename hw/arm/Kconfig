@@ -376,6 +376,7 @@ config RASPI5
     select IMX296 # global shutter camera
     select RP2040_GPIO_BRIDGE # AI camera
     select RPI_POE_HAT # PoE+ HAT
+    select AT24C # HAT ID EEPROM
     select RP1_CFE # RP1 CSI-2 receivers + PiSP FE
     select PISP_BE # BCM2712 ISP back end
     select RP1_DISPLAY # RP1 DSI/DPI/VEC, 7" Touch Display
