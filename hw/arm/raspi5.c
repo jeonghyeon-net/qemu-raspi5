@@ -55,6 +55,7 @@ struct Raspi5bMachineState {
     uint32_t temperature;       /* m°C */
     bool kms_fallback;
     bool hdmi1;                 /* a monitor on HDMI1 too */
+    uint32_t boot_mode;         /* device the boot loader booted from */
     char *hat;                  /* HAT on the 40-pin header */
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
@@ -119,8 +120,8 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
         fdt_setprop_u32(fdt, off, "rpi-boardrev-ext", 0);
         fdt_setprop_string(fdt, off, "rpi-serial64", serial);
         fdt_setprop_string(fdt, off, "rpi-country-code", "");
-        /* "booted from SD" for the rpi-eeprom tooling */
-        fdt_setprop_u32(fdt, off, "rpi-boot-mode", 1);
+        /* the boot device, for the rpi-eeprom tooling */
+        fdt_setprop_u32(fdt, off, "rpi-boot-mode", s->boot_mode);
     }
 
     /* Report the real stepping so the kernel picks the matching quirks */
@@ -394,6 +395,7 @@ static void raspi5_init(MachineState *machine)
     raspi5_attach_cameras(s);
     raspi5_attach_displays(s);
     s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
+    s->fw.boot_mode = s->boot_mode;
 
     /* microSD card on sdio1 */
     di = drive_get(IF_SD, 0, 0);
@@ -454,6 +456,27 @@ static bool raspi5_get_hdmi1(Object *obj, Error **errp)
 static void raspi5_set_hdmi1(Object *obj, bool v, Error **errp)
 {
     RASPI5B_MACHINE(obj)->hdmi1 = v;
+}
+
+/* BOOT_ORDER's numbers for the boot devices */
+static const char *const raspi5_boot_modes[] = {
+    [1] = "sd", [4] = "usb", [6] = "nvme",
+};
+
+static char *raspi5_get_boot_mode(Object *obj, Error **errp)
+{
+    return g_strdup(raspi5_boot_modes[RASPI5B_MACHINE(obj)->boot_mode]);
+}
+
+static void raspi5_set_boot_mode(Object *obj, const char *v, Error **errp)
+{
+    for (int i = 0; i < ARRAY_SIZE(raspi5_boot_modes); i++) {
+        if (raspi5_boot_modes[i] && !strcmp(v, raspi5_boot_modes[i])) {
+            RASPI5B_MACHINE(obj)->boot_mode = i;
+            return;
+        }
+    }
+    error_setg(errp, "unknown boot-mode '%s' (supported: sd, usb, nvme)", v);
 }
 
 static char *raspi5_get_hat(Object *obj, Error **errp)
@@ -601,6 +624,7 @@ static void raspi5_instance_init(Object *obj)
     s->fb_bpp = 32;
     s->temperature = 45000;
     s->kms_fallback = false;
+    s->boot_mode = 1;
     object_property_add_uint64_ptr(obj, "serial", &s->serial,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "serial",
@@ -657,6 +681,11 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
                                   raspi5_set_stepping);
     object_class_property_set_description(oc, "stepping",
         "BCM2712 stepping: c1 or d0 (default d0)");
+    object_class_property_add_str(oc, "boot-mode", raspi5_get_boot_mode,
+                                  raspi5_set_boot_mode);
+    object_class_property_set_description(oc, "boot-mode",
+        "Device the EEPROM boot loader loaded the OS from: sd (default), "
+        "usb or nvme (/chosen/bootloader/boot-mode)");
     object_class_property_add_str(oc, "hat", raspi5_get_hat, raspi5_set_hat);
     object_class_property_set_description(oc, "hat",
         "HAT on the GPIO header: none (default) or pisound (SPI0 CE0 + "

@@ -204,7 +204,7 @@ static void raspi5_fw_chosen(void *fdt, const Raspi5FwDtInfo *fi)
 
     bl = raspi5_fw_subnode(fdt, raspi5_fw_subnode(fdt, 0, "chosen"),
                            "bootloader");
-    fdt_setprop_u32(fdt, bl, "boot-mode", 1);          /* SD card */
+    fdt_setprop_u32(fdt, bl, "boot-mode", fi->boot_mode ?: 1);
     fdt_setprop_u32(fdt, bl, "partition", 0);
     fdt_setprop_u32(fdt, bl, "pm_rsts", 0x1000);
     fdt_setprop_u32(fdt, bl, "tryboot", 0);
