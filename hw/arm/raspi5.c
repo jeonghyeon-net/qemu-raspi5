@@ -924,6 +924,12 @@ static void raspi5_set_cam_image(Object *obj, const char *v, Error **errp)
     s->cam_image = g_strdup(v);
 }
 
+/* Whether a device embedded in the machine is initialized and realized */
+static bool raspi5_dev_realized(void *dev)
+{
+    return OBJECT(dev)->class && DEVICE(dev)->realized;
+}
+
 /* What the sensor reads now */
 static void raspi5_get_temperature(Object *obj, Visitor *v,
                                    const char *name, void *opaque,
@@ -932,7 +938,7 @@ static void raspi5_get_temperature(Object *obj, Visitor *v,
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
     uint32_t t = s->temperature;
 
-    if (DEVICE(&s->soc.thermal)->realized) {
+    if (raspi5_dev_realized(&s->soc.thermal)) {
         t = MAX(s->soc.thermal.temperature, 0);
     }
     visit_type_uint32(v, name, &t, errp);
@@ -955,7 +961,7 @@ static void raspi5_set_temperature(Object *obj, Visitor *v,
     }
     s->temperature = t;
     s->temperature_set = true;
-    if (DEVICE(&s->thermal)->realized) {
+    if (raspi5_dev_realized(&s->thermal)) {
         raspi5_thermal_pin(&s->thermal, t);
     }
 }
@@ -981,7 +987,7 @@ static void raspi5_set_ambient(Object *obj, Visitor *v, const char *name,
         return;
     }
     s->ambient = t;
-    if (DEVICE(&s->thermal)->realized) {
+    if (raspi5_dev_realized(&s->thermal)) {
         s->thermal.ambient = t;
     }
 }
