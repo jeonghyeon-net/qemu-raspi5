@@ -224,6 +224,25 @@ static const uint32_t bcm2712_fw_volts[] = {
 
 #define TEMP_LIMIT              85000   /* config.txt temp_limit default */
 
+/*
+ * Thermal throttling, as a Pi 5 with arm_freq 2400 did it under a 4-core
+ * load with the fan stopped: GET_THROTTLED 0x80000 once it read 80 'C,
+ * 0x80008 with the ARM measured at 2366, 2311, 2256 MHz while it read
+ * 82.3-82.9 'C and back to 0x80000 and 2400 MHz at 81.3-82.3 'C. So the
+ * ARM loses about 100 MHz per degree above 82 'C, down to arm_freq_min.
+ * At temp_limit (85 'C, the most it may be) the documentation has the
+ * ARM and the GPU throttled back: they run at their lowest clock, which
+ * GET_THROTTLED reports as capped and throttled (not seen on a board).
+ */
+#define TEMP_SOFT_LIMIT         80000
+#define TEMP_SOFT_THROTTLE      82000
+#define SOFT_HZ_PER_MILLIDEGREE 100000
+
+#define THROTTLED_CAPPED        BIT(1)
+#define THROTTLED_NOW           BIT(2)
+#define THROTTLED_SOFT_LIMIT    BIT(3)
+#define THROTTLED_OCCURRED(f)   ((f) << 16)
+
 /* Firmware identity: variant 4 ("start_cd" in Linux's table) as recorded */
 #define FW_VARIANT              4
 /*
@@ -334,10 +353,17 @@ static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
 
     if (clk == CLK_CORE || clk == CLK_ISP || clk == CLK_V3D) {
         rate = bcm2712_fw_clock_max(s, clk);
+        if (clk == CLK_V3D && (s->throttled & THROTTLED_NOW)) {
+            rate = bcm2712_fw_clocks[clk].min;  /* the hard limit */
+        }
         return rate + rate / 85000;
     }
     if (clk < 0 || !(s->clk_on & BIT(clk))) {
         return 0;
+    }
+    if (clk == CLK_ARM) {
+        rate = bcm2712_firmware_arm_hz(s);
+        return rate + rate / 85000;
     }
     if (clk == CLK_PIXEL) {
         BCM2712HVSMode m;
@@ -792,7 +818,12 @@ static uint32_t bcm2712_fw_vcore_at(BCM2712FirmwareState *s, uint64_t hz)
 
 static uint32_t bcm2712_fw_vcore(BCM2712FirmwareState *s)
 {
-    return bcm2712_fw_vcore_at(s, s->clk_rate[CLK_ARM]);
+    return bcm2712_fw_vcore_at(s, bcm2712_firmware_arm_hz(s));
+}
+
+uint32_t bcm2712_firmware_vcore(BCM2712FirmwareState *s)
+{
+    return bcm2712_fw_vcore(s);
 }
 
 /*
@@ -804,7 +835,61 @@ static uint32_t bcm2712_fw_vcore(BCM2712FirmwareState *s)
 static uint32_t bcm2712_fw_vcore_ua(BCM2712FirmwareState *s)
 {
     return 440000 + (uint64_t)bcm2712_fw_vcore(s) *
-                    (s->clk_rate[CLK_ARM] / MHZ(1)) * 2535 / 10000000;
+                    (bcm2712_firmware_arm_hz(s) / MHZ(1)) * 2535 / 10000000;
+}
+
+/* ...and with what the cores draw at work, as the board model has it */
+static uint32_t bcm2712_fw_vcore_load_ua(BCM2712FirmwareState *s)
+{
+    return bcm2712_fw_vcore_ua(s) +
+           (uint64_t)s->arm_load_uw * 1000000 / MAX(bcm2712_fw_vcore(s), 1);
+}
+
+/*
+ * The ARM clock as the cores run it: the rate set, unless the firmware
+ * throttles them below it
+ */
+uint32_t bcm2712_firmware_arm_hz(BCM2712FirmwareState *s)
+{
+    return MIN(s->clk_rate[CLK_ARM], s->arm_cap);
+}
+
+/*
+ * The firmware watches the temperature, which it reads on its own scale,
+ * as the board model updates it: soft limit and temp_limit as above.
+ * Bits 0-3 of GET_THROTTLED are the state now, 16-19 what has happened
+ * since the board booted.
+ */
+void bcm2712_firmware_thermal_update(BCM2712FirmwareState *s,
+                                     uint32_t arm_load_uw)
+{
+    int64_t t = bcm2712_fw_temperature(s);
+    int64_t limit = MIN(bcm2712_firmware_setting(s, "temp_limit",
+                                                 TEMP_LIMIT / 1000), 85) * 1000;
+    int64_t max = bcm2712_fw_clock_max(s, CLK_ARM);
+    int64_t min = bcm2712_fw_clocks[CLK_ARM].min;
+    int64_t cap = max;
+    uint32_t now = 0;
+
+    s->arm_load_uw = arm_load_uw;
+    if (t > TEMP_SOFT_THROTTLE) {
+        cap = MAX(max - (t - TEMP_SOFT_THROTTLE) * SOFT_HZ_PER_MILLIDEGREE,
+                  min);
+        now |= THROTTLED_SOFT_LIMIT;
+    }
+    if (t >= limit) {
+        cap = min;
+        now |= THROTTLED_CAPPED | THROTTLED_NOW;
+    }
+    if (cap != s->arm_cap) {
+        trace_bcm2712_fw_throttle(t, cap);
+    }
+    s->arm_cap = cap;
+    s->throttled = (s->throttled & THROTTLED_OCCURRED(0xf)) | now |
+                   THROTTLED_OCCURRED(now);
+    if (t >= TEMP_SOFT_LIMIT) {
+        s->throttled |= THROTTLED_OCCURRED(THROTTLED_SOFT_LIMIT);
+    }
 }
 
 /*
@@ -1239,7 +1324,7 @@ static void bcm2712_fw_pmic_line(BCM2712FirmwareState *s, GString *out, int i)
         v = bcm2712_fw_adc_step(bcm2712_fw_vcore(s) + 1330, 2686203, 10000) *
             100;
     } else if (i == ADC_VDD_CORE_A) {
-        v = bcm2712_fw_adc_step(bcm2712_fw_vcore_ua(s), 8930, 1) * 100;
+        v = bcm2712_fw_adc_step(bcm2712_fw_vcore_load_ua(s), 8930, 1) * 100;
     }
     g_string_append_printf(out, "%s%12s %s(%d)=", out->len ? "\n" : "",
                            bcm2712_fw_pmic_adc[i].name,
@@ -1458,7 +1543,7 @@ static int32_t gencmd_get_hvs_asserts(BCM2712FirmwareState *s, GString *out,
 static int32_t gencmd_get_throttled(BCM2712FirmwareState *s, GString *out,
                                     int argc, char **argv)
 {
-    g_string_append(out, "throttled=0x0");
+    g_string_append_printf(out, "throttled=0x%x", s->throttled);
     return 0;
 }
 
@@ -1905,7 +1990,7 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
         return 8;
     }
     case TAG_GET_THROTTLED:
-        put32(t, 0, 0);
+        put32(t, 0, s->throttled);
         return 4;
 
     case TAG_SET_POWER_STATE:
@@ -2329,6 +2414,8 @@ static void bcm2712_fw_reset_hold(Object *obj, ResetType type)
     s->domain_on = BIT(DOMAIN_ARM);
     s->device_on = 0;
     s->turbo = 1;
+    s->arm_cap = UINT32_MAX;    /* the new firmware has not throttled yet */
+    s->throttled = 0;
     s->display_num = 0;
     s->boot_flags = s->reboot_flags;
     s->reboot_flags = 0;
@@ -2351,7 +2438,7 @@ static int bcm2712_fw_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_bcm2712_fw = {
     .name = TYPE_BCM2712_FIRMWARE,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = bcm2712_fw_post_load,
     .fields = (const VMStateField[]) {
@@ -2388,6 +2475,9 @@ static const VMStateDescription vmstate_bcm2712_fw = {
         VMSTATE_UINT8_ARRAY_V(pmic_val, BCM2712FirmwareState,
                               BCM2712_FW_PMIC_REGS, 2),
         VMSTATE_UINT32_V(boot_temp_code, BCM2712FirmwareState, 3),
+        VMSTATE_UINT32_V(arm_cap, BCM2712FirmwareState, 4),
+        VMSTATE_UINT32_V(throttled, BCM2712FirmwareState, 4),
+        VMSTATE_UINT32_V(arm_load_uw, BCM2712FirmwareState, 4),
         VMSTATE_END_OF_LIST()
     }
 };

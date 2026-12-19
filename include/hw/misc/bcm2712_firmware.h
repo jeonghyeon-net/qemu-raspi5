@@ -105,6 +105,11 @@ struct BCM2712FirmwareState {
     /* AVS monitor code at boot, 0 until read (bcm2712_firmware_boot_temp) */
     uint32_t boot_temp_code;
 
+    /* thermal throttling (bcm2712_firmware_thermal_update) */
+    uint32_t arm_cap;           /* Hz the ARM may run at */
+    uint32_t throttled;         /* GET_THROTTLED flags */
+    uint32_t arm_load_uw;       /* the cores' power at work */
+
     /* OTP */
     uint32_t otp[BCM2712_OTP_ROWS];
     uint32_t otp_mac[BCM2712_OTP_MAC_ROWS];
@@ -141,6 +146,21 @@ int32_t bcm2712_firmware_boot_temp(BCM2712FirmwareState *s, bool avs);
 /* A config.txt integer setting as the firmware read it, or @dflt */
 int64_t bcm2712_firmware_setting(BCM2712FirmwareState *s, const char *key,
                                  int64_t dflt);
+
+/*
+ * The ARM clock the cores run at (the rate set, capped when the firmware
+ * throttles them) and VDD_CORE (microvolts) at it
+ */
+uint32_t bcm2712_firmware_arm_hz(BCM2712FirmwareState *s);
+uint32_t bcm2712_firmware_vcore(BCM2712FirmwareState *s);
+
+/*
+ * For the board's thermal model, every 100 ms or so: the firmware rereads
+ * the temperature and throttles; @arm_load_uw is what the ARM cores draw
+ * above idle (PMIC current)
+ */
+void bcm2712_firmware_thermal_update(BCM2712FirmwareState *s,
+                                     uint32_t arm_load_uw);
 
 /* Tryboot flag of the boot in progress (for /chosen/bootloader/tryboot) */
 uint32_t bcm2712_firmware_boot_flags(BCM2712FirmwareState *s);

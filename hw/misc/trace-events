@@ -478,6 +478,7 @@ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 
 # bcm2712_firmware.c
 bcm2712_fw_tag(uint32_t tag, uint32_t bufsize, int resp) "tag 0x%08x bufsize %u resp %d"
 bcm2712_fw_clock(uint32_t id, uint32_t rate, int on) "clock %u rate %u on %d"
+bcm2712_fw_throttle(int64_t temp, int64_t hz) "temperature %" PRId64 " mC, ARM at most %" PRId64 " Hz"
 bcm2712_fw_power(uint32_t id, int on) "power device %u on %d"
 bcm2712_fw_domain(uint32_t id, int on) "power domain %u on %d"
 bcm2712_fw_rtc(uint32_t reg, uint32_t value) "rtc reg %u <- 0x%x"
