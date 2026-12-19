@@ -792,7 +792,12 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
     if (dbg) {
         s->debug = strtoul(dbg, NULL, 0);
     }
-    s->dma_as = &address_space_memory;
+    if (s->dma_mr) {
+        address_space_init(&s->dma_as_iommu, s->dma_mr, "bcm2712-v3d-dma");
+        s->dma_as = &s->dma_as_iommu;
+    } else {
+        s->dma_as = &address_space_memory;
+    }
     s->irq_bh = qemu_bh_new_guarded(v3d_irq_bh, s,
                                     &dev->mem_reentrancy_guard);
     v3d_exec_init(s);
@@ -825,6 +830,8 @@ static const Property bcm2712_v3d_props[] = {
     DEFINE_PROP_UINT32("compat-rev", BCM2712V3DState, compat_rev, 0),
     DEFINE_PROP_BOOL("exec", BCM2712V3DState, exec, true),
     DEFINE_PROP_UINT32("debug", BCM2712V3DState, debug, 0),
+    DEFINE_PROP_LINK("dma-mr", BCM2712V3DState, dma_mr, TYPE_MEMORY_REGION,
+                     MemoryRegion *),
 };
 
 static void bcm2712_v3d_class_init(ObjectClass *klass, const void *data)

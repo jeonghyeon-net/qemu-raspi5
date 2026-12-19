@@ -42,6 +42,8 @@ struct BCM2712V3DState {
     MemoryRegion sms_mr;
     qemu_irq hub_irq;
     qemu_irq core_irq;
+    MemoryRegion *dma_mr;       /* "dma-mr" link: the bus view (iommu4) */
+    AddressSpace dma_as_iommu;
     AddressSpace *dma_as;
 
     /* Everything below is protected by lock */

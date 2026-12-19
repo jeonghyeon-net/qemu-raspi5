@@ -708,7 +708,14 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->pispbe), 0,
                        qdev_get_gpio_in(gicdev, BCM2712_SPI_PISPBE));
 
-    /* V3D 7.1 GPU: hub, core0 and SMS windows; hub and core0 interrupts */
+    /*
+     * V3D 7.1 GPU: hub, core0 and SMS windows; hub and core0 interrupts.
+     * Its bus master sits behind iommu4, like the HVS (the kernel leaves
+     * it in bypass: V3D has its own MMU).
+     */
+    object_property_set_link(OBJECT(&s->v3d), "dma-mr",
+                             OBJECT(bcm2712_glue_iommu_dma_mr(&s->glue, 4)),
+                             &error_abort);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->v3d), errp)) {
         return;
     }
