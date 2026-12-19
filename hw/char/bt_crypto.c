@@ -472,5 +472,5 @@ uint32_t bt_smp_g2(const uint8_t u[32], const uint8_t v[32],
     memcpy(m + 16, v, 32);
     memcpy(m + 48, u, 32);
     bt_aes_cmac_le(x, m, sizeof(m), t);
-    return ldl_le_p(t) % 1000000;
+    return (uint32_t)ldl_le_p(t) % 1000000;
 }
