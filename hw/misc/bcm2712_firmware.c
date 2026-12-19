@@ -692,15 +692,27 @@ static bool bcm2712_fw_rev_1_1(BCM2712FirmwareState *s)
     return (s->board_rev & 0xf) >= 1;
 }
 
+/*
+ * A number as the firmware's gencmd handlers read one: strtoul(str, NULL,
+ * 0) with a 32-bit long, given back with %d ("abc" is 0, "4abc" 4, "010"
+ * 8, "-1" and anything above 0xffffffff -1), as a Pi 5 answers
+ * "read_ring_osc abc" / "readmr 4294967301".
+ */
+static int32_t bcm2712_fw_atoi(const char *str)
+{
+    const char *end;
+    unsigned int v;
+
+    qemu_strtoui(str, &end, 0, &v);
+    return (int32_t)v;
+}
+
 int64_t bcm2712_firmware_setting(BCM2712FirmwareState *s, const char *key,
                                  int64_t dflt)
 {
-    int64_t n;
-
     for (gint i = s->settings ? s->settings->len - 2 : -1; i >= 0; i -= 2) {
         if (!strcmp(g_ptr_array_index(s->settings, i), key)) {
-            return qemu_strtoi64(g_ptr_array_index(s->settings, i + 1), NULL,
-                                 0, &n) ? dflt : n;
+            return bcm2712_fw_atoi(g_ptr_array_index(s->settings, i + 1));
         }
     }
     return dflt;
@@ -797,11 +809,6 @@ static uint32_t bcm2712_fw_vcore_ua(BCM2712FirmwareState *s)
  * key=value per line (dtoverlay/dtparam lines are not settings), parsed
  * into key, value, key, value...; a later line overrides an earlier one.
  */
-static bool bcm2712_fw_setting_int(const char *v, int64_t *n)
-{
-    return qemu_strtoi64(v, NULL, 0, n) == 0;
-}
-
 static void bcm2712_fw_parse_settings(BCM2712FirmwareState *s)
 {
     g_auto(GStrv) lines = NULL;
@@ -827,6 +834,169 @@ static void bcm2712_fw_parse_settings(BCM2712FirmwareState *s)
     }
 }
 
+/*
+ * The settings the Pi 5 firmware knows, as "vcgencmd get_config NAME"
+ * answers for each name of the Pi 4 firmware's table (start4.elf) and of
+ * the Pi 5 documentation on a Pi 5 with the 2026/09/25 EEPROM: any other
+ * name "is unknown" and its config.txt line is ignored (gpu_mem*,
+ * initramfs, start_file, psu_max_current, dtoverlay...).
+ */
+static const char *const bcm2712_fw_int_names[] = {
+    "arm_64bit", "arm_boost", "arm_control", "arm_freq", "arm_freq_min",
+    "arm_peri_high", "audio_pwm_mode", "auto_initramfs", "avoid_warnings",
+    "avs_disable", "avs_temp", "awb_auto_is_greyworld", "boot_delay",
+    "boot_delay_ms", "boot_partition", "boot_signing_key0",
+    "boot_signing_key1", "boot_signing_key2", "boot_signing_key3", "bootvar0",
+    "camera_auto_detect", "config_hdmi_boost", "config_hdmi_preemphasis",
+    "core_freq", "core_freq_fixed", "core_freq_min", "desired_osc_freq",
+    "desired_osc_freq2", "desired_osc_freq_boost", "device_tree_address",
+    "device_tree_end", "disable_audio_dither", "disable_auto_turbo",
+    "disable_camera_led", "disable_commandline_tags", "disable_fw_kms_setup",
+    "disable_l2cache", "disable_overscan", "disable_poe_fan",
+    "disable_splash", "disable_touchscreen", "display_auto_detect",
+    "display_default_lcd", "display_hdmi_rotate", "display_lcd_rotate",
+    "display_rotate", "dispmanx_lbm_max", "dispmanx_offline", "dphy_params",
+    "dphy_params_current", "dpi_group", "dpi_mode", "dpi_output_format",
+    "dtdebug", "dvfs", "enable_audio_dither", "enable_dpi_lcd", "enable_gic",
+    "enable_hdmi_status", "enable_jtag_gpio", "enable_l2cache_writealloc",
+    "enable_rp1_uart", "enable_tvout", "enable_uart",
+    "extra_transpose_buffer", "fake_vsync_isr", "force_board_rev",
+    "force_board_rev_ext", "force_core", "force_eeprom_read",
+    "force_ethernet_phy_address", "force_hdmi_open", "force_pvt",
+    "force_pwm_open", "force_serial_number", "force_turbo",
+    "framebuffer_align", "framebuffer_aspect", "framebuffer_depth",
+    "framebuffer_height", "framebuffer_ignore_alpha", "framebuffer_priority",
+    "framebuffer_swap", "framebuffer_width", "gpu_freq", "gpu_freq_min",
+    "h264_freq", "h264_freq_min", "hdmi_audio_config", "hdmi_blanking",
+    "hdmi_channel_map", "hdmi_clock_change_limit", "hdmi_clock_change_rate",
+    "hdmi_dma_waits", "hdmi_enable_4kp60", "hdmi_force_edid_3d",
+    "hdmi_force_rb2", "hdmi_ignore_cec", "hdmi_ignore_edid_3d",
+    "hdmi_preferred_port", "hdmi_safe", "hdmi_samples_limit",
+    "hdmi_stream_channels", "hdmi_test", "hdmi_wifi_pixel_freq_adj",
+    "hevc_freq", "hevc_freq_min", "hvs_gamma_test", "hvs_priority",
+    "hvs_set_dither", "hvs_swap_red_blue", "ignore_lcd",
+    "imx477_fstrobe_cont_trig", "imx477_fstrobe_delay",
+    "imx477_fstrobe_enable", "imx477_fstrobe_stills_only",
+    "imx477_fstrobe_width", "imx477_hsync_polarity", "imx477_hsync_width",
+    "imx477_hv_sync_enable", "imx477_vsync_polarity", "imx477_vsync_width",
+    "init_uart_baud", "init_uart_clock", "initial_turbo", "isp_freq",
+    "isp_freq_min", "isp_use_vpu0", "kernel_address", "kernel_old",
+    "kernel_watchdog_partition", "kernel_watchdog_timeout", "lcd_framerate",
+    "lcd_rotate", "legacy_mapping", "lock_device_key_write",
+    "lock_device_private_key", "logging_level", "mask_gpu_interrupt0",
+    "mask_gpu_interrupt1", "max_clock_drift", "max_clock_drift_rate",
+    "max_framebuffer_height", "max_framebuffer_width", "max_framebuffers",
+    "max_pll_freq", "min_core_voltage", "never_over_voltage",
+    "num_stream_blocks", "osc_debug", "otg_mode", "ov5647_acls",
+    "over_voltage", "over_voltage_avs", "over_voltage_avs_boost",
+    "over_voltage_delta", "over_voltage_idle", "over_voltage_min",
+    "over_voltage_sdram", "over_voltage_sdram_c", "over_voltage_sdram_c_min",
+    "over_voltage_sdram_i", "over_voltage_sdram_i_min",
+    "over_voltage_sdram_min", "over_voltage_sdram_p",
+    "over_voltage_sdram_p_min", "overscan_bottom", "overscan_left",
+    "overscan_right", "overscan_scale", "overscan_top", "pause_burst_frames",
+    "pciex4_reset", "pmic_override", "pmic_turbo_threshold",
+    "power_force_3v3_pwm", "program_batch_num", "program_board_rev",
+    "program_emmc_boot", "program_gpio_bootmode", "program_mfgtest_fail",
+    "program_rpiboot_gpio", "program_sdhost_use_dma", "program_serial_number",
+    "program_serial_random", "program_usb_boot_mode",
+    "program_usb_boot_timeout", "pwm_mode_pwm", "pwm_sample_bits",
+    "ramfsaddr", "recovery_mode", "reduced_axi", "refresh_change",
+    "remote_gpu_mem", "safe_mode_gpio", "scaling_kernel", "sdram_freq",
+    "sdram_freq_min", "sdram_schmoo", "sdtv_aspect",
+    "sdtv_disable_colourburst", "sdtv_mode", "second_boot", "sha256",
+    "temp_limit", "temp_soft_limit", "test_mode", "total_mem",
+    "upstream_kernel", "usb_max_current_enable", "usb_mdio", "v3d_freq",
+    "v3d_freq_min", "v3d_limiter", "vd_isp_disable", "vd_min_images",
+    "vd_use_vpu0", "vl805_no_spi", "vpred", "vpred_max", "xosc_bias"
+};
+
+static const char *const bcm2712_fw_str_names[] = {
+    "cec_osd_name", "cmdline", "decode_0001", "decode_DDP", "decode_DTS",
+    "decode_MPG2", "decode_WVC1", "device_tree", "dpi_timings",
+    "force_mac_address", "kernel", "os_prefix", "overlay_prefix", "pin_test",
+    "program_mac_address", "ramfsfile", "vcos_logging_level",
+    "vl805_hub2_file", "vl805_mcu_file"
+};
+
+/*
+ * Per HDMI port: "name:0" and "name:1" (a bare name in config.txt sets
+ * port 0); not readable one by one ("hdmi_group:0 is unknown")
+ */
+#define BCM2712_FW_HDMI_PORTS   2
+
+static const char *const bcm2712_fw_hdmi_int_names[] = {
+    "avoid_edid_fuzzy_match", "edid_content_type", "hdmi_deep_color",
+    "hdmi_drive", "hdmi_edid_file", "hdmi_force_cec_address",
+    "hdmi_force_edid_audio", "hdmi_force_hotplug", "hdmi_force_mode",
+    "hdmi_group", "hdmi_ignore_cec_init", "hdmi_ignore_edid",
+    "hdmi_ignore_edid_audio", "hdmi_ignore_hotplug", "hdmi_mai_thresh",
+    "hdmi_mode", "hdmi_muting", "hdmi_pixel_clock_type",
+    "hdmi_pixel_encoding", "hdmi_pixel_freq_limit",
+    "hdmi_pixel_freq_limit_min", "imx477_trigger_mode"
+};
+
+static const char *const bcm2712_fw_hdmi_str_names[] = {
+    "hdmi_cvt", "hdmi_edid_filename", "hdmi_timings"
+};
+
+typedef enum {
+    SETTING_UNKNOWN,
+    SETTING_INT,
+    SETTING_STR,
+} SettingKind;
+
+static bool bcm2712_fw_name_in(const char *const *names, size_t n,
+                               const char *name, size_t len)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!strncmp(names[i], name, len) && !names[i][len]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The kind of config.txt key @key, and in @name the name it is listed
+ * under ("hdmi_group" -> "hdmi_group:0")
+ */
+static SettingKind bcm2712_fw_setting_kind(const char *key, char **name)
+{
+    const char *colon = strchr(key, ':');
+    size_t len = colon ? colon - key : strlen(key);
+    int port = 0;
+
+    if (!colon &&
+        bcm2712_fw_name_in(bcm2712_fw_int_names,
+                           ARRAY_SIZE(bcm2712_fw_int_names), key, len)) {
+        *name = g_strdup(key);
+        return SETTING_INT;
+    }
+    if (!colon &&
+        bcm2712_fw_name_in(bcm2712_fw_str_names,
+                           ARRAY_SIZE(bcm2712_fw_str_names), key, len)) {
+        *name = g_strdup(key);
+        return SETTING_STR;
+    }
+    if (colon && (qemu_strtoi(colon + 1, NULL, 10, &port) ||
+                  port < 0 || port >= BCM2712_FW_HDMI_PORTS)) {
+        return SETTING_UNKNOWN;
+    }
+    *name = g_strdup_printf("%.*s:%d", (int)len, key, port);
+    if (bcm2712_fw_name_in(bcm2712_fw_hdmi_int_names,
+                           ARRAY_SIZE(bcm2712_fw_hdmi_int_names), key, len)) {
+        return SETTING_INT;
+    }
+    if (bcm2712_fw_name_in(bcm2712_fw_hdmi_str_names,
+                           ARRAY_SIZE(bcm2712_fw_hdmi_str_names), key, len)) {
+        return SETTING_STR;
+    }
+    g_free(*name);
+    *name = NULL;
+    return SETTING_UNKNOWN;
+}
+
 /* Integer settings: values above 0xffff are printed in hex */
 static char *bcm2712_fw_fmt_int(int64_t v)
 {
@@ -835,26 +1005,24 @@ static char *bcm2712_fw_fmt_int(int64_t v)
 }
 
 /*
- * The settings "get_config int" / "get_config str" list without a
- * config.txt line for them, as Pi 5 firmware 2024-2026 prints them
- * (raspinfo dumps in raspberrypi/linux#6035, #7688, PiGPIO.jl#24).
- * "name:N" settings are per display and listed after the others.
+ * The integer settings that are not 0 without a config.txt line, as Pi 5
+ * firmware 2024-2026 lists them (raspinfo dumps in raspberrypi/linux#6035,
+ * #7688, PiGPIO.jl#24; the reference board)
  */
-static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
+static void bcm2712_fw_int_defaults(BCM2712FirmwareState *s, GTree *t)
 {
-    GTree *t = g_tree_new_full((GCompareDataFunc)strcmp, NULL, NULL, g_free);
     const struct {
         const char *name;
         int64_t value;
     } ints[] = {
         { "arm_64bit", 1 },
-        { "arm_boost", 1 },
         { "arm_freq", bcm2712_fw_clock_max(s, CLK_ARM) / MHZ(1) },
         { "arm_freq_min", bcm2712_fw_clocks[CLK_ARM].min / MHZ(1) },
         { "arm_peri_high", 1 },
         { "audio_pwm_mode", 2 },
         /* the AVS monitor's temperature reading at boot */
         { "avs_temp", bcm2712_firmware_boot_temp(s, true) },
+        { "camera_auto_detect", -1 },
         { "core_freq", bcm2712_fw_clocks[CLK_CORE].max / MHZ(1) },
         { "core_freq_min", bcm2712_fw_clocks[CLK_CORE].min / MHZ(1) },
         { "disable_commandline_tags", 2 },
@@ -894,96 +1062,119 @@ static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
         { "v3d_freq_min", bcm2712_fw_clocks[CLK_V3D].min / MHZ(1) },
         { "vpred", AVS_VPRED },
         { "vpred_max", AVS_VPRED },
-        { "hdmi_force_cec_address:0", 65535 },
-        { "hdmi_force_cec_address:1", 65535 },
     };
 
     for (int i = 0; i < ARRAY_SIZE(ints); i++) {
-        g_tree_insert(t, (gpointer)ints[i].name,
+        g_tree_insert(t, g_strdup(ints[i].name),
                       bcm2712_fw_fmt_int(ints[i].value));
     }
-    return t;
 }
 
-static GTree *bcm2712_fw_str_defaults(void)
+static void bcm2712_fw_str_defaults(GTree *t)
 {
-    GTree *t = g_tree_new_full((GCompareDataFunc)strcmp, NULL, NULL, g_free);
     static const char *const strs[][2] = {
         { "device_tree", "-" },
         { "overlay_prefix", "overlays/" },
-        { "hdmi_cvt:0", "" },
-        { "hdmi_cvt:1", "" },
-        { "hdmi_edid_filename:0", "" },
-        { "hdmi_edid_filename:1", "" },
-        { "hdmi_timings:0", "" },
-        { "hdmi_timings:1", "" },
     };
 
     for (int i = 0; i < ARRAY_SIZE(strs); i++) {
-        g_tree_insert(t, (gpointer)strs[i][0], g_strdup(strs[i][1]));
+        g_tree_insert(t, g_strdup(strs[i][0]), g_strdup(strs[i][1]));
     }
-    return t;
 }
 
 typedef struct ConfigPrint {
     GString *out;
-    bool display;               /* this pass prints the "name:N" ones */
+    bool ints;
+    bool hdmi;                  /* this pass prints the "name:N" ones */
 } ConfigPrint;
 
+/*
+ * "get_config int" lists the integers that are not 0, "get_config str"
+ * the strings that are not empty and every per-port one; each sorted by
+ * name (strcmp), the per-port ones after the others.
+ */
 static gboolean bcm2712_fw_config_line(gpointer key, gpointer value,
                                        gpointer opaque)
 {
     ConfigPrint *p = opaque;
+    bool hdmi = strchr(key, ':');
 
-    if (!!strchr(key, ':') == p->display) {
+    if (hdmi == p->hdmi &&
+        (p->ints ? strcmp(value, "0") : hdmi || *(char *)value)) {
         g_string_append_printf(p->out, "%s%s=%s", p->out->len ? "\n" : "",
                                (char *)key, (char *)value);
     }
     return false;
 }
 
+/*
+ * "get_config int|str|NAME": with no name, the usage; an unknown or
+ * per-port name "is unknown"
+ */
 static int32_t bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
                                  int argc, char **argv)
 {
-    g_autoptr(GTree) ints = bcm2712_fw_int_defaults(s);
-    g_autoptr(GTree) strs = bcm2712_fw_str_defaults();
+    g_autoptr(GTree) ints = g_tree_new_full((GCompareDataFunc)strcmp, NULL,
+                                            g_free, g_free);
+    g_autoptr(GTree) strs = g_tree_new_full((GCompareDataFunc)strcmp, NULL,
+                                            g_free, g_free);
     const char *name = argc > 1 ? argv[1] : NULL;
     const char *v;
-    int64_t n;
 
     if (!name) {
-        return bcm2712_fw_bad_args(out);
+        g_string_append(out, "get_config [config|int|str]");
+        return 0;
     }
-    /* config.txt overrides the defaults, by kind of value */
+    bcm2712_fw_int_defaults(s, ints);
+    bcm2712_fw_str_defaults(strs);
+    for (int i = 0; i < BCM2712_FW_HDMI_PORTS; i++) {
+        for (int j = 0; j < ARRAY_SIZE(bcm2712_fw_hdmi_str_names); j++) {
+            g_tree_insert(strs, g_strdup_printf("%s:%d",
+                                                bcm2712_fw_hdmi_str_names[j],
+                                                i), g_strdup(""));
+        }
+        g_tree_insert(ints, g_strdup_printf("hdmi_force_cec_address:%d", i),
+                      g_strdup("65535"));
+    }
+    /* config.txt overrides the defaults, by kind of setting */
     for (guint i = 0; s->settings && i < s->settings->len; i += 2) {
-        const char *key = g_ptr_array_index(s->settings, i);
+        char *key = NULL;
 
         v = g_ptr_array_index(s->settings, i + 1);
-        if (bcm2712_fw_setting_int(v, &n)) {
-            g_tree_remove(strs, key);
-            g_tree_insert(ints, (gpointer)key, bcm2712_fw_fmt_int(n));
-        } else {
-            g_tree_remove(ints, key);
-            g_tree_insert(strs, (gpointer)key, g_strdup(v));
+        switch (bcm2712_fw_setting_kind(g_ptr_array_index(s->settings, i),
+                                        &key)) {
+        case SETTING_INT:
+            g_tree_insert(ints, key, bcm2712_fw_fmt_int(bcm2712_fw_atoi(v)));
+            break;
+        case SETTING_STR:
+            g_tree_insert(strs, key, g_strdup(v));
+            break;
+        default:
+            break;
         }
     }
     if (!strcmp(name, "int") || !strcmp(name, "str")) {
-        ConfigPrint p = { .out = out };
-        GTree *t = !strcmp(name, "int") ? ints : strs;
+        ConfigPrint p = { .out = out, .ints = !strcmp(name, "int") };
+        GTree *t = p.ints ? ints : strs;
 
         g_tree_foreach(t, bcm2712_fw_config_line, &p);
-        p.display = true;
+        p.hdmi = true;
         g_tree_foreach(t, bcm2712_fw_config_line, &p);
         return 0;
     }
-    v = g_tree_lookup(ints, name) ?: g_tree_lookup(strs, name);
-    if (!v && !strcmp(name, "kernel")) {
-        v = "kernel_2712.img";
-    } else if (!v && !strcmp(name, "cmdline")) {
-        v = "cmdline.txt";
+    if (bcm2712_fw_name_in(bcm2712_fw_int_names,
+                           ARRAY_SIZE(bcm2712_fw_int_names),
+                           name, strlen(name))) {
+        v = g_tree_lookup(ints, name) ?: "0";
+    } else if (bcm2712_fw_name_in(bcm2712_fw_str_names,
+                                  ARRAY_SIZE(bcm2712_fw_str_names),
+                                  name, strlen(name))) {
+        v = g_tree_lookup(strs, name) ?: "";
+    } else {
+        g_string_append_printf(out, "%s is unknown", name);
+        return 0;
     }
-    /* Unknown settings read as 0 */
-    g_string_append_printf(out, "%s=%s", name, v ?: "0");
+    g_string_append_printf(out, "%s=%s", name, v);
     return 0;
 }
 
@@ -1313,21 +1504,6 @@ static int32_t gencmd_pmicwr(BCM2712FirmwareState *s, GString *out,
     }
     g_string_append_printf(out, "[%04x] = %02x", addr, val);
     return 0;
-}
-
-/*
- * A number as the firmware's gencmd handlers read one: strtoul(str, NULL,
- * 0) with a 32-bit long, given back with %d ("abc" is 0, "4abc" 4, "010"
- * 8, "-1" and anything above 0xffffffff -1), as a Pi 5 answers
- * "read_ring_osc abc" / "readmr 4294967301".
- */
-static int32_t bcm2712_fw_atoi(const char *str)
-{
-    const char *end;
-    unsigned int v;
-
-    qemu_strtoui(str, &end, 0, &v);
-    return (int32_t)v;
 }
 
 /*
