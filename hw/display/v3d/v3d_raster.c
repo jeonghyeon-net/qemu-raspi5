@@ -1492,63 +1492,107 @@ static void raster_tri(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
     }
 
     x->implicit_total = implicit_count(rd, 3);
+
+    /*
+     * Edge functions at the pixel centres of a 4x4 block relative to its
+     * first pixel, biased so that a covered pixel is >= 0 for all three,
+     * and their maximum over the block (over the samples with MSAA).
+     */
+    int ox[V3D_LANES], oy[V3D_LANES];
+    int64_t eo[3][V3D_LANES], bias[3], emax[3];
+    double vz[3], viw[3];
+    lane_xy(0, 0, ox, oy);
+    for (int k = 0; k < 3; k++) {
+        for (int l = 0; l < V3D_LANES; l++) {
+            eo[k][l] = (ex[k] * ox[l] + ey[k] * oy[l]) * 256;
+        }
+        bias[k] = tl[k] ? 0 : -1;
+        emax[k] = (MAX(ex[k], 0) + MAX(ey[k], 0)) * 768 + bias[k];
+        if (ms) {
+            emax[k] += (ABS(ex[k]) + ABS(ey[k])) * 128;
+        }
+        vz[k] = v[k]->z;
+        viw[k] = v[k]->invw;
+    }
+
     int bx0 = x0 & ~3, by0 = y0 & ~3;
     for (int by = by0; by < y1; by += 4) {
         for (int bx = bx0; bx < x1; bx += 4) {
             int px[V3D_LANES], py[V3D_LANES];
+            int64_t eb[3], e[3][V3D_LANES], acc[V3D_LANES];
             uint16_t cov = 0;
-            lane_xy(bx, by, px, py);
+
+            for (int k = 0; k < 3; k++) {
+                eb[k] = ex[k] * ((int64_t)bx * 256 + 128) +
+                        ey[k] * ((int64_t)by * 256 + 128) + ec[k];
+            }
+            if (((eb[0] + emax[0]) | (eb[1] + emax[1]) |
+                 (eb[2] + emax[2])) < 0) {
+                continue;       /* outside of an edge */
+            }
             for (int l = 0; l < V3D_LANES; l++) {
-                int64_t sx = (int64_t)px[l] * 256 + 128;
-                int64_t sy = (int64_t)py[l] * 256 + 128;
-                int64_t e[3];
-                bool in = px[l] >= x0 && px[l] < x1 &&
-                          py[l] >= y0 && py[l] < y1;
-                bool cin = in;
-                for (int k = 0; k < 3; k++) {
-                    e[k] = ex[k] * sx + ey[k] * sy + ec[k];
-                    if (e[k] < 0 || (e[k] == 0 && !tl[k])) {
-                        cin = false;
-                    }
+                px[l] = bx + ox[l];
+                py[l] = by + oy[l];
+                acc[l] = px[l] >= x0 && px[l] < x1 &&
+                         py[l] >= y0 && py[l] < y1 ? 0 : -1;
+            }
+            for (int k = 0; k < 3; k++) {
+                for (int l = 0; l < V3D_LANES; l++) {
+                    e[k][l] = eb[k] + eo[k][l];
+                    acc[l] |= e[k][l] + bias[k];
                 }
-                /* barycentrics: edge opposite to each vertex */
-                double lam[3];
-                lam[o[2]] = (double)e[0] / area;
-                lam[o[0]] = (double)e[1] / area;
-                lam[o[1]] = (double)e[2] / area;
+            }
+            if (!ms) {
+                for (int l = 0; l < V3D_LANES; l++) {
+                    x->smask[l] = acc[l] >= 0;
+                    cov |= (acc[l] >= 0) << l;
+                }
+                if (!cov) {
+                    continue;
+                }
+            }
+
+            /* barycentrics: edge opposite to each vertex */
+            for (int l = 0; l < V3D_LANES; l++) {
+                x->lam[o[2]][l] = (double)e[0][l] / area;
+                x->lam[o[0]][l] = (double)e[1][l] / area;
+                x->lam[o[1]][l] = (double)e[2][l] / area;
+            }
+            for (int l = 0; l < V3D_LANES; l++) {
                 double sw = 0.0, z = 0.0;
                 for (int k = 0; k < 3; k++) {
-                    x->lam[k][l] = lam[k];
-                    sw += lam[k] * v[k]->invw;
-                    z += lam[k] * v[k]->z;
+                    sw += x->lam[k][l] * viw[k];
+                    z += x->lam[k][l] * vz[k];
                 }
                 x->w[l] = sw != 0.0 ? (float)(1.0 / sw) : 0.0f;
                 x->z[l] = (float)z + zoff;
-
-                x->smask[l] = cin;
                 x->zs[0][l] = x->z[l];
-                if (ms) {
-                    x->smask[l] = 0;
-                    for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
-                        int64_t qx = (int64_t)px[l] * 256 +
-                                     (ovs ? sp[smp][0] : 128);
-                        int64_t qy = (int64_t)py[l] * 256 +
-                                     (ovs ? sp[smp][1] : 128);
-                        bool sin = in;
-                        for (int k = 0; k < 3; k++) {
-                            e[k] = ex[k] * qx + ey[k] * qy + ec[k];
-                            if (e[k] < 0 || (e[k] == 0 && !tl[k])) {
-                                sin = false;
-                            }
+            }
+            for (int l = 0; ms && l < V3D_LANES; l++) {
+                bool in = px[l] >= x0 && px[l] < x1 &&
+                          py[l] >= y0 && py[l] < y1;
+
+                x->smask[l] = 0;
+                for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+                    int64_t qx = (int64_t)px[l] * 256 +
+                                 (ovs ? sp[smp][0] : 128);
+                    int64_t qy = (int64_t)py[l] * 256 +
+                                 (ovs ? sp[smp][1] : 128);
+                    int64_t es[3];
+                    bool sin = in;
+                    for (int k = 0; k < 3; k++) {
+                        es[k] = ex[k] * qx + ey[k] * qy + ec[k];
+                        if (es[k] < 0 || (es[k] == 0 && !tl[k])) {
+                            sin = false;
                         }
-                        x->smask[l] |= sin << smp;
-                        x->zs[smp][l] = (float)((e[0] * (double)v[o[2]]->z +
-                                                 e[1] * (double)v[o[0]]->z +
-                                                 e[2] * (double)v[o[1]]->z) /
-                                                area) + zoff;
                     }
-                    x->smask[l] &= st->sample_mask;
+                    x->smask[l] |= sin << smp;
+                    x->zs[smp][l] = (float)((es[0] * (double)v[o[2]]->z +
+                                             es[1] * (double)v[o[0]]->z +
+                                             es[2] * (double)v[o[1]]->z) /
+                                            area) + zoff;
                 }
+                x->smask[l] &= st->sample_mask;
                 if (x->smask[l]) {
                     cov |= 1u << l;
                 }
