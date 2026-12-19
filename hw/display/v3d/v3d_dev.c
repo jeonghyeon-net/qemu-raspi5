@@ -12,10 +12,13 @@
  * Linux driver (drivers/gpu/drm/v3d) starts a job by writing its last
  * register: CT0QEA (binning control list), CT1QEA (render control list),
  * CSD QUEUED_CFG0 (compute dispatch) or TFU ICFG (texture formatting unit).
- * Jobs run on a worker thread, in submission order, against guest memory
- * through the V3D MMU (one level of 4 KiB PTEs).  Completion raises
- * FLDONE/FRDONE/CSDDONE on the core interrupt (GIC SPI 249) or TFUC on the
- * hub interrupt (SPI 250) from a bottom half.
+ * Jobs run on one worker thread per unit (binner, renderer, CSD, TFU), in
+ * submission order within a unit and concurrently across units as on the
+ * hardware, against guest memory through the V3D MMU (one level of 4 KiB
+ * PTEs).  The kernel orders dependent jobs itself, and its hang check
+ * expects a queued job to progress while another unit is busy.
+ * Completion raises FLDONE/FRDONE/CSDDONE on the core interrupt (GIC SPI
+ * 249) or TFUC on the hub interrupt (SPI 250) from a bottom half.
  *
  * Identification registers are those of a production BCM2712 (V3D 7.1,
  * one core, 4 slices x 4 QPUs, 64 KiB VPM), see Mesa's drm-shim.
@@ -61,20 +64,24 @@ static void v3d_irq_bh(void *opaque)
 /* ------------------------------------------------------------------ */
 /* Worker thread */
 
+QEMU_BUILD_BUG_ON(V3D_JOB_NTYPES != BCM2712_V3D_UNITS);
+
 static void v3d_queue_job(BCM2712V3DState *s, V3DJob *job)
 {
+    V3DUnit *u = &s->unit[job->type];
+
     job->generation = s->generation;
     job->pt_base = HUB(V3D_MMU_PT_PA_BASE);
     job->mmu_enabled = HUB(V3D_MMU_CTL) & V3D_MMU_CTL_ENABLE;
     job->illegal_page = HUB(V3D_MMU_ILLEGAL_ADDR) & V3D_MMU_ILLEGAL_ADDR_ENABLE ?
                         HUB(V3D_MMU_ILLEGAL_ADDR) & 0x0fffffff : 0;
     job->next = NULL;
-    if (s->queue_tail) {
-        s->queue_tail->next = job;
+    if (u->queue_tail) {
+        u->queue_tail->next = job;
     } else {
-        s->queue_head = job;
+        u->queue_head = job;
     }
-    s->queue_tail = job;
+    u->queue_tail = job;
     qemu_cond_broadcast(&s->cond);
 }
 
@@ -140,6 +147,8 @@ static void v3d_job_done(BCM2712V3DState *s, V3DJob *job)
             s->hub_int_sts |= V3D_HUB_INT_TFUC;
         }
         break;
+    default:
+        break;
     }
     qemu_mutex_unlock(&s->lock);
     qemu_bh_schedule(s->irq_bh);
@@ -147,29 +156,30 @@ static void v3d_job_done(BCM2712V3DState *s, V3DJob *job)
 
 static void *v3d_worker(void *opaque)
 {
-    BCM2712V3DState *s = opaque;
+    V3DUnit *u = opaque;
+    BCM2712V3DState *s = u->s;
 
     rcu_register_thread();
     qemu_mutex_lock(&s->lock);
     for (;;) {
         V3DJob *job;
 
-        while (!s->queue_head && !s->quit) {
+        while (!u->queue_head && !s->quit) {
             qemu_cond_wait(&s->cond, &s->lock);
         }
         if (s->quit) {
             break;
         }
-        job = s->queue_head;
-        s->queue_head = job->next;
-        if (!s->queue_head) {
-            s->queue_tail = NULL;
+        job = u->queue_head;
+        u->queue_head = job->next;
+        if (!u->queue_head) {
+            u->queue_tail = NULL;
         }
         if (job->generation != s->generation) {
             g_free(job);
             continue;
         }
-        s->busy = true;
+        u->busy = true;
         qemu_mutex_unlock(&s->lock);
 
         v3d_dbg(s, V3D_DBG_JOBS, "job %d start r0=%08x r1=%08x\n",
@@ -188,6 +198,8 @@ static void *v3d_worker(void *opaque)
             case V3D_JOB_TFU:
                 v3d_exec_tfu(s, job);
                 break;
+            default:
+                break;
             }
         }
         v3d_dbg(s, V3D_DBG_JOBS, "job %d done\n", job->type);
@@ -195,7 +207,7 @@ static void *v3d_worker(void *opaque)
         g_free(job);
 
         qemu_mutex_lock(&s->lock);
-        s->busy = false;
+        u->busy = false;
         qemu_cond_broadcast(&s->cond);
     }
     qemu_mutex_unlock(&s->lock);
@@ -203,21 +215,31 @@ static void *v3d_worker(void *opaque)
     return NULL;
 }
 
-/* Drop queued and running jobs (the running one stops at its next check) */
+/* Drop queued and running jobs (running ones stop at their next check) */
 static void v3d_abort_jobs_locked(BCM2712V3DState *s)
 {
-    V3DJob *job = s->queue_head;
+    bool busy;
 
-    while (job) {
-        V3DJob *next = job->next;
-        g_free(job);
-        job = next;
+    for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
+        V3DJob *job = s->unit[i].queue_head;
+
+        while (job) {
+            V3DJob *next = job->next;
+            g_free(job);
+            job = next;
+        }
+        s->unit[i].queue_head = s->unit[i].queue_tail = NULL;
     }
-    s->queue_head = s->queue_tail = NULL;
     qatomic_inc(&s->generation);
-    while (s->busy) {
-        qemu_cond_wait(&s->cond, &s->lock);
-    }
+    do {
+        busy = false;
+        for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
+            busy |= s->unit[i].busy;
+        }
+        if (busy) {
+            qemu_cond_wait(&s->cond, &s->lock);
+        }
+    } while (busy);
 }
 
 /* ------------------------------------------------------------------ */
@@ -758,6 +780,7 @@ static void bcm2712_v3d_init(Object *obj)
     sysbus_init_irq(sbd, &s->hub_irq);
     sysbus_init_irq(sbd, &s->core_irq);
     qemu_mutex_init(&s->lock);
+    qemu_mutex_init(&s->bins_lock);
     qemu_cond_init(&s->cond);
 }
 
@@ -773,8 +796,14 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
     s->irq_bh = qemu_bh_new_guarded(v3d_irq_bh, s,
                                     &dev->mem_reentrancy_guard);
     v3d_exec_init(s);
-    qemu_thread_create(&s->thread, "v3d", v3d_worker, s,
-                       QEMU_THREAD_JOINABLE);
+    for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
+        static const char *const names[BCM2712_V3D_UNITS] = {
+            "v3d-bin", "v3d-render", "v3d-csd", "v3d-tfu",
+        };
+        s->unit[i].s = s;
+        qemu_thread_create(&s->unit[i].thread, names[i], v3d_worker,
+                           &s->unit[i], QEMU_THREAD_JOINABLE);
+    }
 }
 
 static void bcm2712_v3d_unrealize(DeviceState *dev)
@@ -785,7 +814,9 @@ static void bcm2712_v3d_unrealize(DeviceState *dev)
     s->quit = true;
     qemu_cond_broadcast(&s->cond);
     qemu_mutex_unlock(&s->lock);
-    qemu_thread_join(&s->thread);
+    for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
+        qemu_thread_join(&s->unit[i].thread);
+    }
     qemu_bh_delete(s->irq_bh);
 }
 

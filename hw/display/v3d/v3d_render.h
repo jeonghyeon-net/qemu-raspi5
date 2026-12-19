@@ -124,6 +124,7 @@ typedef struct V3DDraw {
 typedef struct V3DBinList {
     uint32_t key;               /* tile allocation address */
     bool valid;
+    bool busy;                  /* being filled or rendered: not evictable */
     uint32_t width, height;     /* from TILE_BINNING_MODE_CFG */
     uint32_t layers;
     GArray *draws;              /* V3DDraw */
@@ -131,7 +132,8 @@ typedef struct V3DBinList {
 } V3DBinList;
 
 /* Bin and render job entry points shared between files */
-V3DBinList *v3d_bin_lookup(BCM2712V3DState *s, uint32_t key);
+V3DBinList *v3d_bin_acquire(BCM2712V3DState *s, uint32_t key);
+void v3d_bin_release(BCM2712V3DState *s, V3DBinList *b, bool consumed);
 
 /* Tile buffer (v3d_tlb.c) */
 void v3d_tlb_rt_setup(V3DRTConfig *rt);

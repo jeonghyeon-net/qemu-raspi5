@@ -155,6 +155,7 @@ enum V3DJobType {
     V3D_JOB_RENDER,
     V3D_JOB_CSD,
     V3D_JOB_TFU,
+    V3D_JOB_NTYPES,
 };
 
 struct V3DJob {

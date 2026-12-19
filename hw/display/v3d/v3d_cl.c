@@ -163,13 +163,23 @@ static V3DBinCache *bin_cache(BCM2712V3DState *s)
     return s->bins;
 }
 
+/*
+ * The bin and render units run on different threads: the cache is
+ * protected by bins_lock, and a list being filled or rendered is busy and
+ * never recycled.
+ */
 static V3DBinList *bin_new(BCM2712V3DState *s, uint32_t key)
 {
-    V3DBinCache *c = bin_cache(s);
+    V3DBinCache *c;
     V3DBinList *victim = NULL;
 
+    qemu_mutex_lock(&s->bins_lock);
+    c = bin_cache(s);
     for (int i = 0; i < V3D_BIN_SLOTS; i++) {
         V3DBinList *b = &c->list[i];
+        if (b->busy) {
+            continue;
+        }
         if (b->valid && b->key == key) {
             victim = b;
             break;
@@ -178,28 +188,59 @@ static V3DBinList *bin_new(BCM2712V3DState *s, uint32_t key)
             victim = b;
         }
     }
+    if (!victim) {
+        qemu_mutex_unlock(&s->bins_lock);
+        qemu_log_mask(LOG_GUEST_ERROR, "v3d: no free binning slot\n");
+        return NULL;
+    }
+    /* an older list for the same tile allocation is now stale */
+    for (int i = 0; i < V3D_BIN_SLOTS; i++) {
+        if (&c->list[i] != victim && !c->list[i].busy &&
+            c->list[i].key == key) {
+            c->list[i].valid = false;
+        }
+    }
     if (!victim->draws) {
         victim->draws = g_array_new(false, false, sizeof(V3DDraw));
     }
     g_array_set_size(victim->draws, 0);
     victim->key = key;
-    victim->valid = true;
+    victim->valid = false;
+    victim->busy = true;
     victim->width = victim->height = 0;
     victim->layers = 1;
     victim->seq = ++c->seq;
+    qemu_mutex_unlock(&s->bins_lock);
     return victim;
 }
 
-V3DBinList *v3d_bin_lookup(BCM2712V3DState *s, uint32_t key)
+/* Take the binned list for a tile allocation address for rendering */
+V3DBinList *v3d_bin_acquire(BCM2712V3DState *s, uint32_t key)
 {
-    V3DBinCache *c = bin_cache(s);
+    V3DBinCache *c;
+    V3DBinList *r = NULL;
 
+    qemu_mutex_lock(&s->bins_lock);
+    c = bin_cache(s);
     for (int i = 0; i < V3D_BIN_SLOTS; i++) {
-        if (c->list[i].valid && c->list[i].key == key) {
-            return &c->list[i];
+        V3DBinList *b = &c->list[i];
+        if (b->valid && !b->busy && b->key == key) {
+            b->busy = true;
+            r = b;
+            break;
         }
     }
-    return NULL;
+    qemu_mutex_unlock(&s->bins_lock);
+    return r;
+}
+
+/* Done with a list: consumed (rendered) lists are dropped */
+void v3d_bin_release(BCM2712V3DState *s, V3DBinList *b, bool consumed)
+{
+    qemu_mutex_lock(&s->bins_lock);
+    b->busy = false;
+    b->valid = !consumed;
+    qemu_mutex_unlock(&s->bins_lock);
 }
 
 static void apply_flag_packet(uint32_t *bits, const uint8_t *p)
@@ -419,6 +460,11 @@ void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
     r.addr = job->r[0];
     r.end = job->r[1];
     bl = bin_new(s, job->r[2]);
+    if (!bl) {
+        g_free(st);
+        v3d_mem_finish(&mem);
+        return;
+    }
     draw_state_init(st);
 
     v3d_dbg(s, V3D_DBG_JOBS, "bin %08x..%08x qma %08x\n", r.addr, r.end,
@@ -551,6 +597,7 @@ void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
     }
 out:
     v3d_dbg(s, V3D_DBG_JOBS, "bin done: %u draws\n", bl->draws->len);
+    v3d_bin_release(s, bl, false);
     g_free(st);
     v3d_mem_finish(&mem);
 }
@@ -784,11 +831,15 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
         case OP_TILE_LIST_SET_BASE: {
             struct V3D71_MULTICORE_RENDERING_TILE_LIST_SET_BASE v;
             V3D71_MULTICORE_RENDERING_TILE_LIST_SET_BASE_unpack(p, &v);
-            V3DBinList *b = v3d_bin_lookup(s, v.address);
+            V3DBinList *b = used_bin && used_bin->key == v.address ?
+                            used_bin : v3d_bin_acquire(s, v.address);
             if (b) {
                 if (c->bin != b && c->render) {
                     v3d_render_free(c->render);
                     c->render = NULL;
+                }
+                if (used_bin && used_bin != b) {
+                    v3d_bin_release(s, used_bin, true);
                 }
                 c->bin = b;
                 c->layer0 = true;
@@ -849,7 +900,7 @@ out:
         v3d_render_free(c->render);
     }
     if (used_bin) {
-        used_bin->valid = false;
+        v3d_bin_release(s, used_bin, true);
     }
     g_free(c->tile);
     g_free(c);

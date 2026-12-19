@@ -22,6 +22,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712V3DState, BCM2712_V3D)
 
 typedef struct V3DJob V3DJob;
 typedef struct V3DBinCache V3DBinCache;
+typedef struct BCM2712V3DState BCM2712V3DState;
+
+/* One per hardware unit (binner, renderer, CSD, TFU): they run concurrently */
+#define BCM2712_V3D_UNITS 4
+
+typedef struct V3DUnit {
+    BCM2712V3DState *s;
+    QemuThread thread;
+    bool busy;                  /* executing a job */
+    V3DJob *queue_head, *queue_tail;
+} V3DUnit;
 
 struct BCM2712V3DState {
     SysBusDevice parent_obj;
@@ -36,12 +47,10 @@ struct BCM2712V3DState {
     /* Everything below is protected by lock */
     QemuMutex lock;
     QemuCond cond;
-    QemuThread thread;
     QEMUBH *irq_bh;
     bool quit;
-    bool busy;                  /* the worker is executing a job */
     uint32_t generation;        /* bumped by reset: stale jobs are dropped */
-    V3DJob *queue_head, *queue_tail;
+    V3DUnit unit[BCM2712_V3D_UNITS];
 
     uint32_t hub[BCM2712_V3D_HUB_SIZE / 4];
     uint32_t core[BCM2712_V3D_CORE_SIZE / 4];
@@ -51,7 +60,8 @@ struct BCM2712V3DState {
     uint32_t mmu_vio_addr, mmu_vio_id;
     int64_t pctr_start_ns;
 
-    /* Bin -> render hand-over (owned by the worker thread) */
+    /* Bin -> render hand-over, protected by bins_lock */
+    QemuMutex bins_lock;
     V3DBinCache *bins;
 
     /* properties */

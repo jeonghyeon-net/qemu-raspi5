@@ -114,7 +114,8 @@ typedef struct DecodedInst {
     struct v3d_qpu_instr in;
 } DecodedInst;
 
-static DecodedInst *dcache;
+/* per thread: the units run shaders concurrently */
+static __thread DecodedInst *dcache;
 
 static const struct v3d_qpu_instr *qpu_decode(uint64_t raw)
 {
