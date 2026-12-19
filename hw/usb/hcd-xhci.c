@@ -2769,7 +2769,7 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
 
     switch (reg) {
     case 0x00: /* HCIVERSION, CAPLENGTH */
-        ret = 0x01000000 | LEN_CAP;
+        ret = (xhci->hci_version << 16) | LEN_CAP;
         break;
     case 0x04: /* HCSPARAMS 1 */
         ret = ((xhci->numports_2+xhci->numports_3)<<24)
@@ -2779,7 +2779,7 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
         ret = 0x0000000f;
         break;
     case 0x0c: /* HCSPARAMS 3 */
-        ret = 0x00000000;
+        ret = xhci->hcsparams3;
         break;
     case 0x10: /* HCCPARAMS */
         if (sizeof(dma_addr_t) == 4) {
@@ -3705,6 +3705,8 @@ static const Property xhci_properties[] = {
                     XHCI_FLAG_ERSTBA_LO_LATCH, false),
     DEFINE_PROP_UINT32("p2",    XHCIState, numports_2, 4),
     DEFINE_PROP_UINT32("p3",    XHCIState, numports_3, 4),
+    DEFINE_PROP_UINT32("hci-version", XHCIState, hci_version, 0x100),
+    DEFINE_PROP_UINT32("hcsparams3", XHCIState, hcsparams3, 0),
     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,
                      DeviceState *),
 };

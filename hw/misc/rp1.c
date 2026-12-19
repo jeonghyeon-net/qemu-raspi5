@@ -1115,8 +1115,17 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
 
         object_property_set_link(OBJECT(&s->usb[i].sysbus_xhci), "dma",
                                  OBJECT(&s->dma_root), &error_abort);
-        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "p2", 4);
-        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "p3", 4);
+        /*
+         * Each controller has one USB 3 and two USB 2 ports (one of each
+         * is a connector), as xHCI 1.1 with the exit latencies of the
+         * DWC3 ("xHC0 ver: 272 HCS: 03000440 140000f1 07ff000a")
+         */
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "p2", 2);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "p3", 1);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "hci-version",
+                             0x110);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "hcsparams3",
+                             0x07ff000a);
         /* must be set explicitly: the sysbus-xhci defaults do not stick */
         qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "intrs", 1);
         qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "slots", 32);
