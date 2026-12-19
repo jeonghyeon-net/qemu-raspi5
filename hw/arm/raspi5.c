@@ -215,10 +215,24 @@ static void raspi5_attach_cameras(Raspi5bMachineState *s)
  *  - "7inch", the original 800x480 one: TC358762 bridge + ATTINY88 MCU
  *    at 0x45 + FT5406 touch at 0x38;
  *  - "touch2-7inch"/"touch2-5inch", Touch Display 2 (720x1280): ILI9881C
- *    DSI panel + panel MCU at 0x45 + Goodix GT911 touch at 0x5d.
+ *    DSI panel + panel MCU at 0x45 + Goodix GT911 touch at 0x5d;
+ *  - "touch2-10inch", the 10.1" Touch Display 2 (1200x1920): ILI79600A
+ *    DSI panel + the same MCU + its touch controller at 0x41/0x4f.
  * The connectors are CAM/DISP ports: a camera (cam0/cam1) and a panel
  * cannot share one.  No panel is connected unless asked for.
  */
+/* Touch Display 2 variants: DSI panel and touch controller */
+static const struct {
+    const char *name;
+    const char *lcd, *ts;
+    uint8_t ts_addr;
+    const char *ts_power;       /* its GPIO input the MCU drives */
+} raspi5_touch2[] = {
+    { "touch2-7inch", TYPE_ILI9881C, TYPE_GT911, 0x5d, "power" },
+    { "touch2-5inch", TYPE_ILI9881C, TYPE_GT911, 0x5d, "power" },
+    { "touch2-10inch", TYPE_ILI79600A, TYPE_ILI79600A_TS, 0x41, "reset-n" },
+};
+
 static DeviceState *raspi5_rp1_display(Raspi5bMachineState *s,
                                        const char *type, const char *id)
 {
@@ -241,17 +255,22 @@ static void raspi5_attach_displays(Raspi5bMachineState *s)
     for (int i = 0; i < 2; i++) {
         bool cam = s->cam[i] && strcmp(s->cam[i], "none");
         const char *panel = s->dsi_panel[i] ?: "none";
-        bool touch2 = !strcmp(panel, "touch2-7inch") ||
-                      !strcmp(panel, "touch2-5inch");
+        int touch2 = -1;
         I2CBus *bus = rp1->i2c[i ? 4 : 6].bus;
         DeviceState *dev = raspi5_rp1_display(s, TYPE_RP1_DSI,
                                               i ? "rp1-dsi1" : "rp1-dsi0");
         DeviceState *mcu = NULL, *lcd = NULL;
         I2CSlave *ts = NULL;
 
-        if (strcmp(panel, "none") && strcmp(panel, "7inch") && !touch2) {
+        for (int j = 0; j < ARRAY_SIZE(raspi5_touch2); j++) {
+            if (!strcmp(panel, raspi5_touch2[j].name)) {
+                touch2 = j;
+            }
+        }
+        if (strcmp(panel, "none") && strcmp(panel, "7inch") && touch2 < 0) {
             error_report("raspi5b: unknown dsi%d-panel '%s' (supported: "
-                         "none, 7inch, touch2-7inch, touch2-5inch)", i, panel);
+                         "none, 7inch, touch2-7inch, touch2-5inch, "
+                         "touch2-10inch)", i, panel);
             exit(1);
         }
         if (strcmp(panel, "none") && cam) {
@@ -264,10 +283,10 @@ static void raspi5_attach_displays(Raspi5bMachineState *s)
             object_property_set_link(OBJECT(dev), "panel", OBJECT(mcu),
                                      &error_abort);
             ts = i2c_slave_new(TYPE_FT5406, 0x38);
-        } else if (touch2) {
+        } else if (touch2 >= 0) {
             mcu = DEVICE(i2c_slave_create_simple(bus, TYPE_RPI_PANEL_V2_MCU,
                                                  0x45));
-            lcd = qdev_new(TYPE_ILI9881C);
+            lcd = qdev_new(raspi5_touch2[touch2].lcd);
             object_property_add_child(OBJECT(s), i ? "dsi1-lcd" : "dsi0-lcd",
                                       OBJECT(lcd));
             object_property_set_link(OBJECT(lcd), "mcu", OBJECT(mcu),
@@ -277,7 +296,8 @@ static void raspi5_attach_displays(Raspi5bMachineState *s)
                 qdev_get_gpio_in_named(lcd, "reset-n", 0));
             object_property_set_link(OBJECT(dev), "panel", OBJECT(lcd),
                                      &error_abort);
-            ts = i2c_slave_new(TYPE_GT911, 0x5d);
+            ts = i2c_slave_new(raspi5_touch2[touch2].ts,
+                               raspi5_touch2[touch2].ts_addr);
         }
         qdev_prop_set_uint32(dev, "index", i);
         sbd = SYS_BUS_DEVICE(dev);
@@ -294,10 +314,11 @@ static void raspi5_attach_displays(Raspi5bMachineState *s)
                                      &error_abort);
             i2c_slave_realize_and_unref(ts, bus, &error_fatal);
         }
-        if (touch2) {
-            /* The DISP connectors have no touch interrupt: "int" is open */
+        if (touch2 >= 0) {
+            /* The DISP connectors have no touch interrupt: it is polled */
             qdev_connect_gpio_out_named(mcu, "touch-power", 0,
-                qdev_get_gpio_in_named(DEVICE(ts), "power", 0));
+                qdev_get_gpio_in_named(DEVICE(ts),
+                                       raspi5_touch2[touch2].ts_power, 0));
         }
     }
 
@@ -738,14 +759,16 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
         "Display on the DISP0 connector: none (default), 7inch (Raspberry "
         "Pi Touch Display; dtoverlay=vc4-kms-dsi-7inch,dsi0), touch2-7inch "
         "or touch2-5inch (Touch Display 2; "
-        "dtoverlay=vc4-kms-dsi-ili9881-7inch,dsi0 / -5inch,dsi0)");
+        "dtoverlay=vc4-kms-dsi-ili9881-7inch,dsi0 / -5inch,dsi0), "
+        "touch2-10inch (dtoverlay=vc4-kms-dsi-ili79600-10-1inch,dsi0)");
     object_class_property_add_str(oc, "dsi1-panel", raspi5_get_dsi1_panel,
                                   raspi5_set_dsi1_panel);
     object_class_property_set_description(oc, "dsi1-panel",
         "Display on the DISP1 connector: none (default), 7inch (Raspberry "
         "Pi Touch Display; dtoverlay=vc4-kms-dsi-7inch), touch2-7inch or "
         "touch2-5inch (Touch Display 2; dtoverlay=vc4-kms-dsi-ili9881-7inch "
-        "/ -5inch)");
+        "/ -5inch) or touch2-10inch "
+        "(dtoverlay=vc4-kms-dsi-ili79600-10-1inch)");
     /* audio backend for RP1's I2S blocks and the HAT */
     machine_add_audiodev_property(mc);
 }

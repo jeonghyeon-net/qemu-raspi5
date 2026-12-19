@@ -203,7 +203,7 @@ static void rpi_panel_v2_mcu_class_init(ObjectClass *oc, const void *data)
 /* ---------------------------------------------------------------------- */
 /* ILI9881C panel */
 
-#define ILI_PAGES           8
+#define ILI_PAGES           32
 
 #define DCS_SOFT_RESET      0x01
 #define DCS_GET_POWER_MODE  0x0a
@@ -227,6 +227,7 @@ static void rpi_panel_v2_mcu_class_init(ObjectClass *oc, const void *data)
 #define ADDR_MODE_VFLIP     BIT(0)
 
 static const uint8_t ili9881c_id[3] = { 0x98, 0x81, 0x0c };
+static const uint8_t ili79600a_id[3];   /* not known */
 
 OBJECT_DECLARE_SIMPLE_TYPE(ILI9881CState, ILI9881C)
 
@@ -234,6 +235,8 @@ struct ILI9881CState {
     DeviceState parent_obj;
 
     bool reset_n;               /* out of reset */
+    uint8_t page_key[2];        /* FF <key> <page> switches pages */
+    const uint8_t *id;          /* DCS 0xda-0xdc */
     uint8_t page;
     uint8_t regs[ILI_PAGES][256];
     bool awake, display_on, tear_on;
@@ -268,10 +271,11 @@ static void ili9881c_dcs(ILI9881CState *s, uint8_t cmd, const uint8_t *p,
 {
     trace_ili9881c_cmd(s->page, cmd, n ? p[0] : 0, n);
     if (cmd == ILI_SET_PAGE) {
-        if (n >= 3 && p[0] == 0x98 && p[1] == 0x81) {
+        if (n >= 3 && p[0] == s->page_key[0] && p[1] == s->page_key[1]) {
             s->page = p[2] % ILI_PAGES;
         } else {
-            qemu_log_mask(LOG_GUEST_ERROR, "ili9881c: bad page switch\n");
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: bad page switch\n",
+                          object_get_typename(OBJECT(s)));
         }
         return;
     }
@@ -331,7 +335,7 @@ static uint8_t ili9881c_read(ILI9881CState *s, uint8_t cmd)
     case DCS_READ_ID1:
     case DCS_READ_ID2:
     case DCS_READ_ID3:
-        return ili9881c_id[cmd - DCS_READ_ID1];
+        return s->id[cmd - DCS_READ_ID1];
     }
     return s->regs[0][cmd];
 }
@@ -393,7 +397,30 @@ static void ili9881c_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(obj), ili9881c_reset_in, "reset-n", 1);
     /* Unconnected, the reset line is high */
     s->reset_n = true;
+    s->page_key[0] = 0x98;
+    s->page_key[1] = 0x81;
+    s->id = ili9881c_id;
     ili9881c_power_on_reset(s);
+}
+
+/*
+ * The ILI79600A of the 10.1" display (1200x1920, 4 lanes)
+ * takes the same kind of commands, its pages switched by FF 5A A5 nn.
+ * Without a reset line of its own, its "reset-n" input is its supply.
+ */
+static void ili79600a_class_init(ObjectClass *oc, const void *data)
+{
+    DEVICE_CLASS(oc)->desc = "Ilitek ILI79600A MIPI DSI panel (1200x1920)";
+}
+
+static void ili79600a_init(Object *obj)
+{
+    ILI9881CState *s = ILI9881C(obj);
+
+    s->page_key[0] = 0x5a;
+    s->page_key[1] = 0xa5;
+    s->id = ili79600a_id;
+    s->lanes = 4;
 }
 
 static void ili9881c_reset(DeviceState *dev)
@@ -882,6 +909,397 @@ static void gt911_class_init(ObjectClass *oc, const void *data)
     device_class_set_props(dc, gt911_props);
 }
 
+/* ---------------------------------------------------------------------- */
+/* ILI79600A touch controller (ilitek_v3_ts_i2c.c) */
+
+#define ILV3_CMD_REG            0x25    /* 3-byte address [+ 4-byte value] */
+#define ILV3_CMD_READ_CTRL      0xf6
+#define ILV3_CMD_PROTOCOL       0x22
+#define ILV3_CMD_ALL_INFO       0x2f
+#define ILV3_CMD_PANEL_INFO     0x29
+#define ILV3_CMD_GESTURE        0x01    /* 01 0a 02: gesture (sleep) mode */
+#define ILV3_TOUCH_ID           0x5b
+#define ILV3_TOUCH_LEN          72
+#define ILV3_GESTURE_ID         0xaa
+#define ILV3_GESTURE_LEN        221
+#define ILV3_INFO_LEN           97
+#define ILV3_MAX_POINTS         10
+#define ILV3_SCRATCH_REG        0x051024
+
+OBJECT_DECLARE_SIMPLE_TYPE(ILI79600ATSState, ILI79600A_TS)
+
+struct ILI79600ATSState {
+    I2CSlave parent_obj;
+
+    QemuInputHandlerState *hs;
+    bool reset_n;
+    bool to_secondary;          /* this transfer is for the 0x4f address */
+    uint8_t cmd[16];
+    uint8_t cmd_len;
+    uint8_t resp[ILV3_GESTURE_LEN];
+    uint8_t resp_len, resp_pos;
+    bool have_resp;             /* the next read answers a command */
+    bool asleep;
+    uint32_t scratch;
+
+    int32_t ptr_x, ptr_y;
+    bool button;
+    int32_t mt_x[ILV3_MAX_POINTS], mt_y[ILV3_MAX_POINTS];
+    bool mt_down[ILV3_MAX_POINTS];
+
+    /* properties */
+    DeviceState *display;
+    uint32_t width, height;
+    uint8_t secondary;
+};
+
+static void ili79600a_ts_finish_packet(uint8_t *buf, unsigned len)
+{
+    uint8_t sum = 0;
+
+    for (unsigned i = 0; i < len - 1; i++) {
+        sum += buf[i];
+    }
+    buf[len - 1] = -sum;
+}
+
+static void ili79600a_ts_point(ILI79600ATSState *s, uint8_t *p, int32_t x,
+                               int32_t y)
+{
+    unsigned px = qemu_input_scale_axis(x, INPUT_EVENT_ABS_MIN,
+                                        INPUT_EVENT_ABS_MAX, 0, s->width - 1);
+    unsigned py = qemu_input_scale_axis(y, INPUT_EVENT_ABS_MIN,
+                                        INPUT_EVENT_ABS_MAX, 0, s->height - 1);
+
+    p[1] = px >> 8;
+    p[2] = px;
+    p[3] = py >> 8;
+    p[4] = py;
+}
+
+/* What a read without a command gets: the current touch (or gesture) */
+static void ili79600a_ts_report(ILI79600ATSState *s)
+{
+    bool mt = false;
+
+    memset(s->resp, 0, sizeof(s->resp));
+    for (unsigned i = 0; i < ILV3_MAX_POINTS; i++) {
+        mt |= s->mt_down[i];
+    }
+    if (s->asleep) {
+        /* In gesture mode, a touch reports a wake-up gesture */
+        s->resp_len = ILV3_GESTURE_LEN;
+        if (mt || s->button) {
+            s->resp[0] = ILV3_GESTURE_ID;
+            s->resp[3] = ILV3_GESTURE_LEN;
+            ili79600a_ts_finish_packet(s->resp, ILV3_GESTURE_LEN);
+        }
+        return;
+    }
+    s->resp_len = ILV3_TOUCH_LEN;
+    s->resp[0] = ILV3_TOUCH_ID;
+    s->resp[2] = ILV3_TOUCH_LEN;
+    for (unsigned i = 0; i < ILV3_MAX_POINTS; i++) {
+        uint8_t *p = &s->resp[3 + 5 * i];
+
+        /* Multi-touch slots if any are down, else the pointer */
+        if (mt ? s->mt_down[i] : (i == 0 && s->button)) {
+            ili79600a_ts_point(s, p, mt ? s->mt_x[i] : s->ptr_x,
+                               mt ? s->mt_y[i] : s->ptr_y);
+        } else {
+            memset(p + 1, 0xff, 4);
+        }
+    }
+    ili79600a_ts_finish_packet(s->resp, ILV3_TOUCH_LEN);
+}
+
+static uint32_t ili79600a_ts_reg(ILI79600ATSState *s, uint32_t addr)
+{
+    switch (addr) {
+    case ILV3_SCRATCH_REG:
+        return s->scratch;
+    case 0x4009c:               /* product ID */
+        return 0x79600a00;
+    default:
+        return 0;
+    }
+}
+
+/* A complete write message */
+static void ili79600a_ts_command(ILI79600ATSState *s)
+{
+    uint8_t *c = s->cmd;
+    uint32_t addr;
+
+    if (!s->cmd_len) {
+        return;
+    }
+    s->have_resp = false;
+    s->resp_pos = 0;
+    switch (c[0]) {
+    case ILV3_CMD_REG:
+        if (s->cmd_len < 4) {
+            break;
+        }
+        addr = c[1] | c[2] << 8 | c[3] << 16;
+        if (s->cmd_len >= 8) {
+            if (addr == ILV3_SCRATCH_REG && !s->to_secondary) {
+                s->scratch = ldl_le_p(&c[4]);
+            }
+        } else if (s->cmd_len == 4) {
+            stl_le_p(s->resp, ili79600a_ts_reg(s, addr));
+            s->resp_len = 4;
+            s->have_resp = true;
+        }
+        break;
+    case ILV3_CMD_PROTOCOL:
+        memset(s->resp, 0, 4);
+        s->resp[0] = ILV3_CMD_PROTOCOL;
+        s->resp[1] = 0x01;
+        s->resp[2] = 0x08;
+        s->resp_len = 4;
+        s->have_resp = true;
+        break;
+    case ILV3_CMD_ALL_INFO:
+        memset(s->resp, 0, ILV3_INFO_LEN);
+        s->resp[0] = ILV3_CMD_ALL_INFO;
+        stw_le_p(&s->resp[4], s->width - 1);
+        stw_le_p(&s->resp[6], s->height - 1);
+        s->resp[16] = 140;          /* firmware 140.0.6.0 */
+        s->resp[18] = 6;
+        s->resp[46] = ILV3_CMD_PANEL_INFO;
+        s->resp[47] = s->width >> 8;
+        s->resp[48] = s->width;
+        s->resp[49] = s->height >> 8;
+        s->resp[50] = s->height;
+        s->resp_len = ILV3_INFO_LEN;
+        s->have_resp = true;
+        break;
+    case ILV3_CMD_GESTURE:
+        if (s->cmd_len == 3 && c[1] == 0x0a && c[2] == 0x02) {
+            s->asleep = true;
+        }
+        break;
+    default:
+        /* stop/open/slave mode/data format: nothing to do */
+        break;
+    }
+}
+
+static bool ili79600a_ts_match(I2CSlave *candidate, uint8_t address,
+                               bool broadcast, I2CNodeList *current_devs)
+{
+    ILI79600ATSState *s = ILI79600A_TS(candidate);
+    I2CNode *node;
+
+    if (address != candidate->address && address != s->secondary &&
+        !broadcast) {
+        return false;
+    }
+    s->to_secondary = address == s->secondary;
+    node = g_new(struct I2CNode, 1);
+    node->elt = candidate;
+    QLIST_INSERT_HEAD(current_devs, node, next);
+    return true;
+}
+
+static int ili79600a_ts_event(I2CSlave *i2c, enum i2c_event event)
+{
+    ILI79600ATSState *s = ILI79600A_TS(i2c);
+
+    if (!s->reset_n) {
+        return -1;
+    }
+    switch (event) {
+    case I2C_START_SEND:
+        s->cmd_len = 0;
+        break;
+    case I2C_START_RECV:
+        if (!s->have_resp) {
+            ili79600a_ts_report(s);
+        }
+        s->resp_pos = 0;
+        break;
+    case I2C_FINISH:
+        if (s->cmd_len) {
+            ili79600a_ts_command(s);
+            s->cmd_len = 0;
+        } else if (s->resp_pos) {
+            s->have_resp = false;   /* a response is read once */
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int ili79600a_ts_send(I2CSlave *i2c, uint8_t data)
+{
+    ILI79600ATSState *s = ILI79600A_TS(i2c);
+
+    if (s->cmd_len < sizeof(s->cmd)) {
+        s->cmd[s->cmd_len++] = data;
+    }
+    return 0;
+}
+
+static uint8_t ili79600a_ts_recv(I2CSlave *i2c)
+{
+    ILI79600ATSState *s = ILI79600A_TS(i2c);
+
+    return s->resp_pos < s->resp_len ? s->resp[s->resp_pos++] : 0;
+}
+
+static void ili79600a_ts_input_event(DeviceState *dev, QemuConsole *src,
+                                     QemuInputEvent *evt)
+{
+    ILI79600ATSState *s = ILI79600A_TS(dev);
+    InputMultiTouchEvent *mtt;
+
+    switch (evt->type) {
+    case INPUT_EVENT_KIND_ABS:
+        if (evt->abs.axis == INPUT_AXIS_X) {
+            s->ptr_x = evt->abs.value;
+        } else if (evt->abs.axis == INPUT_AXIS_Y) {
+            s->ptr_y = evt->abs.value;
+        }
+        break;
+    case INPUT_EVENT_KIND_BTN:
+        if (evt->btn.button == INPUT_BUTTON_LEFT) {
+            s->button = evt->btn.down;
+        }
+        break;
+    case INPUT_EVENT_KIND_MTT:
+        mtt = &evt->mtt;
+        if (mtt->slot < 0 || mtt->slot >= ILV3_MAX_POINTS) {
+            break;
+        }
+        if (mtt->type == INPUT_MULTI_TOUCH_TYPE_BEGIN ||
+            mtt->type == INPUT_MULTI_TOUCH_TYPE_UPDATE) {
+            s->mt_down[mtt->slot] = true;
+        } else if (mtt->type == INPUT_MULTI_TOUCH_TYPE_END ||
+                   mtt->type == INPUT_MULTI_TOUCH_TYPE_CANCEL) {
+            s->mt_down[mtt->slot] = false;
+        } else if (mtt->axis == INPUT_AXIS_X) {
+            s->mt_x[mtt->slot] = mtt->value;
+        } else if (mtt->axis == INPUT_AXIS_Y) {
+            s->mt_y[mtt->slot] = mtt->value;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static const QemuInputHandler ili79600a_ts_handler = {
+    .name  = "ILI79600A touchscreen",
+    .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS |
+             INPUT_EVENT_MASK_MTT,
+    .event = ili79600a_ts_input_event,
+};
+
+static void ili79600a_ts_power_on_reset(ILI79600ATSState *s)
+{
+    s->cmd_len = 0;
+    s->resp_len = s->resp_pos = 0;
+    s->have_resp = false;
+    s->asleep = false;
+    s->scratch = 0;
+}
+
+static void ili79600a_ts_reset_in(void *opaque, int n, int level)
+{
+    ILI79600ATSState *s = opaque;
+
+    if (!level) {
+        ili79600a_ts_power_on_reset(s);
+    }
+    s->reset_n = level;
+}
+
+static void ili79600a_ts_init(Object *obj)
+{
+    ILI79600ATSState *s = ILI79600A_TS(obj);
+
+    qdev_init_gpio_in_named(DEVICE(obj), ili79600a_ts_reset_in, "reset-n", 1);
+    s->reset_n = true;
+}
+
+static void ili79600a_ts_realize(DeviceState *dev, Error **errp)
+{
+    ILI79600ATSState *s = ILI79600A_TS(dev);
+
+    if (!s->width || !s->height || s->width > 4096 || s->height > 4096) {
+        error_setg(errp, "ili79600a-ts: width and height must be 1..4096");
+        return;
+    }
+    s->hs = qemu_input_handler_register(dev, &ili79600a_ts_handler);
+    if (s->display && s->display->id) {
+        qemu_input_handler_bind(s->hs, s->display->id, 0, errp);
+    }
+}
+
+static void ili79600a_ts_reset(DeviceState *dev)
+{
+    ILI79600ATSState *s = ILI79600A_TS(dev);
+
+    ili79600a_ts_power_on_reset(s);
+    s->button = false;
+    memset(s->mt_down, 0, sizeof(s->mt_down));
+}
+
+static const VMStateDescription vmstate_ili79600a_ts = {
+    .name = TYPE_ILI79600A_TS,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, ILI79600ATSState),
+        VMSTATE_BOOL(reset_n, ILI79600ATSState),
+        VMSTATE_BOOL(to_secondary, ILI79600ATSState),
+        VMSTATE_UINT8_ARRAY(cmd, ILI79600ATSState, 16),
+        VMSTATE_UINT8(cmd_len, ILI79600ATSState),
+        VMSTATE_UINT8_ARRAY(resp, ILI79600ATSState, ILV3_GESTURE_LEN),
+        VMSTATE_UINT8(resp_len, ILI79600ATSState),
+        VMSTATE_UINT8(resp_pos, ILI79600ATSState),
+        VMSTATE_BOOL(have_resp, ILI79600ATSState),
+        VMSTATE_BOOL(asleep, ILI79600ATSState),
+        VMSTATE_UINT32(scratch, ILI79600ATSState),
+        VMSTATE_INT32(ptr_x, ILI79600ATSState),
+        VMSTATE_INT32(ptr_y, ILI79600ATSState),
+        VMSTATE_BOOL(button, ILI79600ATSState),
+        VMSTATE_INT32_ARRAY(mt_x, ILI79600ATSState, ILV3_MAX_POINTS),
+        VMSTATE_INT32_ARRAY(mt_y, ILI79600ATSState, ILV3_MAX_POINTS),
+        VMSTATE_BOOL_ARRAY(mt_down, ILI79600ATSState, ILV3_MAX_POINTS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property ili79600a_ts_props[] = {
+    DEFINE_PROP_LINK("display", ILI79600ATSState, display, TYPE_DEVICE,
+                     DeviceState *),
+    DEFINE_PROP_UINT32("width", ILI79600ATSState, width, 1200),
+    DEFINE_PROP_UINT32("height", ILI79600ATSState, height, 1920),
+    DEFINE_PROP_UINT8("secondary-address", ILI79600ATSState, secondary, 0x4f),
+};
+
+static void ili79600a_ts_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
+
+    k->event = ili79600a_ts_event;
+    k->send = ili79600a_ts_send;
+    k->recv = ili79600a_ts_recv;
+    k->match_and_add = ili79600a_ts_match;
+    dc->realize = ili79600a_ts_realize;
+    device_class_set_legacy_reset(dc, ili79600a_ts_reset);
+    dc->vmsd = &vmstate_ili79600a_ts;
+    dc->desc = "Ilitek ILI79600A touch controller";
+    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
+    device_class_set_props(dc, ili79600a_ts_props);
+}
+
 static const TypeInfo rpi_touch_display2_types[] = {
     {
         .name = TYPE_RPI_PANEL_V2_MCU,
@@ -900,6 +1318,19 @@ static const TypeInfo rpi_touch_display2_types[] = {
             { TYPE_MIPI_DSI_PERIPHERAL },
             { }
         },
+    },
+    {
+        .name = TYPE_ILI79600A,
+        .parent = TYPE_ILI9881C,
+        .instance_init = ili79600a_init,
+        .class_init = ili79600a_class_init,
+    },
+    {
+        .name = TYPE_ILI79600A_TS,
+        .parent = TYPE_I2C_SLAVE,
+        .instance_size = sizeof(ILI79600ATSState),
+        .instance_init = ili79600a_ts_init,
+        .class_init = ili79600a_ts_class_init,
     },
     {
         .name = TYPE_GT911,

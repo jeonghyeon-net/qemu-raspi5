@@ -28,4 +28,9 @@ uint32_t rpi_panel_v2_mcu_backlight(Object *mcu);
 /* I2C 0x5d (or 0x14): "power" GPIO input, "int" GPIO output */
 #define TYPE_GT911 "gt911"
 
+/* The 10.1" display's panel (an ILI9881C variant) and touch */
+#define TYPE_ILI79600A "ili79600a"
+/* I2C 0x41 + 0x4f: "reset-n" GPIO input */
+#define TYPE_ILI79600A_TS "ili79600a-ts"
+
 #endif /* HW_DISPLAY_RPI_TOUCH_DISPLAY2_H */
