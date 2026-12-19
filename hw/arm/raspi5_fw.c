@@ -211,7 +211,7 @@ static void raspi5_fw_chosen(void *fdt, const Raspi5FwDtInfo *fi)
     fdt_setprop_u32(fdt, bl, "arg1", 0);
     fdt_setprop_u32(fdt, bl, "count", 0);
     fdt_setprop_u32(fdt, bl, "build-timestamp", fi->bootloader_timestamp);
-    fdt_setprop_u32(fdt, bl, "update-timestamp", fi->bootloader_timestamp);
+    fdt_setprop_u32(fdt, bl, "update-timestamp", fi->bootloader_update_time);
     fdt_setprop_u32(fdt, bl, "capabilities", 0x7f);
     fdt_setprop_u32(fdt, bl, "signed", 0);
     fdt_setprop_u32(fdt, bl, "rsts", 0x1000);

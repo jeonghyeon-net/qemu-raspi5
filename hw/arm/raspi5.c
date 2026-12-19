@@ -442,6 +442,8 @@ static void raspi5_init(MachineState *machine)
     raspi5_attach_cameras(s);
     raspi5_attach_displays(s);
     s->fw.bootloader_timestamp = s->soc.property.bootloader_timestamp;
+    s->fw.bootloader_update_time =
+        s->soc.property.bootloader_update_time ?: s->fw.bootloader_timestamp;
     s->fw.boot_mode = s->boot_mode;
 
     /* microSD card on sdio1 */

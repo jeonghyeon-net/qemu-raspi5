@@ -20,6 +20,7 @@ typedef struct Raspi5FwDtInfo {
     uint32_t board_rev;
     const uint8_t *mac;         /* Ethernet MAC (6 bytes) */
     uint32_t bootloader_timestamp;
+    uint32_t bootloader_update_time;
     uint32_t boot_mode;         /* /chosen/bootloader/boot-mode: 1 SD... */
     /* firmware frame buffer, used for the simple-framebuffer fallback */
     uint32_t fb_base;

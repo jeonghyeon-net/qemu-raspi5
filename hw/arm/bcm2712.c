@@ -626,6 +626,10 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                              &error_abort);
     object_property_set_link(OBJECT(&s->property), "thermal",
                              OBJECT(&s->thermal), &error_abort);
+    object_property_set_link(OBJECT(&s->property), "hvs", OBJECT(&s->hvs),
+                             &error_abort);
+    object_property_set_link(OBJECT(&s->property), "powermgt",
+                             OBJECT(&s->powermgt), &error_abort);
     object_property_set_str(OBJECT(&s->property), "command-line",
                             s->command_line, &error_abort);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->property), errp)) {

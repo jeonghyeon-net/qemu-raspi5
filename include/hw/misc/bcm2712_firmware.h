@@ -15,6 +15,8 @@
 #include "net/net.h"
 #include "hw/display/bcm2835_fb.h"
 #include "hw/misc/bcm2838_thermal.h"
+#include "hw/misc/bcm2835_powermgt.h"
+#include "hw/display/bcm2712_hvs.h"
 #include "qom/object.h"
 
 #define TYPE_BCM2712_FIRMWARE "bcm2712-firmware"
@@ -24,14 +26,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712FirmwareState, BCM2712_FIRMWARE)
 #define BCM2712_FW_NUM_DOMAINS  24      /* power domains 0..23 */
 #define BCM2712_FW_NUM_DEVICES  9       /* legacy power devices */
 #define BCM2712_FW_NUM_GPIOS    8       /* firmware ("expander") GPIOs */
+#define BCM2712_FW_PMIC_REGS    16      /* PMIC registers pmicwr can set */
 
 /* OTP as the BCM2712 firmware exposes it (GET/SET_USER_OTP blocks) */
 #define BCM2712_OTP_ROWS        192     /* block 0: raw OTP */
 #define BCM2712_OTP_ROW_SERIAL  31
-#define BCM2712_OTP_ROW_SERIAL_HI 30
+#define BCM2712_OTP_ROW_SERIAL_HI 35
 #define BCM2712_OTP_ROW_REV     32
 #define BCM2712_OTP_ROW_BOARDREV_EXT 33
 #define BCM2712_OTP_ROW_CUST    77      /* block 1: customer, 8 rows */
+#define BCM2712_OTP_ROW_MAC     50      /* eth, wifi, bt MAC: 2 rows each */
 #define BCM2712_OTP_CUST_ROWS   8
 #define BCM2712_OTP_MAC_ROWS    6       /* block 2: eth/wifi/bt MAC */
 #define BCM2712_OTP_PRIV_ROWS   16      /* block 3: device private key */
@@ -47,6 +51,8 @@ struct BCM2712FirmwareState {
     AddressSpace dma_as;
     BCM2835FBState *fbdev;
     Bcm2838ThermalState *thermal;
+    BCM2712HVSState *hvs;       /* pixel clock for "measure_clock pixel" */
+    BCM2835PowerMgtState *powermgt;     /* PM_RSTS for "get_rsts" */
     QEMUTimer *rtc_timer;
 
     /* properties */
@@ -56,6 +62,7 @@ struct BCM2712FirmwareState {
     uint64_t ram_size;
     uint32_t fw_revision;
     uint32_t bootloader_timestamp;
+    uint32_t bootloader_update_time;
     char *bootloader_config;
     char *config;
     MACAddr macaddr;
@@ -85,6 +92,11 @@ struct BCM2712FirmwareState {
     bool rtc_alarm_enabled;
     bool rtc_alarm_pending;
     uint32_t rtc_charge_uv;
+
+    /* PMIC registers written with "vcgencmd pmicwr" (others read 0) */
+    uint32_t pmic_nregs;
+    uint16_t pmic_addr[BCM2712_FW_PMIC_REGS];
+    uint8_t pmic_val[BCM2712_FW_PMIC_REGS];
 
     /* OTP */
     uint32_t otp[BCM2712_OTP_ROWS];

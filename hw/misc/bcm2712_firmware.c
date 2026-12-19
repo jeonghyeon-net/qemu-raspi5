@@ -181,7 +181,7 @@ enum {
  * recorded on a Pi 5-family board (vcmailbox); ARM/CORE/V3D/ISP/HEVC
  * limits are the documented config.txt defaults of the Pi 5 (arm_freq
  * 2400/1500, core_freq 910/500, v3d_freq 960/500, isp/hevc 910/500).
- * UART is the 9.216 MHz the DT's clk-uart fixed clock describes.
+ * UART is the 44 MHz a Pi 5 measures (rpi-eeprom#936).
  */
 static const struct {
     const char *name;           /* vcgencmd measure_clock name */
@@ -189,7 +189,7 @@ static const struct {
     uint32_t rate, max, min;
 } bcm2712_fw_clocks[BCM2712_FW_NUM_CLOCKS] = {
     [CLK_EMMC]      = { "emmc",     true,  MHZ(200), MHZ(200), MHZ(200) },
-    [CLK_UART]      = { "uart",     true,  9216000,  9216000,  9216000 },
+    [CLK_UART]      = { "uart",     true,  MHZ(44), MHZ(44), MHZ(44) },
     [CLK_ARM]       = { "arm",      true,  MHZ(2400), MHZ(2400), MHZ(1500) },
     [CLK_CORE]      = { "core",     true,  MHZ(910), MHZ(910), MHZ(500) },
     [CLK_V3D]       = { "v3d",      true,  MHZ(960), MHZ(960), MHZ(500) },
@@ -213,7 +213,7 @@ static const struct {
 /* Power domains (raspberrypi-power binding numbering) */
 #define DOMAIN_ARM              23
 
-/* Voltages, GET_VOLTAGE ids (microvolts): core as recorded */
+/* Voltages, GET_VOLTAGE ids (microvolts); core follows DVFS */
 static const uint32_t bcm2712_fw_volts[] = {
     [0] = 0,
     [1] = 873200,       /* core */
@@ -309,10 +309,25 @@ static int bcm2712_fw_clock(uint32_t id)
             bcm2712_fw_clocks[id].name) ? id : -1;
 }
 
+/*
+ * What the firmware's frequency counters see: 0 for a clock that is off
+ * (V3D while Linux has it runtime-suspended reads 0 on a Pi 5 too,
+ * linux#7348); the pixel clock is the one of the mode the first running
+ * pixel valve sends (148.5 MHz for 1080p60, firmware#2028).
+ */
 static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
 {
     if (clk < 0 || !(s->clk_on & BIT(clk))) {
         return 0;
+    }
+    if (clk == CLK_PIXEL) {
+        BCM2712HVSMode m;
+
+        for (int n = 0; s->hvs && n < BCM2712_HVS_OUTPUTS; n++) {
+            if (bcm2712_hvs_output_mode(s->hvs, n, &m)) {
+                return MIN(m.pixel_rate, UINT32_MAX);
+            }
+        }
     }
     return s->clk_rate[clk];
 }
@@ -480,6 +495,11 @@ static void bcm2712_fw_init_otp(BCM2712FirmwareState *s)
     s->otp[BCM2712_OTP_ROW_SERIAL_HI] = s->serial >> 32;
     s->otp[BCM2712_OTP_ROW_REV] = s->board_rev;
     s->otp[BCM2712_OTP_ROW_BOARDREV_EXT] = 0;
+    /* rows a Pi 5 has programmed (rpi-eeprom#797) */
+    s->otp[22] = s->otp[23] = 0x0000000a;
+    s->otp[29] = 0x00009400;
+    s->otp[30] = 0x0000b900;
+    s->otp[36] = 0x00000007;
     /* Ethernet MAC: high 4 bytes in the second row, low 2 in the first */
     s->otp_mac[0] = (m[4] << 24) | (m[5] << 16);
     s->otp_mac[1] = ldl_be_p(m);
@@ -488,11 +508,39 @@ static void bcm2712_fw_init_otp(BCM2712FirmwareState *s)
     s->otp_mac[3] = ldl_be_p(m);
     s->otp_mac[4] = (m[4] << 24) | ((m[5] + 2) & 0xff) << 16;
     s->otp_mac[5] = ldl_be_p(m);
+    memcpy(&s->otp[BCM2712_OTP_ROW_MAC], s->otp_mac, sizeof(s->otp_mac));
     memset(s->otp_priv, 0, sizeof(s->otp_priv));
 }
 
 /* ---------------------------------------------------------------------- */
 /* vcgencmd */
+
+/*
+ * The answers follow what Pi 5 boards print (vcgencmd output pasted in
+ * raspberrypi/{linux,firmware,rpi-eeprom,utils,documentation} issues and
+ * the forums); where no capture is known the format is the closest one
+ * of an older Pi or of the tool that parses it, as noted per command.
+ */
+
+/*
+ * A command the firmware has no handler for, or bad arguments: the Pi 5
+ * firmware answers -1 in the status word (vcgencmd prints
+ * "vc_gencmd_read_response returned -1" and exits with 255).
+ */
+#define GENCMD_ERROR            (-1)
+
+static int32_t bcm2712_fw_gencmd_error(GString *out, int code,
+                                       const char *msg)
+{
+    g_string_truncate(out, 0);
+    g_string_append_printf(out, "error=%d error_msg=\"%s\"", code, msg);
+    return GENCMD_ERROR;
+}
+
+static int32_t bcm2712_fw_bad_args(GString *out)
+{
+    return bcm2712_fw_gencmd_error(out, 2, "Invalid arguments");
+}
 
 static void bcm2712_fw_fmt_fixed(GString *out, int64_t v, int div, int digits)
 {
@@ -514,22 +562,26 @@ static uint32_t bcm2712_fw_total_mem_mb(BCM2712FirmwareState *s)
 }
 
 /*
- * config.txt as the boot loader evaluated it (the "config" property, one
- * key=value per line; dtoverlay/dtparam lines are not settings): the last
- * value of @name, or NULL.
+ * VDD_CORE follows the ARM clock (DVFS): 0.72 V at arm_freq_min, as an
+ * idle Pi 5 reports, up to the 0.8732 V recorded at 2.4 GHz.
  */
-static const char *bcm2712_fw_setting(BCM2712FirmwareState *s,
-                                      const char *name)
+#define VCORE_MIN_UV            720000
+#define VCORE_MAX_UV            873200
+
+static uint32_t bcm2712_fw_vcore(BCM2712FirmwareState *s)
 {
-    for (gint i = s->settings ? (gint)s->settings->len - 2 : -1; i >= 0;
-         i -= 2) {
-        if (!strcmp(g_ptr_array_index(s->settings, i), name)) {
-            return g_ptr_array_index(s->settings, i + 1);
-        }
-    }
-    return NULL;
+    uint64_t lo = bcm2712_fw_clocks[CLK_ARM].min;
+    uint64_t hi = bcm2712_fw_clocks[CLK_ARM].max;
+    uint64_t f = MIN(MAX(s->clk_rate[CLK_ARM], lo), hi);
+
+    return VCORE_MIN_UV + (f - lo) * (VCORE_MAX_UV - VCORE_MIN_UV) / (hi - lo);
 }
 
+/*
+ * config.txt as the boot loader evaluated it: the "config" property, one
+ * key=value per line (dtoverlay/dtparam lines are not settings), parsed
+ * into key, value, key, value...; a later line overrides an earlier one.
+ */
 static bool bcm2712_fw_setting_int(const char *v, int64_t *n)
 {
     return qemu_strtoi64(v, NULL, 0, n) == 0;
@@ -560,13 +612,25 @@ static void bcm2712_fw_parse_settings(BCM2712FirmwareState *s)
     }
 }
 
-static void bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
-                              const char *name)
+/* Integer settings: values above 0xffff are printed in hex */
+static char *bcm2712_fw_fmt_int(int64_t v)
 {
-    BCM2835FBState *fb = s->fbdev;
-    struct {
+    return v > 0xffff ? g_strdup_printf("0x%" PRIx64, v) :
+                        g_strdup_printf("%" PRId64, v);
+}
+
+/*
+ * The settings "get_config int" / "get_config str" list without a
+ * config.txt line for them, as Pi 5 firmware 2024-2026 prints them
+ * (raspinfo dumps in raspberrypi/linux#6035, #7688, PiGPIO.jl#24).
+ * "name:N" settings are per display and listed after the others.
+ */
+static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
+{
+    GTree *t = g_tree_new_full((GCompareDataFunc)strcmp, NULL, NULL, g_free);
+    const struct {
         const char *name;
-        uint32_t value;
+        int64_t value;
     } ints[] = {
         { "arm_64bit", 1 },
         { "arm_boost", 1 },
@@ -574,138 +638,140 @@ static void bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
         { "arm_freq_min", bcm2712_fw_clocks[CLK_ARM].min / MHZ(1) },
         { "arm_peri_high", 1 },
         { "audio_pwm_mode", 2 },
-        { "camera_auto_detect", 1 },
+        /* the AVS monitor's temperature reading at boot */
+        { "avs_temp", bcm2712_fw_temperature(s) },
         { "core_freq", bcm2712_fw_clocks[CLK_CORE].max / MHZ(1) },
         { "core_freq_min", bcm2712_fw_clocks[CLK_CORE].min / MHZ(1) },
         { "disable_commandline_tags", 2 },
-        { "disable_fw_kms_setup", 1 },
         { "disable_l2cache", 1 },
-        { "disable_overscan", 1 },
-        { "display_auto_detect", 1 },
+        { "display_default_lcd", -1 },
         { "display_hdmi_rotate", -1 },
         { "display_lcd_rotate", -1 },
         { "dvfs", 4 },
         { "enable_gic", 1 },
-        { "enable_uart", 0 },
         { "force_eeprom_read", 1 },
+        { "force_ethernet_phy_address", -1 },
         { "force_pwm_open", 1 },
-        { "framebuffer_depth", fb->initial_config.bpp },
-        { "framebuffer_height", fb->initial_config.yres },
+        { "framebuffer_depth", 16 },
         { "framebuffer_ignore_alpha", 1 },
         { "framebuffer_swap", 1 },
-        { "framebuffer_width", fb->initial_config.xres },
         { "gpu_freq_min", 500 },
-        { "hdmi_enable_4kp60", 0 },
+        { "hdmi_enable_4kp60", 1 },
         { "hevc_freq", bcm2712_fw_clocks[CLK_HEVC].max / MHZ(1) },
         { "hevc_freq_min", bcm2712_fw_clocks[CLK_HEVC].min / MHZ(1) },
-        { "ignore_lcd", 1 },
-        { "init_uart_clock", bcm2712_fw_clocks[CLK_UART].rate },
+        { "ignore_lcd", -1 },
+        { "init_uart_clock", 48000000 },
+        { "initial_turbo", 60 },
         { "isp_freq", bcm2712_fw_clocks[CLK_ISP].max / MHZ(1) },
         { "isp_freq_min", bcm2712_fw_clocks[CLK_ISP].min / MHZ(1) },
         { "mask_gpu_interrupt1", 16418 },
-        { "max_framebuffers", 2 },
-        { "over_voltage_avs", 0 },
+        { "max_framebuffers", 1 },
+        { "over_voltage_avs", 110100 },
         { "pause_burst_frames", 1 },
+        { "pciex4_reset", 1 },
+        { "pmic_turbo_threshold", 600 },
+        { "power_force_3v3_pwm", 1 },
         { "program_serial_random", 1 },
-        { "sdram_freq", bcm2712_fw_clocks[CLK_SDRAM].max / MHZ(1) },
-        { "temp_limit", TEMP_LIMIT / 1000 },
         { "total_mem", bcm2712_fw_total_mem_mb(s) },
-        { "usb_max_current_enable", 1 },
         { "v3d_freq", bcm2712_fw_clocks[CLK_V3D].max / MHZ(1) },
         { "v3d_freq_min", bcm2712_fw_clocks[CLK_V3D].min / MHZ(1) },
+        { "vpred", 8701 },
+        { "vpred_max", 8701 },
+        { "hdmi_force_cec_address:0", 65535 },
+        { "hdmi_force_cec_address:1", 65535 },
     };
-    static const struct {
-        const char *name, *value;
-    } strs[] = {
+
+    for (int i = 0; i < ARRAY_SIZE(ints); i++) {
+        g_tree_insert(t, (gpointer)ints[i].name,
+                      bcm2712_fw_fmt_int(ints[i].value));
+    }
+    return t;
+}
+
+static GTree *bcm2712_fw_str_defaults(void)
+{
+    GTree *t = g_tree_new_full((GCompareDataFunc)strcmp, NULL, NULL, g_free);
+    static const char *const strs[][2] = {
         { "device_tree", "-" },
-        { "os_prefix", "" },
         { "overlay_prefix", "overlays/" },
+        { "hdmi_cvt:0", "" },
+        { "hdmi_cvt:1", "" },
+        { "hdmi_edid_filename:0", "" },
+        { "hdmi_edid_filename:1", "" },
+        { "hdmi_timings:0", "" },
+        { "hdmi_timings:1", "" },
     };
-    /* String settings that are only reported when asked for */
-    static const struct {
-        const char *name, *value;
-    } str_defaults[] = {
-        { "cmdline", "cmdline.txt" },
-        { "kernel", "kernel_2712.img" },
-    };
+
+    for (int i = 0; i < ARRAY_SIZE(strs); i++) {
+        g_tree_insert(t, (gpointer)strs[i][0], g_strdup(strs[i][1]));
+    }
+    return t;
+}
+
+typedef struct ConfigPrint {
+    GString *out;
+    bool display;               /* this pass prints the "name:N" ones */
+} ConfigPrint;
+
+static gboolean bcm2712_fw_config_line(gpointer key, gpointer value,
+                                       gpointer opaque)
+{
+    ConfigPrint *p = opaque;
+
+    if (!!strchr(key, ':') == p->display) {
+        g_string_append_printf(p->out, "%s%s=%s", p->out->len ? "\n" : "",
+                               (char *)key, (char *)value);
+    }
+    return false;
+}
+
+static int32_t bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
+                                 int argc, char **argv)
+{
+    g_autoptr(GTree) ints = bcm2712_fw_int_defaults(s);
+    g_autoptr(GTree) strs = bcm2712_fw_str_defaults();
+    const char *name = argc > 1 ? argv[1] : NULL;
     const char *v;
     int64_t n;
 
-    if (!strcmp(name, "int") || !strcmp(name, "str")) {
-        bool want_int = !strcmp(name, "int");
-        const char *sep = "";
-
-        if (want_int) {
-            for (int i = 0; i < ARRAY_SIZE(ints); i++) {
-                v = bcm2712_fw_setting(s, ints[i].name);
-                g_string_append_printf(out, "%s%s=%d", sep, ints[i].name,
-                                       v && bcm2712_fw_setting_int(v, &n) ?
-                                       (int)n : (int)ints[i].value);
-                sep = "\n";
-            }
-        } else {
-            for (int i = 0; i < ARRAY_SIZE(strs); i++) {
-                v = bcm2712_fw_setting(s, strs[i].name);
-                g_string_append_printf(out, "%s%s=%s", sep, strs[i].name,
-                                       v ? v : strs[i].value);
-                sep = "\n";
-            }
-        }
-        /* config.txt settings the tables above do not have */
-        for (guint i = 0; s->settings && i < s->settings->len; i += 2) {
-            const char *key = g_ptr_array_index(s->settings, i);
-            bool known = false;
-
-            v = bcm2712_fw_setting(s, key);
-            if (v != g_ptr_array_index(s->settings, i + 1) ||
-                bcm2712_fw_setting_int(v, &n) != want_int) {
-                continue;               /* not its last value, other kind */
-            }
-            for (int j = 0; j < ARRAY_SIZE(ints) && !known; j++) {
-                known = !strcmp(key, ints[j].name);
-            }
-            for (int j = 0; j < ARRAY_SIZE(strs) && !known; j++) {
-                known = !strcmp(key, strs[j].name);
-            }
-            if (!known) {
-                g_string_append_printf(out, "%s%s=%s", sep, key, v);
-                sep = "\n";
-            }
-        }
-        return;
+    if (!name) {
+        return bcm2712_fw_bad_args(out);
     }
-    v = bcm2712_fw_setting(s, name);
-    if (v) {
+    /* config.txt overrides the defaults, by kind of value */
+    for (guint i = 0; s->settings && i < s->settings->len; i += 2) {
+        const char *key = g_ptr_array_index(s->settings, i);
+
+        v = g_ptr_array_index(s->settings, i + 1);
         if (bcm2712_fw_setting_int(v, &n)) {
-            g_string_append_printf(out, "%s=%d", name, (int)n);
+            g_tree_remove(strs, key);
+            g_tree_insert(ints, (gpointer)key, bcm2712_fw_fmt_int(n));
         } else {
-            g_string_append_printf(out, "%s=%s", name, v);
-        }
-        return;
-    }
-    for (int i = 0; i < ARRAY_SIZE(ints); i++) {
-        if (!strcmp(name, ints[i].name)) {
-            g_string_append_printf(out, "%s=%d", name, (int)ints[i].value);
-            return;
+            g_tree_remove(ints, key);
+            g_tree_insert(strs, (gpointer)key, g_strdup(v));
         }
     }
-    for (int i = 0; i < ARRAY_SIZE(strs); i++) {
-        if (!strcmp(name, strs[i].name)) {
-            g_string_append_printf(out, "%s=%s", name, strs[i].value);
-            return;
-        }
+    if (!strcmp(name, "int") || !strcmp(name, "str")) {
+        ConfigPrint p = { .out = out };
+        GTree *t = !strcmp(name, "int") ? ints : strs;
+
+        g_tree_foreach(t, bcm2712_fw_config_line, &p);
+        p.display = true;
+        g_tree_foreach(t, bcm2712_fw_config_line, &p);
+        return 0;
     }
-    for (int i = 0; i < ARRAY_SIZE(str_defaults); i++) {
-        if (!strcmp(name, str_defaults[i].name)) {
-            g_string_append_printf(out, "%s=%s", name, str_defaults[i].value);
-            return;
-        }
+    v = g_tree_lookup(ints, name) ?: g_tree_lookup(strs, name);
+    if (!v && !strcmp(name, "kernel")) {
+        v = "kernel_2712.img";
+    } else if (!v && !strcmp(name, "cmdline")) {
+        v = "cmdline.txt";
     }
-    /* Unknown settings read as 0, as on hardware */
-    g_string_append_printf(out, "%s=0", name);
+    /* Unknown settings read as 0 */
+    g_string_append_printf(out, "%s=%s", name, v ?: "0");
+    return 0;
 }
 
-/* PMIC ADC channels as "vcgencmd pmic_read_adc" lists them (Pi 5) */
+/* PMIC ADC channels as "vcgencmd pmic_read_adc" lists them (Pi 5 doc) */
+enum { ADC_VDD_CORE_V = 19 };
 static const struct {
     const char *name;
     bool volt;
@@ -731,7 +797,7 @@ static const struct {
     { "DDR_VDDQ_V",  true,  12, 605493 },
     { "1V1_SYS_V",   true,  13, 1110255 },
     { "0V8_SW_V",    true,  14, 804028 },
-    { "VDD_CORE_V",  true,  15, 873200 },
+    { "VDD_CORE_V",  true,  15, 0 },        /* follows DVFS */
     { "3V3_DAC_V",   true,  20, 3314099 },
     { "3V3_ADC_V",   true,  21, 3307689 },
     { "0V8_AON_V",   true,  19, 801464 },
@@ -740,184 +806,447 @@ static const struct {
     { "BATT_V",      true,  25, 854 },
 };
 
-static void bcm2712_fw_pmic_line(GString *out, int i)
+static void bcm2712_fw_pmic_line(BCM2712FirmwareState *s, GString *out, int i)
 {
+    /* the ADC reads the regulator a little above its set point */
+    uint32_t micro = i == ADC_VDD_CORE_V ? bcm2712_fw_vcore(s) + 1330 :
+                     bcm2712_fw_pmic_adc[i].micro;
+
     g_string_append_printf(out, "%s%12s %s(%d)=", out->len ? "\n" : "",
                            bcm2712_fw_pmic_adc[i].name,
                            bcm2712_fw_pmic_adc[i].volt ? "volt" : "current",
                            bcm2712_fw_pmic_adc[i].chan);
-    bcm2712_fw_fmt_fixed(out, bcm2712_fw_pmic_adc[i].micro, 1000000, 8);
+    bcm2712_fw_fmt_fixed(out, micro, 1000000, 8);
     g_string_append_c(out, bcm2712_fw_pmic_adc[i].volt ? 'V' : 'A');
 }
 
-static void bcm2712_fw_version_string(BCM2712FirmwareState *s, GString *out)
+static void bcm2712_fw_date(GString *out, uint32_t when)
 {
-    time_t t = s->fw_revision;
+    time_t t = when;
     struct tm tm;
     char date[32];
 
     gmtime_r(&t, &tm);
     strftime(date, sizeof(date), "%Y/%m/%d %H:%M:%S", &tm);
-    g_string_append_printf(out, "%s \nCopyright (c) 2012 Broadcom\n"
-                           "version %08x%08x%08x%08x%08x (release) (embedded)",
-                           date, bcm2712_fw_hash[0], bcm2712_fw_hash[1],
-                           bcm2712_fw_hash[2], bcm2712_fw_hash[3],
-                           bcm2712_fw_hash[4]);
+    g_string_append(out, date);
 }
 
-static const char *const bcm2712_fw_commands[] = {
-    "commands", "vcos", "version", "measure_temp", "measure_clock",
-    "measure_volts", "get_throttled", "get_config", "otp_dump", "get_mem",
-    "pmic_read_adc", "bootloader_version", "bootloader_config",
-    "read_ring_osc", "get_rsts", "codec_enabled", "display_power",
-    "get_camera", "get_lcd_info", "hdmi_status_show", "mem_oom",
-    "scaling_kernel", "cache_flush", "power_monitor", "set_logging",
+/* ---------------------------------------------------------------------- */
+/* The commands "vcgencmd commands" lists on a Pi 5 */
+
+typedef int32_t GencmdFn(BCM2712FirmwareState *s, GString *out,
+                         int argc, char **argv);
+
+static int32_t gencmd_commands(BCM2712FirmwareState *s, GString *out,
+                               int argc, char **argv);
+
+/*
+ * "vcgencmd version": the Pi 5 firmware is in the EEPROM with the boot
+ * loader, so it has the boot loader's date and the first 8 digits of its
+ * hash (the date line ends in a space).
+ */
+static int32_t gencmd_version(BCM2712FirmwareState *s, GString *out,
+                              int argc, char **argv)
+{
+    bcm2712_fw_date(out, s->fw_revision);
+    g_string_append_c(out, ' ');
+    g_string_append_printf(out, "\nCopyright (c) 2012 Broadcom\n"
+                           "version %08x (release) (embedded)",
+                           bcm2712_fw_hash[0]);
+    return 0;
+}
+
+/* rpi-eeprom#930 */
+static int32_t gencmd_bootloader_version(BCM2712FirmwareState *s,
+                                         GString *out, int argc, char **argv)
+{
+    bcm2712_fw_date(out, s->bootloader_timestamp);
+    g_string_append(out, "\nversion ");
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_hash); i++) {
+        g_string_append_printf(out, "%08x", bcm2712_fw_hash[i]);
+    }
+    g_string_append_printf(out, " (release)\ntimestamp %u\nupdate-time %u\n"
+                           "capabilities 0x0000007f",
+                           s->bootloader_timestamp,
+                           s->bootloader_update_time ?:
+                           s->bootloader_timestamp);
+    return 0;
+}
+
+static int32_t gencmd_bootloader_config(BCM2712FirmwareState *s,
+                                        GString *out, int argc, char **argv)
+{
+    g_autofree char *cfg = g_strdup(s->bootloader_config ?:
+                                    "[all]\nBOOT_UART=1\n"
+                                    "POWER_OFF_ON_HALT=0\n"
+                                    "BOOT_ORDER=0xf461");
+
+    g_string_append(out, g_strchomp(cfg));
+    return 0;
+}
+
+/* Accepted, no output (no Pi 5 capture of these) */
+static int32_t gencmd_nothing(BCM2712FirmwareState *s, GString *out,
+                              int argc, char **argv)
+{
+    return 0;
+}
+
+/*
+ * The VideoCore has no codecs on the Pi 5 (HEVC is a separate block
+ * Linux drives): every name, even an unknown one, reads "NAME=disabled"
+ * (forum t=361671).
+ */
+static int32_t gencmd_codec_enabled(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    g_string_append_printf(out, "%s=disabled", argc > 1 ? argv[1] : "");
+    return 0;
+}
+
+/*
+ * "arm" is the first GiB minus what the firmware keeps (linux#6424:
+ * arm=1020M gpu=4M on a stock Pi 5); here the carve-out also holds the
+ * firmware frame buffer, so it grows with the display.
+ */
+static int32_t gencmd_get_mem(BCM2712FirmwareState *s, GString *out,
+                              int argc, char **argv)
+{
+    uint32_t gpu = s->fbdev->vcram_size / MiB;
+    const char *arg = argc > 1 ? argv[1] : "";
+
+    if (!strcmp(arg, "gpu")) {
+        g_string_append_printf(out, "gpu=%uM", gpu);
+    } else if (!strcmp(arg, "arm")) {
+        g_string_append_printf(out, "arm=%uM",
+            (uint32_t)(MIN(s->ram_size, 1 * GiB) / MiB) - gpu);
+    } else {
+        return bcm2712_fw_bad_args(out);
+    }
+    return 0;
+}
+
+/* PM_RSTS as the boot loader found it: 0x1000 power-on, 0x20 watchdog */
+static int32_t gencmd_get_rsts(BCM2712FirmwareState *s, GString *out,
+                               int argc, char **argv)
+{
+    g_string_append_printf(out, "get_rsts=%x",
+                           s->powermgt ? s->powermgt->rsts : 0x1000);
+    return 0;
+}
+
+static int bcm2712_fw_clock_by_name(const char *name)
+{
+    if (!strcmp(name, "hdmi")) {
+        return CLK_DISP;        /* the HDMI core clock (648 MHz recorded) */
+    }
+    for (int i = 1; i < BCM2712_FW_NUM_CLOCKS; i++) {
+        if (bcm2712_fw_clocks[i].name &&
+            !strcmp(name, bcm2712_fw_clocks[i].name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/*
+ * One "frequency(0)=Hz" line per clock named (the index is always 0 on
+ * the Pi 5); a clock that is off, or that the VideoCore does not drive
+ * (dpi, ...), reads 0.  firmware#2028, batocera#13887.
+ */
+static int32_t gencmd_measure_clock(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    for (int i = 1; i < MAX(argc, 2); i++) {
+        int clk = i < argc ? bcm2712_fw_clock_by_name(argv[i]) : -1;
+
+        g_string_append_printf(out, "%sfrequency(0)=%u", i > 1 ? "\n" : "",
+                               bcm2712_fw_clock_measured(s, clk));
+    }
+    return 0;
+}
+
+static int32_t gencmd_measure_temp(BCM2712FirmwareState *s, GString *out,
+                                   int argc, char **argv)
+{
+    int32_t mc = bcm2712_fw_temperature(s);
+
+    if (argc > 1 && !strcmp(argv[1], "pmic")) {
+        mc -= 2700;             /* the PMIC runs a little cooler */
+    }
+    g_string_append(out, "temp=");
+    bcm2712_fw_fmt_fixed(out, mc, 1000, 1);
+    g_string_append(out, "'C");
+    return 0;
+}
+
+/* kepler#1831: core (the default), sdram_c/_i 0.6 V, sdram_p 1.1 V */
+static int32_t gencmd_measure_volts(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    const char *arg = argc > 1 ? argv[1] : "core";
+    uint32_t uv = !strcmp(arg, "sdram_c") ? bcm2712_fw_volts[2] :
+                  !strcmp(arg, "sdram_p") ? bcm2712_fw_volts[3] :
+                  !strcmp(arg, "sdram_i") ? bcm2712_fw_volts[4] :
+                  bcm2712_fw_vcore(s);
+
+    g_string_append(out, "volt=");
+    bcm2712_fw_fmt_fixed(out, uv, 1000000, 4);
+    g_string_append_c(out, 'V');
+    return 0;
+}
+
+/* No HVS asserts recorded; the "hvs_asserts=N" form of a Pi 3 */
+static int32_t gencmd_get_hvs_asserts(BCM2712FirmwareState *s, GString *out,
+                                      int argc, char **argv)
+{
+    g_string_append(out, "hvs_asserts=0");
+    return 0;
+}
+
+static int32_t gencmd_get_throttled(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    g_string_append(out, "throttled=0x0");
+    return 0;
+}
+
+/*
+ * The PMIC (Renesas DA9091) registers, 16-bit addresses: rpi-pmic parses
+ * "[3018] = 00" (the EVT register).  Nothing is latched in the emulated
+ * PMIC: registers read 0 unless pmicwr set them.
+ */
+static bool bcm2712_fw_parse_u32(const char *str, uint32_t *v, uint32_t max)
+{
+    uint64_t n;
+
+    if (qemu_strtou64(str, NULL, 0, &n) || n > max) {
+        return false;
+    }
+    *v = n;
+    return true;
+}
+
+static int bcm2712_fw_pmic_find(BCM2712FirmwareState *s, uint32_t addr)
+{
+    for (int i = 0; i < s->pmic_nregs; i++) {
+        if (s->pmic_addr[i] == addr) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int32_t gencmd_pmicrd(BCM2712FirmwareState *s, GString *out,
+                             int argc, char **argv)
+{
+    uint32_t addr;
+    int i;
+
+    if (argc < 2 || !bcm2712_fw_parse_u32(argv[1], &addr, 0xffff)) {
+        return bcm2712_fw_bad_args(out);
+    }
+    i = bcm2712_fw_pmic_find(s, addr);
+    g_string_append_printf(out, "[%04x] = %02x", addr,
+                           i < 0 ? 0 : s->pmic_val[i]);
+    return 0;
+}
+
+static int32_t gencmd_pmicwr(BCM2712FirmwareState *s, GString *out,
+                             int argc, char **argv)
+{
+    uint32_t addr, val;
+    int i;
+
+    if (argc < 3 || !bcm2712_fw_parse_u32(argv[1], &addr, 0xffff) ||
+        !bcm2712_fw_parse_u32(argv[2], &val, 0xff)) {
+        return bcm2712_fw_bad_args(out);
+    }
+    i = bcm2712_fw_pmic_find(s, addr);
+    if (i < 0 && s->pmic_nregs < BCM2712_FW_PMIC_REGS) {
+        i = s->pmic_nregs++;
+        s->pmic_addr[i] = addr;
+    }
+    if (i >= 0) {
+        s->pmic_val[i] = val;
+    }
+    g_string_append_printf(out, "[%04x] = %02x", addr, val);
+    return 0;
+}
+
+/*
+ * Ring oscillator: "read_ring_osc(N)=F MHz (@V) (T)" as older Pis print
+ * it with the temperature the documentation mentions; its speed follows
+ * the core voltage.
+ */
+static int32_t gencmd_read_ring_osc(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    uint32_t n = 2, uv = bcm2712_fw_vcore(s);
+
+    if (argc > 1 && !bcm2712_fw_parse_u32(argv[1], &n, 2)) {
+        return bcm2712_fw_bad_args(out);
+    }
+    g_string_append_printf(out, "read_ring_osc(%u)=", n);
+    bcm2712_fw_fmt_fixed(out, (uint64_t)uv * 10520 / VCORE_MAX_UV, 1000, 3);
+    g_string_append(out, "MHz (@");
+    bcm2712_fw_fmt_fixed(out, uv, 1000000, 4);
+    g_string_append(out, "V) (");
+    bcm2712_fw_fmt_fixed(out, bcm2712_fw_temperature(s), 1000, 1);
+    g_string_append(out, "'C)");
+    return 0;
+}
+
+/*
+ * LPDDR4X mode registers.  No Pi 5 capture is known: the one consumer
+ * (SkatterBencher's rpi5-telemetry) takes the 6th ':' field, a space and
+ * the value.  MR4 3 = 1x refresh (normal temperature), MR5 0xff = Micron,
+ * MR8 = density per x16 channel.
+ */
+static int32_t gencmd_readmr(BCM2712FirmwareState *s, GString *out,
+                             int argc, char **argv)
+{
+    uint32_t mr, val = 0, gbit;
+
+    if (argc < 2 || !bcm2712_fw_parse_u32(argv[1], &mr, 255)) {
+        return bcm2712_fw_bad_args(out);
+    }
+    /* one 32-bit package: two x16 channels */
+    gbit = bcm2712_fw_total_mem_mb(s) * 8 / 1024 / 2;
+    switch (mr) {
+    case 4:
+        val = 3;
+        break;
+    case 5:
+        val = 0xff;
+        break;
+    case 8:
+        val = (gbit <= 4 ? 0 : gbit <= 8 ? 2 : gbit <= 16 ? 4 : 6) << 2;
+        break;
+    }
+    g_string_append_printf(out, "MR%u: ch0: rank0: byte0: value: %u",
+                           mr, val);
+    return 0;
+}
+
+/*
+ * The BCM2712 OTP rows the firmware dumps: 00-60, 77-92 (customer),
+ * 109-114 (rpi-eeprom#797, utils#219).
+ */
+static int32_t gencmd_otp_dump(BCM2712FirmwareState *s, GString *out,
+                               int argc, char **argv)
+{
+    static const int ranges[][2] = { { 0, 60 }, { 77, 92 }, { 109, 114 } };
+
+    for (int r = 0; r < ARRAY_SIZE(ranges); r++) {
+        for (int i = ranges[r][0]; i <= ranges[r][1]; i++) {
+            g_string_append_printf(out, "%s%02d:%08x", out->len ? "\n" : "",
+                                   i, s->otp[i]);
+        }
+    }
+    return 0;
+}
+
+/* Every channel if the name is not one (documentation) */
+static int32_t gencmd_pmic_read_adc(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
+        if (argc > 1 && !strcmp(argv[1], bcm2712_fw_pmic_adc[i].name)) {
+            bcm2712_fw_pmic_line(s, out, i);
+            return 0;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
+        bcm2712_fw_pmic_line(s, out, i);
+    }
+    return 0;
+}
+
+/*
+ * "power_monitor start|stop TRACE CHANNEL...": traces the PMIC ADC into
+ * the firmware log; nothing is traced here.  Without arguments: the
+ * error and the example the Pi 5 firmware prints (forum t=362519).
+ */
+static int32_t gencmd_power_monitor(BCM2712FirmwareState *s, GString *out,
+                                    int argc, char **argv)
+{
+    if (argc < 3 || (strcmp(argv[1], "start") && strcmp(argv[1], "stop"))) {
+        g_string_append(out, "Bad/missing arguments\nExample: vcgencmd "
+                        "power_monitor tracename start/stop VDD_CORE_V "
+                        "VDD_CORE_A");
+        return GENCMD_ERROR;
+    }
+    return 0;
+}
+
+static const struct {
+    const char *name;
+    GencmdFn *fn;
+} bcm2712_fw_gencmds[] = {
+    /* in the order the Pi 5 firmware lists them */
+    { "commands", gencmd_commands },
+    { "set_logging", gencmd_nothing },
+    { "bootloader_config", gencmd_bootloader_config },
+    { "bootloader_version", gencmd_bootloader_version },
+    { "cache_flush", gencmd_nothing },
+    { "codec_enabled", gencmd_codec_enabled },
+    { "get_mem", gencmd_get_mem },
+    { "get_rsts", gencmd_get_rsts },
+    { "measure_clock", gencmd_measure_clock },
+    { "measure_temp", gencmd_measure_temp },
+    { "measure_volts", gencmd_measure_volts },
+    { "get_hvs_asserts", gencmd_get_hvs_asserts },
+    { "get_config", bcm2712_fw_config },
+    { "get_throttled", gencmd_get_throttled },
+    { "pmicrd", gencmd_pmicrd },
+    { "pmicwr", gencmd_pmicwr },
+    { "read_ring_osc", gencmd_read_ring_osc },
+    { "version", gencmd_version },
+    { "readmr", gencmd_readmr },
+    { "otp_dump", gencmd_otp_dump },
+    { "pmic_read_adc", gencmd_pmic_read_adc },
+    { "power_monitor", gencmd_power_monitor },
 };
 
-/* Returns the error code; @out gets the answer text */
+static int32_t gencmd_commands(BCM2712FirmwareState *s, GString *out,
+                               int argc, char **argv)
+{
+    g_string_append(out, "commands=\"");
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_gencmds); i++) {
+        g_string_append_printf(out, "%s%s", i ? ", " : "",
+                               bcm2712_fw_gencmds[i].name);
+    }
+    g_string_append_c(out, '"');
+    return 0;
+}
+
+static GencmdFn *bcm2712_fw_gencmd_find(const char *name)
+{
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_gencmds); i++) {
+        if (!strcmp(name, bcm2712_fw_gencmds[i].name)) {
+            return bcm2712_fw_gencmds[i].fn;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Returns the status word; @out gets the answer text.  The commands of
+ * start.elf (Pi 0-4) that are not in the list above - vcos, display_power,
+ * get_camera, get_lcd_info, hdmi_*, mem_oom, mem_reloc_stats, scaling_*,
+ * memtest... - are not registered on a Pi 5 (bookworm-feedback#193,
+ * utils#137, utils#220, raspinfo dumps).
+ */
 static int32_t bcm2712_fw_gencmd(BCM2712FirmwareState *s, GString *out,
                                  int argc, char **argv)
 {
-    const char *cmd = argc ? argv[0] : "";
-    const char *arg = argc > 1 ? argv[1] : "";
+    GencmdFn *fn = argc ? bcm2712_fw_gencmd_find(argv[0]) : NULL;
 
-    if (!strcmp(cmd, "commands")) {
-        g_string_append(out, "commands=\"");
-        for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_commands); i++) {
-            g_string_append_printf(out, "%s%s", i ? ", " : "",
-                                   bcm2712_fw_commands[i]);
-        }
-        g_string_append_c(out, '"');
-    } else if (!strcmp(cmd, "version") ||
-               (!strcmp(cmd, "vcos") && !strcmp(arg, "version"))) {
-        bcm2712_fw_version_string(s, out);
-    } else if (!strcmp(cmd, "vcos") && !strcmp(arg, "log")) {
-        g_string_append(out, "arm_loader                       info\n"
-                        "default                          warn\n"
-                        "hdmi                             warn");
-    } else if (!strcmp(cmd, "measure_temp")) {
-        int32_t mc = !strcmp(arg, "pmic") ?
-                     bcm2712_fw_temperature(s) - 2700 :
-                     bcm2712_fw_temperature(s);
-
-        g_string_append(out, "temp=");
-        bcm2712_fw_fmt_fixed(out, mc, 1000, 1);
-        g_string_append(out, "'C");
-    } else if (!strcmp(cmd, "measure_clock")) {
-        uint32_t hz = 0;
-
-        for (int i = 1; i < BCM2712_FW_NUM_CLOCKS; i++) {
-            if (bcm2712_fw_clocks[i].name &&
-                !strcmp(arg, bcm2712_fw_clocks[i].name)) {
-                hz = bcm2712_fw_clock_measured(s, i);
-            }
-        }
-        if (!strcmp(arg, "hdmi")) {
-            hz = bcm2712_fw_clock_measured(s, CLK_DISP);
-        }
-        g_string_append_printf(out, "frequency(0)=%u", hz);
-    } else if (!strcmp(cmd, "measure_volts")) {
-        uint32_t id = !strcmp(arg, "sdram_c") ? 2 :
-                      !strcmp(arg, "sdram_p") ? 3 :
-                      !strcmp(arg, "sdram_i") ? 4 : 1;
-
-        g_string_append(out, "volt=");
-        bcm2712_fw_fmt_fixed(out, bcm2712_fw_volts[id], 1000000, 4);
-        g_string_append_c(out, 'V');
-    } else if (!strcmp(cmd, "get_throttled")) {
-        g_string_append(out, "throttled=0x0");
-    } else if (!strcmp(cmd, "get_config") && argc > 1) {
-        bcm2712_fw_config(s, out, arg);
-    } else if (!strcmp(cmd, "otp_dump")) {
-        for (int i = 8; i < BCM2712_OTP_ROWS; i++) {
-            g_string_append_printf(out, "%s%02d:%08x", i > 8 ? "\n" : "", i,
-                                   s->otp[i]);
-        }
-    } else if (!strcmp(cmd, "get_mem")) {
-        uint32_t gpu = s->fbdev->vcram_size / MiB;
-
-        if (!strcmp(arg, "gpu")) {
-            g_string_append_printf(out, "gpu=%uM", gpu);
-        } else if (!strcmp(arg, "arm")) {
-            g_string_append_printf(out, "arm=%uM",
-                (uint32_t)(MIN(s->ram_size, 1 * GiB) / MiB) - gpu);
-        } else {
-            g_string_append(out, "error=1 error_msg=\"Invalid arguments\"");
-            return 1;
-        }
-    } else if (!strcmp(cmd, "pmic_read_adc")) {
-        int found = -1;
-
-        for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
-            if (!strcmp(arg, bcm2712_fw_pmic_adc[i].name)) {
-                found = i;
-            }
-        }
-        if (found >= 0) {
-            bcm2712_fw_pmic_line(out, found);
-        } else {
-            for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
-                bcm2712_fw_pmic_line(out, i);
-            }
-        }
-    } else if (!strcmp(cmd, "bootloader_version")) {
-        time_t t = s->bootloader_timestamp;
-        struct tm tm;
-        char date[32];
-
-        gmtime_r(&t, &tm);
-        strftime(date, sizeof(date), "%Y/%m/%d %H:%M:%S", &tm);
-        g_string_append_printf(out, "%s\nversion %08x%08x (release)\n"
-                               "timestamp %u\nupdate-time %u\n"
-                               "capabilities 0x0000007f",
-                               date, bcm2712_fw_hash[1], bcm2712_fw_hash[2],
-                               s->bootloader_timestamp,
-                               s->bootloader_timestamp);
-    } else if (!strcmp(cmd, "bootloader_config")) {
-        g_autofree char *cfg = g_strdup(s->bootloader_config ?:
-                                        "[all]\nBOOT_UART=1\n"
-                                        "POWER_OFF_ON_HALT=0\n"
-                                        "BOOT_ORDER=0xf461");
-
-        g_string_append(out, g_strchomp(cfg));
-    } else if (!strcmp(cmd, "read_ring_osc")) {
-        g_string_append(out, "ring_osc(1)=10.520MHz (@");
-        bcm2712_fw_fmt_fixed(out, bcm2712_fw_volts[1], 1000000, 4);
-        g_string_append(out, "V) (");
-        bcm2712_fw_fmt_fixed(out, bcm2712_fw_temperature(s), 1000, 1);
-        g_string_append(out, "'C)");
-    } else if (!strcmp(cmd, "get_rsts")) {
-        g_string_append(out, "1000");
-    } else if (!strcmp(cmd, "codec_enabled")) {
-        g_string_append_printf(out, "%s=disabled", arg);
-    } else if (!strcmp(cmd, "display_power")) {
-        g_string_append(out, "display_power=1");
-    } else if (!strcmp(cmd, "get_camera")) {
-        g_string_append(out, "supported=0 detected=0, "
-                        "libcamera interfaces=0");
-    } else if (!strcmp(cmd, "get_lcd_info")) {
-        g_string_append_printf(out, "%u %u %u",
-                               s->fbdev->initial_config.xres,
-                               s->fbdev->initial_config.yres,
-                               s->fbdev->initial_config.bpp);
-    } else if (!strcmp(cmd, "hdmi_status_show")) {
-        g_string_append(out, "state 0xa [HDMI CUSTOM RGB lim 16:9], "
-                        "1920x1080 @ 60.00Hz, progressive");
-    } else if (!strcmp(cmd, "mem_oom") || !strcmp(cmd, "mem_reloc_stats")) {
-        g_string_append(out, "error=2 error_msg=\"Command not registered\"");
-        return 2;
-    } else if (!strcmp(cmd, "scaling_kernel")) {
-        g_string_append(out, "scaling_kernel=0");
-    } else if (!strcmp(cmd, "cache_flush") || !strcmp(cmd, "set_logging") ||
-               !strcmp(cmd, "power_monitor")) {
-        /* accepted, nothing to report */
-    } else {
-        qemu_log_mask(LOG_UNIMP, "bcm2712-firmware: vcgencmd '%s' not "
-                      "implemented\n", cmd);
-        g_string_append(out, "error=2 error_msg=\"Command not registered\"");
-        return 2;
+    if (!fn) {
+        return bcm2712_fw_gencmd_error(out, 1, "Command not registered");
     }
-    return 0;
+    return fn(s, out, argc, argv);
 }
 
 static uint32_t bcm2712_fw_gencmd_tag(TagCtx *t)
@@ -1055,8 +1384,11 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
     case TAG_GET_VOLTAGE:
     case TAG_GET_MAX_VOLTAGE:
     case TAG_GET_MIN_VOLTAGE:
-        answer = id < ARRAY_SIZE(bcm2712_fw_volts) ? bcm2712_fw_volts[id] :
-                 0x80000000;
+        answer = id >= ARRAY_SIZE(bcm2712_fw_volts) ? 0x80000000 :
+                 id != 1 ? bcm2712_fw_volts[id] :
+                 tag == TAG_GET_MIN_VOLTAGE ? VCORE_MIN_UV :
+                 tag == TAG_GET_MAX_VOLTAGE ? VCORE_MAX_UV :
+                 bcm2712_fw_vcore(s);
         break;
     case TAG_SET_TURBO:
         if (id == 0) {
@@ -1511,13 +1843,18 @@ static void bcm2712_fw_reset_hold(Object *obj, ResetType type)
 
 static int bcm2712_fw_post_load(void *opaque, int version_id)
 {
+    BCM2712FirmwareState *s = opaque;
+
+    if (s->pmic_nregs > BCM2712_FW_PMIC_REGS) {
+        return -EINVAL;
+    }
     bcm2712_fw_rtc_schedule(opaque);
     return 0;
 }
 
 static const VMStateDescription vmstate_bcm2712_fw = {
     .name = TYPE_BCM2712_FIRMWARE,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = bcm2712_fw_post_load,
     .fields = (const VMStateField[]) {
@@ -1548,6 +1885,11 @@ static const VMStateDescription vmstate_bcm2712_fw = {
                              BCM2712_OTP_MAC_ROWS),
         VMSTATE_UINT32_ARRAY(otp_priv, BCM2712FirmwareState,
                              BCM2712_OTP_PRIV_ROWS),
+        VMSTATE_UINT32_V(pmic_nregs, BCM2712FirmwareState, 2),
+        VMSTATE_UINT16_ARRAY_V(pmic_addr, BCM2712FirmwareState,
+                               BCM2712_FW_PMIC_REGS, 2),
+        VMSTATE_UINT8_ARRAY_V(pmic_val, BCM2712FirmwareState,
+                              BCM2712_FW_PMIC_REGS, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1600,6 +1942,9 @@ static void bcm2712_fw_realize(DeviceState *dev, Error **errp)
         s->macaddr.a[4] = s->serial >> 8;
         s->macaddr.a[5] = s->serial;
     }
+    if (!s->fw_revision) {
+        s->fw_revision = s->bootloader_timestamp;
+    }
     bcm2712_fw_init_otp(s);
     bcm2712_fw_parse_settings(s);
 
@@ -1616,12 +1961,17 @@ static const Property bcm2712_fw_props[] = {
     DEFINE_PROP_STRING("command-line", BCM2712FirmwareState, command_line),
     DEFINE_PROP_UINT64("serial", BCM2712FirmwareState, serial, 0),
     DEFINE_PROP_SIZE("ram-size", BCM2712FirmwareState, ram_size, 0),
-    /* 2026-11-26 14:07:21 UTC */
-    DEFINE_PROP_UINT32("fw-revision", BCM2712FirmwareState, fw_revision,
-                       0x6b083d19),
+    /*
+     * The firmware build time; 0: the boot loader's, as on a Pi 5, where
+     * both are one EEPROM image
+     */
+    DEFINE_PROP_UINT32("fw-revision", BCM2712FirmwareState, fw_revision, 0),
     /* EEPROM bootloader build time: 2026-11-12 10:42:05 UTC */
     DEFINE_PROP_UINT32("bootloader-timestamp", BCM2712FirmwareState,
                        bootloader_timestamp, 0x6af597fd),
+    /* When the EEPROM was last written; 0: at its build time */
+    DEFINE_PROP_UINT32("bootloader-update-time", BCM2712FirmwareState,
+                       bootloader_update_time, 0),
     /* The EEPROM's bootconf.txt ("vcgencmd bootloader_config") */
     DEFINE_PROP_STRING("bootloader-config", BCM2712FirmwareState,
                        bootloader_config),
@@ -1630,6 +1980,10 @@ static const Property bcm2712_fw_props[] = {
     DEFINE_PROP_MACADDR("mac", BCM2712FirmwareState, macaddr),
     DEFINE_PROP_LINK("thermal", BCM2712FirmwareState, thermal,
                      TYPE_BCM2838_THERMAL, Bcm2838ThermalState *),
+    DEFINE_PROP_LINK("hvs", BCM2712FirmwareState, hvs,
+                     TYPE_BCM2712_HVS, BCM2712HVSState *),
+    DEFINE_PROP_LINK("powermgt", BCM2712FirmwareState, powermgt,
+                     TYPE_BCM2835_POWERMGT, BCM2835PowerMgtState *),
 };
 
 static void bcm2712_fw_class_init(ObjectClass *klass, const void *data)
