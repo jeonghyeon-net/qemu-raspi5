@@ -1345,7 +1345,7 @@ static int32_t gencmd_get_mem(BCM2712FirmwareState *s, GString *out,
         g_string_append_printf(out, "arm=%uM",
             (uint32_t)(MIN(s->ram_size, 1 * GiB) / MiB) - gpu);
     } else {
-        return bcm2712_fw_bad_args(out);
+        g_string_append_printf(out, "%s=0M", arg);  /* as a Pi 5 does */
     }
     return 0;
 }
@@ -1395,7 +1395,11 @@ static int32_t gencmd_measure_temp(BCM2712FirmwareState *s, GString *out,
 {
     int32_t mc = bcm2712_fw_temperature(s);
 
-    if (argc > 1 && !strcmp(argv[1], "pmic")) {
+    if (argc > 1 && strcmp(argv[1], "pmic")) {
+        g_string_append(out, "bad argument");
+        return 0;
+    }
+    if (argc > 1) {
         /*
          * The PMIC warms with the VDD_CORE power it converts: 1.6 'C below
          * the SoC on an idle stock Pi 5 (utils#220, about 0.54 W), 3.5 to
@@ -1412,16 +1416,28 @@ static int32_t gencmd_measure_temp(BCM2712FirmwareState *s, GString *out,
     return 0;
 }
 
-/* kepler#1831: core (the default), sdram_c/_i 0.6 V, sdram_p 1.1 V */
+/*
+ * kepler#1831: core (the default), sdram_c/_i 0.6 V, sdram_p 1.1 V;
+ * another name is a "bad argument" (a Pi 5, case-sensitive)
+ */
 static int32_t gencmd_measure_volts(BCM2712FirmwareState *s, GString *out,
                                     int argc, char **argv)
 {
+    static const char *const names[] = {
+        "core", "core", "sdram_c", "sdram_p", "sdram_i",
+    };
     const char *arg = argc > 1 ? argv[1] : "core";
-    uint32_t uv = !strcmp(arg, "sdram_c") ? bcm2712_fw_volts[2] :
-                  !strcmp(arg, "sdram_p") ? bcm2712_fw_volts[3] :
-                  !strcmp(arg, "sdram_i") ? bcm2712_fw_volts[4] :
-                  bcm2712_fw_vcore(s);
+    uint32_t uv;
+    int id;
 
+    for (id = 1; id < ARRAY_SIZE(names) && strcmp(arg, names[id]); id++) {
+        /* find the GET_VOLTAGE id */
+    }
+    if (id == ARRAY_SIZE(names)) {
+        g_string_append(out, "bad argument");
+        return 0;
+    }
+    uv = id == 1 ? bcm2712_fw_vcore(s) : bcm2712_fw_volts[id];
     g_string_append(out, "volt=");
     bcm2712_fw_fmt_fixed(out, uv, 1000000, 4);
     g_string_append_c(out, 'V');
@@ -1525,9 +1541,6 @@ static int32_t gencmd_read_ring_osc(BCM2712FirmwareState *s, GString *out,
     int32_t n = argc > 1 ? bcm2712_fw_atoi(argv[1]) : 2;
     uint32_t uv = bcm2712_fw_vcore(s), khz = 0;
 
-    if (argc > 2) {
-        return bcm2712_fw_bad_args(out);
-    }
     if (n >= 0 && n < ARRAY_SIZE(bcm2712_fw_ring_osc_khz)) {
         khz = bcm2712_fw_ring_osc_khz[n];
     }
@@ -1562,9 +1575,6 @@ static int32_t gencmd_readmr(BCM2712FirmwareState *s, GString *out,
     int32_t ch = argc > 3 ? bcm2712_fw_atoi(argv[3]) : 0;
     uint32_t val, gbit = bcm2712_fw_total_mem_mb(s) * 8 / 1024 / 2;
 
-    if (argc > 4) {
-        return bcm2712_fw_bad_args(out);
-    }
     switch (mr) {
     case 4:
         val = 2;
@@ -1607,15 +1617,22 @@ static int32_t gencmd_otp_dump(BCM2712FirmwareState *s, GString *out,
     return 0;
 }
 
-/* Every channel if the name is not one (documentation) */
+/*
+ * The channels named, in the order given and in any case; every channel
+ * if none is (documentation, and a Pi 5 with "foo VDD_CORE_V")
+ */
 static int32_t gencmd_pmic_read_adc(BCM2712FirmwareState *s, GString *out,
                                     int argc, char **argv)
 {
-    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
-        if (argc > 1 && !strcmp(argv[1], bcm2712_fw_pmic_adc[i].name)) {
-            bcm2712_fw_pmic_line(s, out, i);
-            return 0;
+    for (int a = 1; a < argc; a++) {
+        for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
+            if (!g_ascii_strcasecmp(argv[a], bcm2712_fw_pmic_adc[i].name)) {
+                bcm2712_fw_pmic_line(s, out, i);
+            }
         }
+    }
+    if (out->len) {
+        return 0;
     }
     for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_pmic_adc); i++) {
         bcm2712_fw_pmic_line(s, out, i);
@@ -1624,14 +1641,14 @@ static int32_t gencmd_pmic_read_adc(BCM2712FirmwareState *s, GString *out,
 }
 
 /*
- * "power_monitor start|stop TRACE CHANNEL...": traces the PMIC ADC into
- * the firmware log; nothing is traced here.  Without arguments: the
- * error and the example the Pi 5 firmware prints (forum t=362519).
+ * "power_monitor TRACE start|stop CHANNEL...": traces the PMIC ADC into
+ * the firmware log; nothing is traced here.  Otherwise: the error and
+ * the example a Pi 5 prints (for none, one or two arguments, "a b").
  */
 static int32_t gencmd_power_monitor(BCM2712FirmwareState *s, GString *out,
                                     int argc, char **argv)
 {
-    if (argc < 3 || (strcmp(argv[1], "start") && strcmp(argv[1], "stop"))) {
+    if (argc < 3 || (strcmp(argv[2], "start") && strcmp(argv[2], "stop"))) {
         /* not an error to vcgencmd: it exits 0 */
         g_string_append(out, "Bad/missing arguments.\nExample: vcgencmd "
                         "power_monitor tracename start/stop VDD_CORE_V "
@@ -1640,33 +1657,39 @@ static int32_t gencmd_power_monitor(BCM2712FirmwareState *s, GString *out,
     return 0;
 }
 
+/*
+ * With the number of arguments each takes, more or fewer being "Invalid
+ * arguments" (error 2), as a Pi 5 answers ("version x", "measure_volts
+ * core sdram_p", "readmr 5 1 1 1", "codec_enabled"...); -1: no limit
+ */
 static const struct {
     const char *name;
     GencmdFn *fn;
+    int min_args, max_args;
 } bcm2712_fw_gencmds[] = {
     /* in the order the Pi 5 firmware lists them */
-    { "commands", gencmd_commands },
-    { "set_logging", gencmd_nothing },
-    { "bootloader_config", gencmd_bootloader_config },
-    { "bootloader_version", gencmd_bootloader_version },
-    { "cache_flush", gencmd_nothing },
-    { "codec_enabled", gencmd_codec_enabled },
-    { "get_mem", gencmd_get_mem },
-    { "get_rsts", gencmd_get_rsts },
-    { "measure_clock", gencmd_measure_clock },
-    { "measure_temp", gencmd_measure_temp },
-    { "measure_volts", gencmd_measure_volts },
-    { "get_hvs_asserts", gencmd_get_hvs_asserts },
-    { "get_config", bcm2712_fw_config },
-    { "get_throttled", gencmd_get_throttled },
-    { "pmicrd", gencmd_pmicrd },
-    { "pmicwr", gencmd_pmicwr },
-    { "read_ring_osc", gencmd_read_ring_osc },
-    { "version", gencmd_version },
-    { "readmr", gencmd_readmr },
-    { "otp_dump", gencmd_otp_dump },
-    { "pmic_read_adc", gencmd_pmic_read_adc },
-    { "power_monitor", gencmd_power_monitor },
+    { "commands", gencmd_commands, 0, 0 },
+    { "set_logging", gencmd_nothing, 1, -1 },
+    { "bootloader_config", gencmd_bootloader_config, 0, 0 },
+    { "bootloader_version", gencmd_bootloader_version, 0, 0 },
+    { "cache_flush", gencmd_nothing, 0, -1 },
+    { "codec_enabled", gencmd_codec_enabled, 1, 1 },
+    { "get_mem", gencmd_get_mem, 1, 1 },
+    { "get_rsts", gencmd_get_rsts, 0, 0 },
+    { "measure_clock", gencmd_measure_clock, 1, -1 },
+    { "measure_temp", gencmd_measure_temp, 0, 2 },
+    { "measure_volts", gencmd_measure_volts, 0, 1 },
+    { "get_hvs_asserts", gencmd_get_hvs_asserts, 0, 1 },
+    { "get_config", bcm2712_fw_config, 0, -1 },
+    { "get_throttled", gencmd_get_throttled, 0, 1 },
+    { "pmicrd", gencmd_pmicrd, 0, -1 },
+    { "pmicwr", gencmd_pmicwr, 0, -1 },
+    { "read_ring_osc", gencmd_read_ring_osc, 0, 1 },
+    { "version", gencmd_version, 0, 0 },
+    { "readmr", gencmd_readmr, 0, 3 },
+    { "otp_dump", gencmd_otp_dump, 0, 0 },
+    { "pmic_read_adc", gencmd_pmic_read_adc, 0, -1 },
+    { "power_monitor", gencmd_power_monitor, 0, -1 },
 };
 
 static int32_t gencmd_commands(BCM2712FirmwareState *s, GString *out,
@@ -1681,14 +1704,14 @@ static int32_t gencmd_commands(BCM2712FirmwareState *s, GString *out,
     return 0;
 }
 
-static GencmdFn *bcm2712_fw_gencmd_find(const char *name)
+static int bcm2712_fw_gencmd_find(const char *name)
 {
     for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_gencmds); i++) {
         if (!strcmp(name, bcm2712_fw_gencmds[i].name)) {
-            return bcm2712_fw_gencmds[i].fn;
+            return i;
         }
     }
-    return NULL;
+    return -1;
 }
 
 /*
@@ -1701,12 +1724,17 @@ static GencmdFn *bcm2712_fw_gencmd_find(const char *name)
 static int32_t bcm2712_fw_gencmd(BCM2712FirmwareState *s, GString *out,
                                  int argc, char **argv)
 {
-    GencmdFn *fn = argc ? bcm2712_fw_gencmd_find(argv[0]) : NULL;
+    int i = argc ? bcm2712_fw_gencmd_find(argv[0]) : -1;
 
-    if (!fn) {
+    if (i < 0) {
         return bcm2712_fw_gencmd_error(out, 1, "Command not registered");
     }
-    return fn(s, out, argc, argv);
+    if (argc - 1 < bcm2712_fw_gencmds[i].min_args ||
+        (bcm2712_fw_gencmds[i].max_args >= 0 &&
+         argc - 1 > bcm2712_fw_gencmds[i].max_args)) {
+        return bcm2712_fw_bad_args(out);
+    }
+    return bcm2712_fw_gencmds[i].fn(s, out, argc, argv);
 }
 
 static uint32_t bcm2712_fw_gencmd_tag(TagCtx *t)
