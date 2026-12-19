@@ -1273,6 +1273,63 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
     return true;
 }
 
+/*
+ * The Express capability as the RP1 has it: 256-byte payloads, any L0s
+ * and L1 latency acceptable, no extended tags; ASPM L0s and L1 with the
+ * common reference clock; completion timeout disable; no TLP prefixes
+ */
+static void rp1_pcie_cap_init(PCIDevice *pdev)
+{
+    uint8_t *exp_cap = pdev->config + pdev->exp.exp_cap;
+    uint8_t *wmask = pdev->wmask + pdev->exp.exp_cap;
+
+    pci_long_test_and_clear_mask(exp_cap + PCI_EXP_DEVCAP,
+                                 PCI_EXP_DEVCAP_PAYLOAD |
+                                 PCI_EXP_DEVCAP_EXT_TAG |
+                                 PCI_EXP_DEVCAP_L0S | PCI_EXP_DEVCAP_L1);
+    pci_long_test_and_set_mask(exp_cap + PCI_EXP_DEVCAP,
+                               1 /* 256 bytes */ | PCI_EXP_DEVCAP_L0S |
+                               PCI_EXP_DEVCAP_L1);
+    pcie_cap_deverr_init(pdev);
+    pci_word_test_and_set_mask(wmask + PCI_EXP_DEVCTL,
+                               PCI_EXP_DEVCTL_PAYLOAD |
+                               PCI_EXP_DEVCTL_READRQ |
+                               PCI_EXP_DEVCTL_RELAX_EN);
+
+    pci_long_test_and_clear_mask(exp_cap + PCI_EXP_LNKCAP,
+                                 PCI_EXP_LNKCAP_ASPMS | PCI_EXP_LNKCAP_L0SEL |
+                                 PCI_EXP_LNKCAP_L1EL);
+    pci_long_test_and_set_mask(exp_cap + PCI_EXP_LNKCAP,
+                               PCI_EXP_LNKCAP_ASPM_L0S |
+                               PCI_EXP_LNKCAP_ASPM_L1 |
+                               4 << ctz32(PCI_EXP_LNKCAP_L0SEL) |
+                               1 << ctz32(PCI_EXP_LNKCAP_L1EL) |
+                               BIT(22) /* ASPM optionality compliance */);
+    pci_word_test_and_set_mask(wmask + PCI_EXP_LNKCTL,
+                               PCI_EXP_LNKCTL_ASPMC | PCI_EXP_LNKCTL_CCC);
+    pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA, PCI_EXP_LNKSTA_SLC);
+
+    pci_word_test_and_set_mask(exp_cap + PCI_EXP_DEVSTA, PCI_EXP_DEVSTA_AUXPD);
+    /* the link's Data Link Layer Link Active is not reported at 5 GT/s */
+    pdev->cap_present &= ~QEMU_PCIE_LNKSTA_DLLLA;
+
+    pci_set_long(exp_cap + PCI_EXP_DEVCAP2, PCI_EXP_DEVCAP2_COMP_TMOUT_DIS);
+    pci_set_word(wmask + PCI_EXP_DEVCTL2, 0);
+    pci_set_long(exp_cap + PCI_EXP_LNKCAP2,
+                 PCI_EXP_LNKCAP2_SLS_2_5GB | PCI_EXP_LNKCAP2_SLS_5_0GB);
+}
+
+/* Express control registers at reset: relaxed ordering, 512-byte reads */
+static void rp1_pcie_cap_reset(PCIDevice *pdev)
+{
+    uint8_t *exp_cap = pdev->config + pdev->exp.exp_cap;
+
+    pci_set_word(exp_cap + PCI_EXP_DEVCTL,
+                 PCI_EXP_DEVCTL_RELAX_EN | PCI_EXP_DEVCTL_READRQ_512B);
+    pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKCTL,
+                                 PCI_EXP_LNKCTL_ASPMC | PCI_EXP_LNKCTL_CCC);
+}
+
 static void rp1_realize(PCIDevice *pdev, Error **errp)
 {
     RP1State *s = RP1(pdev);

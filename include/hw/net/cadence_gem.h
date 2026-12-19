@@ -61,6 +61,7 @@ struct CadenceGEMState {
     uint8_t num_type1_screeners;
     uint8_t num_type2_screeners;
     uint32_t revision;
+    uint32_t phy_id;            /* PHYID1 (high half) and PHYID2 */
     uint16_t jumbo_max_len;
     bool pcs_enabled;
 
