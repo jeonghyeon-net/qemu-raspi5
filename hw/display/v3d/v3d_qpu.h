@@ -81,6 +81,7 @@ struct V3DQPU {
     unsigned vpm_in_rows;
     uint32_t (*vpm_out)[V3D_LANES];
     unsigned vpm_out_rows;
+    unsigned vpm_out_used;      /* rows below this may have been written */
 
     /* control */
     bool ended;

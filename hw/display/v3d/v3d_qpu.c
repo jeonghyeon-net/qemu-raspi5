@@ -161,6 +161,7 @@ void v3d_qpu_init(V3DQPU *q, BCM2712V3DState *s, V3DMem *mem,
     q->iid = 0;
     q->vpm_in = q->vpm_out = NULL;
     q->vpm_in_rows = q->vpm_out_rows = 0;
+    q->vpm_out_used = 0;
     q->ended = q->fault = q->at_barrier = q->barrier_pending = false;
     q->in_final = single_seg;
     q->final_after_switch = q->prev_thrsw = false;
@@ -960,6 +961,7 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
             uint32_t row = a[l];
             if (q->vpm_out && row < q->vpm_out_rows) {
                 q->vpm_out[row][l] = b[l];
+                q->vpm_out_used = MAX(q->vpm_out_used, row + 1);
             }
         }
         break;

@@ -38,8 +38,12 @@ typedef struct V3DPoolHelper {
     int id;
 } V3DPoolHelper;
 
+/* Worker number while the thread runs work items, else -1 */
+static __thread int pool_worker = -1;
+
 static void pool_work(V3DPool *p, int worker)
 {
+    pool_worker = worker;
     for (;;) {
         int item = qatomic_fetch_inc(&p->next);
         if (item >= p->nitems) {
@@ -47,6 +51,7 @@ static void pool_work(V3DPool *p, int worker)
         }
         p->fn(p->opaque, worker, item);
     }
+    pool_worker = -1;
 }
 
 static void *pool_thread(void *opaque)
@@ -124,9 +129,11 @@ int v3d_pool_workers(V3DPool *p)
 /* Run fn(opaque, worker, item) for items 0..nitems-1; returns when done */
 void v3d_pool_run(V3DPool *p, int nitems, V3DPoolFn fn, void *opaque)
 {
-    if (!p || !p->nthreads || nitems <= 1) {
+    if (!p || !p->nthreads || nitems <= 1 || pool_worker >= 0) {
+        /* inline; a nested batch runs on the worker that started it */
+        int w = MAX(pool_worker, 0);
         for (int i = 0; i < nitems; i++) {
-            fn(opaque, 0, i);
+            fn(opaque, w, i);
         }
         return;
     }

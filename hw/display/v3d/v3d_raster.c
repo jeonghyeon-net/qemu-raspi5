@@ -80,8 +80,8 @@ struct V3DRender {
     RDraw *draws;
     unsigned ndraws;
     uint64_t fs_batches;
-    uint32_t (*vpm_in)[V3D_LANES];
-    uint32_t (*vpm_out)[V3D_LANES];
+    V3DPool *pool;              /* shades vertices in parallel, or NULL */
+    V3DMem **wmem;              /* memory view of each pool worker */
 };
 
 /* ------------------------------------------------------------------ */
@@ -174,16 +174,34 @@ static void fetch_attr(V3DMem *mem,
 }
 
 /*
- * Run the vertex (or coordinate) shader of a draw over n vertices.
- * out receives out_rows values per vertex.
+ * Vertex shading state of a thread: QPU and VPM segments.  The VPM rows
+ * that may be non-zero are tracked so that only they are cleared before
+ * the next batch.
  */
-static void shade_vertices(V3DRender *r, RDraw *rd, bool coord,
-                           const uint32_t *vidx, uint32_t n, uint32_t iid,
-                           unsigned out_rows, uint32_t *out)
+typedef struct VSScratch {
+    V3DQPU q;
+    uint32_t vpm_in[VPM_ROWS][V3D_LANES];
+    uint32_t vpm_out[VPM_ROWS][V3D_LANES];
+    unsigned in_rows, out_rows;
+} VSScratch;
+
+static __thread VSScratch *vs_scratch;
+
+/* Vertices shaded by one work item of the tile pool */
+#define VS_CHUNK        (4 * V3D_LANES)
+
+/*
+ * Run the vertex (or coordinate) shader of a draw over vertices
+ * vidx[first..end-1]; out receives out_rows values per vertex.
+ */
+static void shade_range(V3DRender *r, RDraw *rd, V3DMem *mem, bool coord,
+                        const uint32_t *vidx, uint32_t first, uint32_t end,
+                        uint32_t iid, unsigned out_rows, uint32_t *out)
 {
     const struct V3D71_GL_SHADER_STATE_RECORD *rec = &rd->rec;
     const V3DDrawState *st = &rd->d->st;
-    V3DQPU *q = g_new(V3DQPU, 1);
+    VSScratch *vs = vs_scratch;
+    V3DQPU *q;
     bool rd_iid = coord ? rec->instance_id_read_by_coordinate_shader
                         : rec->instance_id_read_by_vertex_shader;
     bool rd_biid = coord ? rec->base_instance_id_read_by_coordinate_shader
@@ -198,22 +216,26 @@ static void shade_vertices(V3DRender *r, RDraw *rd, bool coord,
         rec->coordinate_shader_start_in_final_thread_section :
         rec->vertex_shader_start_in_final_thread_section;
 
-    for (uint32_t base = 0; base < n; base += V3D_LANES) {
-        unsigned cnt = MIN(V3D_LANES, n - base);
-        unsigned row = 0;
+    if (!vs) {
+        vs = vs_scratch = g_new0(VSScratch, 1);
+    }
+    q = &vs->q;
+    for (uint32_t base = first; base < end; base += V3D_LANES) {
+        unsigned cnt = MIN(V3D_LANES, end - base);
+        unsigned rows = 0;
 
-        memset(r->vpm_in, 0, sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+        memset(vs->vpm_in, 0, sizeof(vs->vpm_in[0]) * vs->in_rows);
         for (unsigned l = 0; l < cnt; l++) {
             uint32_t vi = vidx[base + l];
             unsigned rr = 0;
             if (rd_iid) {
-                r->vpm_in[rr++][l] = iid;
+                vs->vpm_in[rr++][l] = iid;
             }
             if (rd_biid) {
-                r->vpm_in[rr++][l] = st->base_instance;
+                vs->vpm_in[rr++][l] = st->base_instance;
             }
             if (rd_vid) {
-                r->vpm_in[rr++][l] = vi;
+                vs->vpm_in[rr++][l] = vi;
             }
             for (unsigned a = 0; a < rd->nattr; a++) {
                 const struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD *ar =
@@ -233,41 +255,82 @@ static void shade_vertices(V3DRender *r, RDraw *rd, bool coord,
                 if (idx > ar->maximum_index) {
                     idx = ar->maximum_index;
                 }
-                fetch_attr(r->mem, ar, idx, v);
+                fetch_attr(mem, ar, idx, v);
                 for (unsigned c = 0; c < nv && rr < VPM_ROWS; c++) {
-                    r->vpm_in[rr++][l] = v[c & 3];
+                    vs->vpm_in[rr++][l] = v[c & 3];
                 }
             }
-            row = MAX(row, rr);
+            rows = MAX(rows, rr);
         }
+        vs->in_rows = rows;
 
-        memset(r->vpm_out, 0, sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
-        v3d_qpu_init(q, r->s, r->mem, V3D_STAGE_VS, pc, unif, single_seg);
+        memset(vs->vpm_out, 0, sizeof(vs->vpm_out[0]) * vs->out_rows);
+        v3d_qpu_init(q, r->s, mem, V3D_STAGE_VS, pc, unif, single_seg);
         q->valid = (1u << cnt) - 1;
         q->iid = iid;
-        q->vpm_in = r->vpm_in;
+        q->vpm_in = vs->vpm_in;
         q->vpm_in_rows = VPM_ROWS;
-        q->vpm_out = r->vpm_out;
+        q->vpm_out = vs->vpm_out;
         q->vpm_out_rows = VPM_ROWS;
         if (!v3d_qpu_run(q, VS_BUDGET) || !q->ended) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "v3d: %s shader at 0x%08x did not finish\n",
                           coord ? "coordinate" : "vertex", pc);
         }
+        vs->out_rows = q->vpm_out_used;
         if (r->s->debug & V3D_DBG_TMU) {
             fprintf(stderr, "v3d: %cs out lane0:", coord ? 'c' : 'v');
             for (unsigned o = 0; o < out_rows; o++) {
-                fprintf(stderr, " %08x", r->vpm_out[o][0]);
+                fprintf(stderr, " %08x", vs->vpm_out[o][0]);
             }
             fprintf(stderr, "\n");
         }
         for (unsigned l = 0; l < cnt; l++) {
             for (unsigned o = 0; o < out_rows; o++) {
-                out[(base + l) * out_rows + o] = r->vpm_out[o][l];
+                out[(base + l) * out_rows + o] = vs->vpm_out[o][l];
             }
         }
     }
-    g_free(q);
+}
+
+typedef struct VSJob {
+    V3DRender *r;
+    RDraw *rd;
+    bool coord;
+    const uint32_t *vidx;
+    uint32_t n, iid;
+    unsigned out_rows;
+    uint32_t *out;
+} VSJob;
+
+static void shade_chunk(void *opaque, int worker, int item)
+{
+    VSJob *j = opaque;
+    uint32_t first = item * VS_CHUNK;
+
+    shade_range(j->r, j->rd, j->r->wmem[worker], j->coord, j->vidx, first,
+                MIN(first + VS_CHUNK, j->n), j->iid, j->out_rows, j->out);
+}
+
+/*
+ * Run the vertex (or coordinate) shader of a draw over n vertices, spread
+ * over the tile pool when there is one.  out receives out_rows values per
+ * vertex.
+ */
+static void shade_vertices(V3DRender *r, RDraw *rd, bool coord,
+                           const uint32_t *vidx, uint32_t n, uint32_t iid,
+                           unsigned out_rows, uint32_t *out)
+{
+    VSJob j = {
+        .r = r, .rd = rd, .coord = coord, .vidx = vidx, .n = n, .iid = iid,
+        .out_rows = out_rows, .out = out,
+    };
+
+    if (!r->pool || n <= VS_CHUNK) {
+        shade_range(r, rd, r->mem, coord, vidx, 0, n, iid, out_rows, out);
+        return;
+    }
+    v3d_pool_run(r->pool, DIV_ROUND_UP(n, VS_CHUNK), shade_chunk, &j);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1653,12 +1716,16 @@ V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
     r->bin = bin;
     r->ndraws = bin->draws->len;
     r->draws = g_new0(RDraw, r->ndraws);
-    r->vpm_in = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
-    r->vpm_out = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
     for (unsigned i = 0; i < r->ndraws; i++) {
         r->draws[i].d = &g_array_index(bin->draws, V3DDraw, i);
     }
     return r;
+}
+
+void v3d_render_set_pool(V3DRender *r, V3DPool *pool, V3DMem **wmem)
+{
+    r->pool = pool;
+    r->wmem = wmem;
 }
 
 /* Sort the primitives of a draw into per-tile lists, keeping their order */
@@ -1790,8 +1857,6 @@ void v3d_render_free(V3DRender *r)
             g_array_free(rd->prims, true);
         }
     }
-    g_free(r->vpm_in);
-    g_free(r->vpm_out);
     g_free(r->draws);
     g_free(r);
 }
@@ -2001,8 +2066,6 @@ void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
         return;
     }
     rdraw_unpack(&rd);
-    r.vpm_in = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
-    r.vpm_out = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
 
     uint32_t *slot = g_new(uint32_t, d->count);
     uint32_t *uniq = g_new(uint32_t, d->count);
@@ -2019,8 +2082,6 @@ void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
     g_free(out);
     g_free(uniq);
     g_free(slot);
-    g_free(r.vpm_in);
-    g_free(r.vpm_out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2407,8 +2468,6 @@ static void gs_bin_outputs(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
         return;
     }
     rdraw_unpack(&rd);
-    r.vpm_in = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
-    r.vpm_out = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
 
     uint32_t *slot = g_new(uint32_t, d->count);
     uint32_t *uniq = g_new(uint32_t, d->count);
@@ -2431,8 +2490,6 @@ static void gs_bin_outputs(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
     g_free(cs);
     g_free(uniq);
     g_free(slot);
-    g_free(r.vpm_in);
-    g_free(r.vpm_out);
 }
 
 static void gs_count_fn(void *opaque, GSOut *o)

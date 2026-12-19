@@ -210,6 +210,8 @@ void v3d_tlb_color_write(V3DTile *t, const V3DFrame *f,
 typedef struct V3DRender V3DRender;
 V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
                           V3DTile *tile, V3DBinList *bin);
+/* Shade vertices on pool (worker w accessing memory through wmem[w]) */
+void v3d_render_set_pool(V3DRender *r, V3DPool *pool, V3DMem **wmem);
 void v3d_render_prepare(V3DRender *r);
 void v3d_render_tile(V3DRender *shared, V3DTile *tile, V3DMem *mem,
                      int tx, int ty, unsigned layer);

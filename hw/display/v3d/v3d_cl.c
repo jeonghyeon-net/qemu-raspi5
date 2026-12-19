@@ -710,6 +710,7 @@ typedef struct RenderCtx {
     GHashTable *pending_set;
     /* per pool worker: tile buffer and memory view */
     struct RenderWorker *workers;
+    V3DMem **wmem;              /* memory view of each worker */
     V3DTile *snap;              /* the tile buffer when the batch started */
     bool snap_valid;            /* tiles of this batch start from snap */
     int last_worker;            /* rendered the last tile of the batch */
@@ -720,6 +721,29 @@ typedef struct RenderWorker {
     V3DMem mem;
     bool mem_init;
 } RenderWorker;
+
+/* The render state of the current bin list, created on first use */
+static V3DRender *render_get(RenderCtx *c)
+{
+    if (!c->render) {
+        int n = v3d_pool_workers(c->s->tile_pool);
+
+        c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile, c->bin);
+        if (!c->wmem) {
+            c->wmem = g_new(V3DMem *, n);
+            for (int i = 0; i < n; i++) {
+                RenderWorker *rw = &c->workers[i];
+                if (i && !rw->mem_init) {
+                    v3d_mem_init(&rw->mem, c->s, c->job);
+                    rw->mem_init = true;
+                }
+                c->wmem[i] = i ? &rw->mem : c->mem;
+            }
+        }
+        v3d_render_set_pool(c->render, c->s->tile_pool, c->wmem);
+    }
+    return c->render;
+}
 
 static void render_finish_cfg(RenderCtx *c)
 {
@@ -842,11 +866,7 @@ static bool tile_packet(RenderCtx *c, const uint8_t *p)
     case OP_BRANCH_TO_IMPLICIT_TILE_LIST:
         render_finish_cfg(c);
         if (c->bin && c->layer >= 0 && c->bin->draws->len) {
-            if (!c->render) {
-                c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile,
-                                           c->bin);
-            }
-            v3d_render_tile(c->render, c->tile, c->mem, c->tx, c->ty,
+            v3d_render_tile(render_get(c), c->tile, c->mem, c->tx, c->ty,
                             c->layer);
         }
         return true;
@@ -934,10 +954,7 @@ static void flush_tiles(RenderCtx *c)
     }
     render_finish_cfg(c);
     if (c->bin && c->layer >= 0 && c->bin->draws->len) {
-        if (!c->render) {
-            c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile, c->bin);
-        }
-        v3d_render_prepare(c->render);
+        v3d_render_prepare(render_get(c));
     }
     c->snap_valid = c->pending->len > 1 &&
                     v3d_pool_workers(c->s->tile_pool) > 1;
@@ -1107,6 +1124,7 @@ out:
         g_free(c->workers[i].tile);
     }
     g_free(c->workers);
+    g_free(c->wmem);
     g_free(c->snap);
     g_array_free(c->pending, true);
     g_hash_table_destroy(c->pending_set);
