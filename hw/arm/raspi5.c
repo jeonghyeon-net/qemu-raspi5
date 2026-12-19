@@ -62,6 +62,8 @@ struct Raspi5bMachineState {
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *bt_audiodev;          /* what the virtual BT speaker plays to */
     char *bt_wav;               /* ...and the WAV file it writes */
+    char *bt_bond_file;         /* where the virtual BT devices keep bonds */
+    char *bt_io_cap;            /* ...and what they can show/input */
     char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
     char *cam_image;            /* PPM scene for the camera(s) */
     char *dsi_panel[2];         /* what is on the DISP0/DISP1 connectors */
@@ -440,6 +442,14 @@ static void raspi5_init(MachineState *machine)
                                     s->bt_audiodev ?: machine->audiodev,
                                     &error_fatal);
         }
+        if (s->bt_io_cap) {
+            object_property_set_str(OBJECT(bt), "io-cap", s->bt_io_cap,
+                                    &error_fatal);
+        }
+        if (s->bt_bond_file) {
+            object_property_set_str(OBJECT(bt), "bond-file",
+                                    s->bt_bond_file, &error_fatal);
+        }
         if (s->bt_wav) {
             object_property_set_str(OBJECT(bt), "a2dp-wav", s->bt_wav,
                                     &error_fatal);
@@ -601,6 +611,32 @@ static void raspi5_set_bt_audiodev(Object *obj, const char *v, Error **errp)
 
     g_free(s->bt_audiodev);
     s->bt_audiodev = g_strdup(v);
+}
+
+static char *raspi5_get_bt_io_cap(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->bt_io_cap);
+}
+
+static void raspi5_set_bt_io_cap(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->bt_io_cap);
+    s->bt_io_cap = g_strdup(v);
+}
+
+static char *raspi5_get_bt_bond_file(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->bt_bond_file);
+}
+
+static void raspi5_set_bt_bond_file(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->bt_bond_file);
+    s->bt_bond_file = g_strdup(v);
 }
 
 static char *raspi5_get_bt_wav(Object *obj, Error **errp)
@@ -810,6 +846,17 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "bt-audiodev",
         "Audiodev the virtual Bluetooth speaker (A2DP sink) plays to "
         "(default: the machine's audiodev)");
+    object_class_property_add_str(oc, "bt-io-cap", raspi5_get_bt_io_cap,
+                                  raspi5_set_bt_io_cap);
+    object_class_property_set_description(oc, "bt-io-cap",
+        "IO capability of the virtual Bluetooth devices for pairing (none, "
+        "display, display-yesno, keyboard, keyboard-display; or "
+        "keyboard=CAP,beacon=CAP,speaker=CAP,mouse=CAP)");
+    object_class_property_add_str(oc, "bt-bond-file", raspi5_get_bt_bond_file,
+                                  raspi5_set_bt_bond_file);
+    object_class_property_set_description(oc, "bt-bond-file",
+        "File the virtual Bluetooth devices keep their bonds (keys) in, "
+        "so that they survive QEMU restarts like the guest's");
     object_class_property_add_str(oc, "bt-wav", raspi5_get_bt_wav,
                                   raspi5_set_bt_wav);
     object_class_property_set_description(oc, "bt-wav",

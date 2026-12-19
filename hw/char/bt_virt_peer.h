@@ -27,6 +27,23 @@ typedef enum BTVirtPeerKind {
     BT_PEER_LE_HID,             /* LE: HID over GATT mouse + keyboard */
 } BTVirtPeerKind;
 
+/* IO capabilities (the SMP / Secure Simple Pairing values) */
+typedef enum BTIOCap {
+    BT_IOCAP_DISPLAY_ONLY,
+    BT_IOCAP_DISPLAY_YESNO,
+    BT_IOCAP_KEYBOARD_ONLY,
+    BT_IOCAP_NONE,
+    BT_IOCAP_KEYBOARD_DISPLAY,
+} BTIOCap;
+
+/* What the device's "user" is asked during pairing */
+typedef enum BTPairUI {
+    BT_PAIR_UI_NONE,
+    BT_PAIR_UI_CONFIRM,         /* numeric comparison: confirm passkey */
+    BT_PAIR_UI_ENTRY,           /* type the passkey the host shows */
+    BT_PAIR_UI_DISPLAY,         /* show passkey for the host to enter */
+} BTPairUI;
+
 typedef struct BTVirtPeerOps {
     /* Send one complete L2CAP frame on channel @cid to the host */
     void (*send)(void *opaque, uint16_t cid, const uint8_t *data, size_t len);
@@ -38,6 +55,10 @@ typedef struct BTVirtPeerOps {
      * success bt_virt_peer_connected() follows with @initiator set.
      */
     bool (*page_host)(void *opaque);
+    /* BR/EDR pairing: the device's user answered (see bt_virt_peer_pair_ui) */
+    void (*pair_reply)(void *opaque, bool ok, uint32_t passkey);
+    /* The bonds changed (to be saved) */
+    void (*bonds_changed)(void *opaque);
 } BTVirtPeerOps;
 
 BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
@@ -55,12 +76,35 @@ void bt_virt_peer_recv(BTVirtPeer *p, uint16_t cid,
                        const uint8_t *data, size_t len);
 
 /*
- * BR/EDR link key the device stores for @host_addr after Secure Simple
- * Pairing.  It is derived from both addresses so a bond survives QEMU
- * restarts as long as the guest keeps its key.
+ * Bonds.  Without persistence the keys a device hands out are derived
+ * from both addresses, so a bond survives QEMU restarts as long as the
+ * guest keeps its key.  With persistence (a bond file) keys are random,
+ * kept in bt_virt_peer_bonds_save() lines and unknown keys are refused,
+ * as on a real device.
  */
-void bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
+void bt_virt_peer_set_persistent(BTVirtPeer *p, bool persistent);
+/* One "ADDR key=value..." line per bond */
+void bt_virt_peer_bonds_save(BTVirtPeer *p, GString *out);
+bool bt_virt_peer_bond_load(BTVirtPeer *p, const char *line);
+void bt_virt_peer_bonds_clear(BTVirtPeer *p);
+
+/* BR/EDR: the link key for @host_addr; false if there is no bond */
+bool bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
                            uint8_t key[16]);
+/* BR/EDR: Secure Simple Pairing with @host_addr succeeded: a new key */
+void bt_virt_peer_new_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
+                               uint8_t key_type, uint8_t key[16]);
+
+/*
+ * Pairing user interface.  The controller (BR/EDR) or the SMP responder
+ * (LE) sets what the device shows; bt_virt_peer_pair_answer() is the user
+ * confirming (@ok) or entering @passkey.
+ */
+void bt_virt_peer_set_io_cap(BTVirtPeer *p, BTIOCap cap);
+BTIOCap bt_virt_peer_io_cap(BTVirtPeer *p);
+void bt_virt_peer_pair_show(BTVirtPeer *p, BTPairUI ui, uint32_t passkey);
+BTPairUI bt_virt_peer_pair_ui(BTVirtPeer *p, uint32_t *passkey);
+void bt_virt_peer_pair_answer(BTVirtPeer *p, bool ok, uint32_t passkey);
 
 /*
  * LE: the host started encryption with this key.  Returns false if the
@@ -68,11 +112,9 @@ void bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
  * Missing).  bt_virt_peer_le_encrypted() is called once the controller
  * has reported the encryption change to the host.
  *
- * Legacy pairing keys are derived from the addresses.  Secure Connections
- * keys come from an ECDH exchange, so the device has to remember them; as
- * QEMU itself may have been restarted since the pairing (the launcher does
- * that on a guest reboot), a device that has no key for the host adopts
- * the one the host presents, like a device with its bonds in flash would.
+ * Without persistence, as QEMU itself may have been restarted since the
+ * pairing (the launcher does that on a guest reboot), a device that has no
+ * Secure Connections key for the host adopts the one the host presents.
  */
 bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
                                uint16_t ediv, const uint8_t ltk[16]);

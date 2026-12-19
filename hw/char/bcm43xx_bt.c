@@ -19,10 +19,10 @@
  *   - ACL links to those virtual peers (see bt_virt_peer.c for their host
  *     stacks): Create Connection / LE Create Connection (also through the
  *     filter accept list), remote features/version, Secure Simple Pairing
- *     (the peers are NoInputNoOutput, so the host auto-accepts Just Works),
- *     link keys, authentication and encryption, LE encryption with the key
- *     the host got through SMP, ACL fragmentation/reassembly and host flow
- *     control.
+ *     (Just Works, numeric comparison or passkey entry, depending on the
+ *     peers' IO capability), link keys, authentication and encryption, LE
+ *     encryption with the key the host got through SMP, ACL
+ *     fragmentation/reassembly and host flow control.
  *
  * The air interface is not modelled: there is no real link-layer
  * encryption, the controller simply checks keys against what the virtual
@@ -41,6 +41,18 @@
  *   le-mouse       "dx dy [buttons [wheel]]": move/click the LE mouse
  *   le-type        text typed on the LE mouse's keyboard part
  *   le-hid-connected  whether the LE HID device reports are subscribed
+ *   io-cap         IO capability of the devices for pairing (default none:
+ *                  Just Works), e.g. "display-yesno" or "keyboard=keyboard"
+ *   pair-state     what a pairing device asks its user, e.g.
+ *                  "mouse: confirm passkey 123456"
+ *   pair-passkey   the passkey a pairing device shows
+ *   pair-confirm   the device's user answers "yes" or "no"
+ *   pair-passkey-entry  ...or types the passkey the host shows
+ *   bond-file      file the devices keep their bonds in: then keys are
+ *                  random and a key a device does not know is refused, as
+ *                  on real devices (remove the device in the guest and pair
+ *                  again); without it keys are derived from the addresses
+ *   bonds          the bonds; "clear" forgets them all
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -55,6 +67,7 @@
 #include "qemu/guest-random.h"
 #include "qemu/cutils.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
 #include "qemu/bswap.h"
 #include "crypto/aes.h"
 #include "chardev/char.h"
@@ -97,7 +110,9 @@
 #define EVT_IO_CAPA_REQUEST         0x31
 #define EVT_IO_CAPA_REPLY           0x32
 #define EVT_USER_CONFIRM_REQ        0x33
+#define EVT_USER_PASSKEY_REQ        0x34
 #define EVT_SIMPLE_PAIR_COMPLETE    0x36
+#define EVT_USER_PASSKEY_NOTIFY     0x3b
 #define EVT_LE_META                 0x3e
 #define EVT_VENDOR                  0xff
 
@@ -176,6 +191,13 @@ typedef struct BTConn {
     bool auth_pending;
     bool paging;                /* the peer paged the host */
     bool peer_auth;             /* ...and is authenticating the link */
+    /* Secure Simple Pairing in progress */
+    bool ssp_passkey_entry;     /* passkey entry, else numeric comparison */
+    bool host_answered;
+    bool peer_answered;
+    uint32_t host_passkey;
+    uint32_t peer_passkey;
+    uint8_t ssp_key_type;
     QEMUTimer *page_timer;
     GByteArray *rx;             /* L2CAP frame reassembly */
 } BTConn;
@@ -204,6 +226,7 @@ struct BCM43xxBTChardev {
     uint8_t random_addr[6];
     bool le_create_pending;
     uint8_t le_accept_list;     /* bitmap of LE peers in the list */
+    char *bond_file;
     BTVirtPeer *peers[BT_NUM_PEERS];
     BTConn conns[BT_NUM_PEERS];
 };
@@ -565,10 +588,54 @@ static void bt_conn_up(BCM43xxBTChardev *s, BTConn *c,
                        const uint8_t *host_addr, uint8_t host_addr_type,
                        bool peer_initiated);
 
+static void bt_ssp_done(BCM43xxBTChardev *s, BTConn *c, uint8_t status);
+static void bt_ssp_check(BCM43xxBTChardev *s, BTConn *c);
+
+/* The device's user answered during Secure Simple Pairing */
+static void bt_peer_pair_reply(void *opaque, bool ok, uint32_t passkey)
+{
+    BTConn *c = opaque;
+
+    if (!c->up || !c->auth_pending) {
+        return;
+    }
+    if (!ok) {
+        bt_ssp_done(c->s, c, HCI_ERR_AUTH_FAILURE);
+        return;
+    }
+    c->peer_answered = true;
+    c->peer_passkey = passkey;
+    bt_ssp_check(c->s, c);
+}
+
+static void bt_bonds_save(BCM43xxBTChardev *s)
+{
+    g_autoptr(GString) out = g_string_new("");
+    g_autoptr(GError) err = NULL;
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        bt_virt_peer_bonds_save(s->peers[i], out);
+    }
+    if (s->bond_file &&
+        !g_file_set_contents(s->bond_file, out->str, out->len, &err)) {
+        warn_report("bcm43xx-bt: cannot save bonds: %s", err->message);
+    }
+}
+
+static void bt_peer_bonds_changed(void *opaque)
+{
+    BTConn *c = opaque;
+
+    bt_bonds_save(c->s);
+}
+
 static const BTVirtPeerOps bt_peer_ops = {
     .send = bt_peer_send,
     .disconnect = bt_peer_disconnect,
     .page_host = bt_peer_page_host,
+    .pair_reply = bt_peer_pair_reply,
+    .bonds_changed = bt_peer_bonds_changed,
 };
 
 static void bt_conn_up(BCM43xxBTChardev *s, BTConn *c,
@@ -651,14 +718,87 @@ static void bt_ssp_done(BCM43xxBTChardev *s, BTConn *c, uint8_t status)
     ev[0] = status;
     memcpy(&ev[1], bt_peers[c->idx].addr, 6);
     bt_send_event(s, EVT_SIMPLE_PAIR_COMPLETE, ev, 7);
+    bt_virt_peer_pair_show(s->peers[c->idx], BT_PAIR_UI_NONE, 0);
     if (!status) {
         memcpy(ev, bt_peers[c->idx].addr, 6);
-        bt_virt_peer_link_key(s->peers[c->idx], s->bdaddr, &ev[6]);
-        ev[22] = 0x04;          /* unauthenticated combination key P-192 */
+        bt_virt_peer_new_link_key(s->peers[c->idx], s->bdaddr,
+                                  c->ssp_key_type, &ev[6]);
+        ev[22] = c->ssp_key_type;
         bt_send_event(s, EVT_LINK_KEY_NOTIFY, ev, 23);
     }
     c->auth_pending = false;
     bt_conn_event(s, EVT_AUTH_COMPLETE, c, status, NULL, 0);
+}
+
+/* Both users have answered: done */
+static void bt_ssp_check(BCM43xxBTChardev *s, BTConn *c)
+{
+    if (c->host_answered && c->peer_answered) {
+        bt_ssp_done(s, c, !c->ssp_passkey_entry ||
+                    c->host_passkey == c->peer_passkey ? 0 :
+                    HCI_ERR_AUTH_FAILURE);
+    }
+}
+
+/*
+ * The host's IO Capability Request Reply: answer with the device's and
+ * pick the association model (Core Vol 3 Part C 5.2.2.6)
+ */
+static void bt_ssp_start(BCM43xxBTChardev *s, BTConn *c, uint8_t hcap,
+                         uint8_t hauth)
+{
+    BTVirtPeer *vp = s->peers[c->idx];
+    uint8_t pcap = bt_virt_peer_io_cap(vp);
+    uint32_t passkey = g_random_int_range(0, 1000000);
+    uint8_t capa[3], ev[4];
+
+    if (pcap == BT_IOCAP_KEYBOARD_DISPLAY) {
+        pcap = BT_IOCAP_DISPLAY_YESNO;  /* no such thing in BR/EDR */
+    }
+    capa[0] = pcap;
+    capa[1] = 0x00;                     /* no OOB data */
+    capa[2] = 0x04 | (pcap != BT_IOCAP_NONE);   /* general bonding, MITM */
+    bt_conn_bdaddr_event(s, c, EVT_IO_CAPA_REPLY, capa, 3);
+
+    c->host_answered = c->peer_answered = false;
+    c->host_passkey = c->peer_passkey = 0;
+    c->ssp_passkey_entry = false;
+    c->ssp_key_type = 0x04;             /* unauthenticated P-192 */
+    stl_le_p(ev, passkey);
+    if (!((hauth | capa[2]) & 1) || hcap >= BT_IOCAP_NONE ||
+        pcap == BT_IOCAP_NONE) {
+        c->peer_answered = true;        /* Just Works */
+        bt_conn_bdaddr_event(s, c, EVT_USER_CONFIRM_REQ, ev, 4);
+    } else if (hcap == BT_IOCAP_KEYBOARD_ONLY ||
+               pcap == BT_IOCAP_KEYBOARD_ONLY) {
+        c->ssp_passkey_entry = true;
+        c->ssp_key_type = 0x05;         /* authenticated P-192 */
+        if (pcap == BT_IOCAP_KEYBOARD_ONLY) {
+            bt_virt_peer_pair_show(vp, BT_PAIR_UI_ENTRY, 0);
+        } else {
+            bt_virt_peer_pair_show(vp, BT_PAIR_UI_DISPLAY, passkey);
+            c->peer_answered = true;
+            c->peer_passkey = passkey;
+        }
+        if (hcap == BT_IOCAP_KEYBOARD_ONLY) {
+            bt_send_event(s, EVT_USER_PASSKEY_REQ, bt_peers[c->idx].addr, 6);
+        } else {
+            bt_conn_bdaddr_event(s, c, EVT_USER_PASSKEY_NOTIFY, ev, 4);
+            c->host_answered = true;
+            c->host_passkey = passkey;
+        }
+    } else {                            /* numeric comparison */
+        if (pcap == BT_IOCAP_DISPLAY_YESNO) {
+            bt_virt_peer_pair_show(vp, BT_PAIR_UI_CONFIRM, passkey);
+            if (hcap == BT_IOCAP_DISPLAY_YESNO) {
+                c->ssp_key_type = 0x05;
+            }
+        } else {
+            bt_virt_peer_pair_show(vp, BT_PAIR_UI_DISPLAY, passkey);
+            c->peer_answered = true;
+        }
+        bt_conn_bdaddr_event(s, c, EVT_USER_CONFIRM_REQ, ev, 4);
+    }
 }
 
 static void bt_le_conn_complete(BCM43xxBTChardev *s, int idx,
@@ -796,11 +936,12 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
         if (c->peer_auth) {
             /* our side's authentication: the host only answers */
             uint8_t key[16];
+            bool known;
 
-            bt_virt_peer_link_key(s->peers[c->idx], s->bdaddr, key);
+            known = bt_virt_peer_link_key(s->peers[c->idx], s->bdaddr, key);
             c->auth_pending = false;
             c->peer_auth = false;
-            if (op != 0x040b || memcmp(key, p + 6, 16)) {
+            if (op != 0x040b || !known || memcmp(key, p + 6, 16)) {
                 bt_conn_down(s, c, op == 0x040b ? HCI_ERR_AUTH_FAILURE :
                              HCI_ERR_KEY_MISSING, true);
                 return true;
@@ -811,24 +952,21 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
             bt_virt_peer_link_ready(s->peers[c->idx]);
         } else if (op == 0x040b) {
             uint8_t key[16];
+            bool known;
 
-            bt_virt_peer_link_key(s->peers[c->idx], s->bdaddr, key);
+            known = bt_virt_peer_link_key(s->peers[c->idx], s->bdaddr, key);
             c->auth_pending = false;
             bt_conn_event(s, EVT_AUTH_COMPLETE, c,
-                          memcmp(key, p + 6, 16) ? HCI_ERR_KEY_MISSING : 0,
-                          NULL, 0);
+                          !known || memcmp(key, p + 6, 16) ?
+                          HCI_ERR_KEY_MISSING : 0, NULL, 0);
         } else if (op == 0x040c) {
             bt_send_event(s, EVT_IO_CAPA_REQUEST, bt_peers[c->idx].addr, 6);
-        } else if (op == 0x042b) {
-            /* the device: NoInputNoOutput, no OOB, general bonding */
-            static const uint8_t capa[3] = { 0x03, 0x00, 0x04 };
-            uint8_t pk[4];
-
-            bt_conn_bdaddr_event(s, c, EVT_IO_CAPA_REPLY, capa, 3);
-            stl_le_p(pk, g_random_int_range(0, 1000000));
-            bt_conn_bdaddr_event(s, c, EVT_USER_CONFIRM_REQ, pk, 4);
-        } else if (op == 0x042c) {
-            bt_ssp_done(s, c, 0);
+        } else if (op == 0x042b && plen >= 9) {
+            bt_ssp_start(s, c, p[6], p[8]);
+        } else if (op == 0x042c || (op == 0x042e && plen >= 10)) {
+            c->host_answered = true;
+            c->host_passkey = op == 0x042e ? ldl_le_p(p + 6) : 0;
+            bt_ssp_check(s, c);
         } else {
             bt_ssp_done(s, c, HCI_ERR_AUTH_FAILURE);
         }
@@ -1681,6 +1819,234 @@ static bool bt_prop_get_le_hid_connected(Object *obj, Error **errp)
     return bt_virt_peer_hid_connected(s->peers[PEER_HOG]);
 }
 
+/* Names for the io-cap property */
+static const char *const bt_peer_names[BT_NUM_PEERS] = {
+    [PEER_KBD] = "keyboard", [PEER_LE] = "beacon",
+    [PEER_SPK] = "speaker", [PEER_HOG] = "mouse",
+};
+
+static const char *const bt_iocap_names[] = {
+    [BT_IOCAP_DISPLAY_ONLY] = "display",
+    [BT_IOCAP_DISPLAY_YESNO] = "display-yesno",
+    [BT_IOCAP_KEYBOARD_ONLY] = "keyboard",
+    [BT_IOCAP_NONE] = "none",
+    [BT_IOCAP_KEYBOARD_DISPLAY] = "keyboard-display",
+};
+
+static char *bt_prop_get_io_cap(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    GString *out = g_string_new("");
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        g_string_append_printf(out, "%s%s=%s", i ? "," : "", bt_peer_names[i],
+                    bt_iocap_names[bt_virt_peer_io_cap(s->peers[i])]);
+    }
+    return g_string_free(out, false);
+}
+
+/* "CAP" for all devices or "DEVICE=CAP,..." */
+static void bt_prop_set_io_cap(Object *obj, const char *str, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    g_auto(GStrv) items = g_strsplit(str, ",", -1);
+    int caps[BT_NUM_PEERS], i, j, k;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        caps[i] = bt_virt_peer_io_cap(s->peers[i]);
+    }
+    for (i = 0; items[i]; i++) {
+        char *cap = strchr(items[i], '=');
+        int peer = -1;
+
+        if (cap) {
+            *cap++ = 0;
+            for (j = 0; j < BT_NUM_PEERS; j++) {
+                if (!strcmp(items[i], bt_peer_names[j])) {
+                    peer = j;
+                }
+            }
+            if (peer < 0) {
+                error_setg(errp, "io-cap: unknown device '%s'", items[i]);
+                return;
+            }
+        } else {
+            cap = items[i];
+        }
+        for (k = 0; k < ARRAY_SIZE(bt_iocap_names); k++) {
+            if (!strcmp(cap, bt_iocap_names[k])) {
+                break;
+            }
+        }
+        if (k == ARRAY_SIZE(bt_iocap_names)) {
+            error_setg(errp, "io-cap: '%s' is not none, display, "
+                       "display-yesno, keyboard or keyboard-display", cap);
+            return;
+        }
+        for (j = 0; j < BT_NUM_PEERS; j++) {
+            if (peer < 0 || peer == j) {
+                caps[j] = k;
+            }
+        }
+    }
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        bt_virt_peer_set_io_cap(s->peers[i], caps[i]);
+    }
+}
+
+/* The device whose user is asked something during pairing, or -1 */
+static int bt_pair_peer(BCM43xxBTChardev *s, uint32_t *passkey)
+{
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        if (bt_virt_peer_pair_ui(s->peers[i], passkey) != BT_PAIR_UI_NONE) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static char *bt_prop_get_pair_state(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    static const char *const what[] = {
+        [BT_PAIR_UI_CONFIRM] = "confirm passkey",
+        [BT_PAIR_UI_ENTRY] = "enter passkey",
+        [BT_PAIR_UI_DISPLAY] = "display passkey",
+    };
+    uint32_t passkey;
+    int i = bt_pair_peer(s, &passkey);
+    BTPairUI ui;
+
+    if (i < 0) {
+        return g_strdup("idle");
+    }
+    ui = bt_virt_peer_pair_ui(s->peers[i], &passkey);
+    if (ui == BT_PAIR_UI_ENTRY) {
+        return g_strdup_printf("%s: %s", bt_peer_names[i], what[ui]);
+    }
+    return g_strdup_printf("%s: %s %06u", bt_peer_names[i], what[ui], passkey);
+}
+
+static char *bt_prop_get_pair_passkey(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    uint32_t passkey;
+    int i = bt_pair_peer(s, &passkey);
+
+    if (i < 0 ||
+        bt_virt_peer_pair_ui(s->peers[i], &passkey) == BT_PAIR_UI_ENTRY) {
+        return g_strdup("");
+    }
+    return g_strdup_printf("%06u", passkey);
+}
+
+static void bt_prop_set_pair_confirm(Object *obj, const char *str,
+                                     Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    bool yes = !strcmp(str, "yes");
+    uint32_t passkey;
+    int i = bt_pair_peer(s, &passkey);
+
+    if (!yes && strcmp(str, "no")) {
+        error_setg(errp, "pair-confirm: expected yes or no");
+    } else if (i < 0) {
+        error_setg(errp, "pair-confirm: no pairing is waiting for the user");
+    } else if (yes && bt_virt_peer_pair_ui(s->peers[i], &passkey) !=
+               BT_PAIR_UI_CONFIRM) {
+        error_setg(errp, "pair-confirm: %s is not asking for a confirmation",
+                   bt_peer_names[i]);
+    } else {
+        bt_virt_peer_pair_answer(s->peers[i], yes, 0);
+    }
+}
+
+static void bt_prop_set_pair_entry(Object *obj, const char *str, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    uint32_t passkey;
+    int i = bt_pair_peer(s, &passkey);
+    unsigned v;
+
+    if (qemu_strtoui(str, NULL, 10, &v) || v > 999999) {
+        error_setg(errp, "pair-passkey-entry: expected 0..999999");
+    } else if (i < 0 || bt_virt_peer_pair_ui(s->peers[i], &passkey) !=
+               BT_PAIR_UI_ENTRY) {
+        error_setg(errp, "pair-passkey-entry: no device asks for a passkey");
+    } else {
+        bt_virt_peer_pair_answer(s->peers[i], true, v);
+    }
+}
+
+static char *bt_prop_get_bond_file(Object *obj, Error **errp)
+{
+    return g_strdup(CHARDEV_BCM43XX_BT(obj)->bond_file);
+}
+
+/* Load the bonds from @path (if it exists) and save them there */
+static void bt_prop_set_bond_file(Object *obj, const char *path, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    g_autofree char *text = NULL;
+    g_auto(GStrv) lines = NULL;
+    int i, j;
+
+    g_free(s->bond_file);
+    s->bond_file = *path ? g_strdup(path) : NULL;
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        bt_virt_peer_set_persistent(s->peers[i], s->bond_file != NULL);
+        bt_virt_peer_bonds_clear(s->peers[i]);
+    }
+    if (!s->bond_file || !g_file_get_contents(path, &text, NULL, NULL)) {
+        return;
+    }
+    lines = g_strsplit(text, "\n", -1);
+    for (i = 0; lines[i]; i++) {
+        if (!*g_strstrip(lines[i]) || lines[i][0] == '#') {
+            continue;
+        }
+        for (j = 0; j < BT_NUM_PEERS; j++) {
+            if (bt_virt_peer_bond_load(s->peers[j], lines[i])) {
+                break;
+            }
+        }
+        if (j == BT_NUM_PEERS) {
+            warn_report("%s:%d: not a bond of a virtual Bluetooth device",
+                        path, i + 1);
+        }
+    }
+}
+
+static char *bt_prop_get_bonds(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    GString *out = g_string_new("");
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        bt_virt_peer_bonds_save(s->peers[i], out);
+    }
+    return g_string_free(out, false);
+}
+
+static void bt_prop_set_bonds(Object *obj, const char *str, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    int i;
+
+    if (strcmp(str, "clear")) {
+        error_setg(errp, "bonds: only \"clear\" can be written");
+        return;
+    }
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        bt_virt_peer_bonds_clear(s->peers[i]);
+    }
+    bt_bonds_save(s);
+}
+
 static void bt_chr_init(Object *obj)
 {
     BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
@@ -1706,6 +2072,7 @@ static void bt_chr_finalize(Object *obj)
     timer_free(s->inquiry_timer);
     timer_free(s->le_scan_timer);
     qemu_bh_delete(s->flush_bh);
+    g_free(s->bond_file);
     g_byte_array_free(s->in, true);
     g_byte_array_free(s->out, true);
 }
@@ -1762,6 +2129,36 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
         "Type this text on the virtual LE mouse's keyboard (like hid-type)");
     object_class_property_add_bool(oc, "le-hid-connected",
                                    bt_prop_get_le_hid_connected, NULL);
+    object_class_property_add_str(oc, "io-cap", bt_prop_get_io_cap,
+                                  bt_prop_set_io_cap);
+    object_class_property_set_description(oc, "io-cap",
+        "IO capability of the virtual devices for pairing: none, display, "
+        "display-yesno, keyboard or keyboard-display, for all devices or "
+        "as keyboard=CAP,beacon=CAP,speaker=CAP,mouse=CAP");
+    object_class_property_add_str(oc, "pair-state", bt_prop_get_pair_state,
+                                  NULL);
+    object_class_property_add_str(oc, "pair-passkey",
+                                  bt_prop_get_pair_passkey, NULL);
+    object_class_property_set_description(oc, "pair-passkey",
+        "The passkey a pairing device shows (empty if none)");
+    object_class_property_add_str(oc, "pair-confirm", bt_prop_get_hid_type,
+                                  bt_prop_set_pair_confirm);
+    object_class_property_set_description(oc, "pair-confirm",
+        "Answer the pairing device's passkey confirmation: yes or no");
+    object_class_property_add_str(oc, "pair-passkey-entry",
+                                  bt_prop_get_hid_type,
+                                  bt_prop_set_pair_entry);
+    object_class_property_set_description(oc, "pair-passkey-entry",
+        "Type the passkey the host shows on the pairing device");
+    object_class_property_add_str(oc, "bond-file", bt_prop_get_bond_file,
+                                  bt_prop_set_bond_file);
+    object_class_property_set_description(oc, "bond-file",
+        "File the virtual devices keep their bonds in (then keys are random "
+        "and unknown keys are refused)");
+    object_class_property_add_str(oc, "bonds", bt_prop_get_bonds,
+                                  bt_prop_set_bonds);
+    object_class_property_set_description(oc, "bonds",
+        "The virtual devices' bonds; write \"clear\" to forget them all");
 }
 
 static const TypeInfo bcm43xx_bt_type_info = {

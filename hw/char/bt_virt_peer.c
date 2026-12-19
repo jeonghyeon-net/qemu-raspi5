@@ -89,6 +89,18 @@ typedef struct L2CAPChan {
 #define GATT_MAX_ATTRS          48
 #define GATT_MAX_VAL            128
 
+/* What the device remembers about a host it is bonded with */
+typedef struct PeerBond {
+    uint8_t host[6];            /* the host's (identity) address */
+    bool le;
+    uint8_t key[16];            /* BR/EDR link key or LE LTK */
+    uint8_t key_type;           /* HCI link key type; LE: 1 MITM, 2 SC */
+    uint16_t ediv;              /* LE legacy pairing: EDIV/Rand of the LTK */
+    uint8_t rand[8];
+    bool has_irk;
+    uint8_t irk[16];            /* the host's IRK */
+} PeerBond;
+
 typedef struct GattAttr {
     uint16_t handle;
     uint16_t type;
@@ -180,12 +192,28 @@ struct BTVirtPeer {
     uint8_t nb[16];
     uint8_t sc_ltk[16];
     bool sc_ltk_valid;          /* the pairing produced sc_ltk */
-    /* bonds: Secure Connections LTKs by host address */
-    struct {
-        uint8_t host[6];
-        uint8_t ltk[16];
-    } bonds[8];
+    /* pairing method and the user's part in it */
+    uint8_t method;
+    bool auth;                  /* MITM protection */
+    uint32_t passkey;
+    bool passkey_known;
+    bool user_ok;               /* numeric comparison confirmed */
+    uint8_t tk[16];             /* legacy pairing */
+    bool mconfirm_pending;      /* waiting for the passkey */
+    int pk_round;               /* SC passkey entry: bit 0..19 */
+    uint8_t cai[16];
+    bool cai_pending;
+    uint8_t ea[16];
+    bool dhkey_pending;         /* waiting for the user's confirmation */
+    uint8_t host_irk[16];
+
+    BTIOCap io_cap;
+    BTPairUI ui;
+    uint32_t ui_passkey;
+
+    PeerBond bonds[8];
     int nbonds;
+    bool persistent;            /* bonds are saved: random keys */
 };
 
 /* ------------------------------------------------------------------ */
@@ -282,21 +310,293 @@ static void peer_derive_key(BTVirtPeer *p, const uint8_t host[6],
     bt_smp_e(secret, out);
 }
 
-void bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
-                           uint8_t key[16])
-{
-    peer_derive_key(p, host_addr, 0x01, key);
-}
-
+/* The LTK/EDIV/Rand handed out in LE legacy pairing */
 static void peer_ltk(BTVirtPeer *p, uint8_t ltk[16], uint16_t *ediv,
                      uint8_t rand[8])
 {
     uint8_t t[16];
 
-    peer_derive_key(p, p->host_addr, 0x02, ltk);
-    peer_derive_key(p, p->host_addr, 0x03, t);
+    if (p->persistent) {
+        qemu_guest_getrandom_nofail(ltk, 16);
+        qemu_guest_getrandom_nofail(t, 16);
+    } else {
+        peer_derive_key(p, p->host_addr, 0x02, ltk);
+        peer_derive_key(p, p->host_addr, 0x03, t);
+    }
     *ediv = lduw_le_p(t) ?: 1;
     memcpy(rand, t + 2, 8);
+}
+
+static bool peer_is_le(BTVirtPeer *p)
+{
+    return p->kind == BT_PEER_LE_PERIPHERAL || p->kind == BT_PEER_LE_HID;
+}
+
+/* A resolvable private address that @irk generated? */
+static bool peer_rpa_match(const uint8_t irk[16], const uint8_t addr[6])
+{
+    uint8_t r[16] = { addr[3], addr[4], addr[5] };
+
+    bt_smp_e(irk, r);
+    return !memcmp(r, addr, 3);
+}
+
+static PeerBond *peer_bond_find(BTVirtPeer *p, const uint8_t host[6],
+                                uint8_t host_type, bool le)
+{
+    int i;
+
+    for (i = 0; i < p->nbonds; i++) {
+        if (p->bonds[i].le == le && !memcmp(p->bonds[i].host, host, 6)) {
+            return &p->bonds[i];
+        }
+    }
+    if (le && host_type == 1 && (host[5] & 0xc0) == 0x40) {
+        for (i = 0; i < p->nbonds; i++) {
+            if (p->bonds[i].le && p->bonds[i].has_irk &&
+                peer_rpa_match(p->bonds[i].irk, host)) {
+                return &p->bonds[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+static void peer_bond_del(BTVirtPeer *p, PeerBond *b)
+{
+    int i = b - p->bonds;
+
+    memmove(b, b + 1, sizeof(*b) * (p->nbonds - i - 1));
+    p->nbonds--;
+}
+
+/* A fresh bond with @host (replacing an older one) */
+static PeerBond *peer_bond_new(BTVirtPeer *p, const uint8_t host[6], bool le)
+{
+    PeerBond *b = peer_bond_find(p, host, 0, le);
+
+    if (b) {
+        peer_bond_del(p, b);
+    } else if (p->nbonds == ARRAY_SIZE(p->bonds)) {
+        peer_bond_del(p, &p->bonds[0]);         /* forget the oldest */
+    }
+    b = &p->bonds[p->nbonds++];
+    memset(b, 0, sizeof(*b));
+    memcpy(b->host, host, 6);
+    b->le = le;
+    return b;
+}
+
+static void peer_bonds_changed(BTVirtPeer *p)
+{
+    if (p->ops->bonds_changed) {
+        p->ops->bonds_changed(p->opaque);
+    }
+}
+
+void bt_virt_peer_set_persistent(BTVirtPeer *p, bool persistent)
+{
+    p->persistent = persistent;
+}
+
+void bt_virt_peer_bonds_clear(BTVirtPeer *p)
+{
+    p->nbonds = 0;
+}
+
+static void hex_append(GString *out, const char *name, const uint8_t *d,
+                       int len)
+{
+    int i;
+
+    g_string_append_printf(out, " %s=", name);
+    for (i = 0; i < len; i++) {
+        g_string_append_printf(out, "%02x", d[i]);
+    }
+}
+
+static void addr_append(GString *out, const char *name, const uint8_t *a)
+{
+    g_string_append_printf(out, " %s=%02X:%02X:%02X:%02X:%02X:%02X", name,
+                           a[5], a[4], a[3], a[2], a[1], a[0]);
+}
+
+void bt_virt_peer_bonds_save(BTVirtPeer *p, GString *out)
+{
+    int i;
+
+    for (i = 0; i < p->nbonds; i++) {
+        PeerBond *b = &p->bonds[i];
+
+        addr_append(out, "peer", p->addr);
+        g_string_erase(out, out->len - 23, 1);  /* no space at the start */
+        addr_append(out, "host", b->host);
+        g_string_append_printf(out, " le=%d type=%u", b->le, b->key_type);
+        hex_append(out, "key", b->key, 16);
+        if (b->ediv) {
+            g_string_append_printf(out, " ediv=%u", b->ediv);
+            hex_append(out, "rand", b->rand, 8);
+        }
+        if (b->has_irk) {
+            hex_append(out, "irk", b->irk, 16);
+        }
+        g_string_append_c(out, '\n');
+    }
+}
+
+static bool parse_hex(const char *s, uint8_t *d, int len)
+{
+    int i;
+
+    for (i = 0; i < len; i++) {
+        if (!g_ascii_isxdigit(s[2 * i]) || !g_ascii_isxdigit(s[2 * i + 1])) {
+            return false;
+        }
+        d[i] = g_ascii_xdigit_value(s[2 * i]) << 4 |
+               g_ascii_xdigit_value(s[2 * i + 1]);
+    }
+    return !s[2 * len];
+}
+
+static bool parse_addr(const char *s, uint8_t a[6])
+{
+    unsigned v[6];
+    int i;
+
+    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &v[5], &v[4], &v[3], &v[2],
+               &v[1], &v[0]) != 6 || strlen(s) != 17) {
+        return false;
+    }
+    for (i = 0; i < 6; i++) {
+        a[i] = v[i];
+    }
+    return true;
+}
+
+/* A line from bt_virt_peer_bonds_save(); false if not ours or invalid */
+bool bt_virt_peer_bond_load(BTVirtPeer *p, const char *line)
+{
+    g_auto(GStrv) tok = g_strsplit_set(line, " \t\r\n", -1);
+    PeerBond b = { 0 };
+    uint8_t addr[6];
+    bool ok = false, have_key = false, have_host = false;
+    unsigned v;
+    int i;
+
+    for (i = 0; tok[i]; i++) {
+        char *t = tok[i], *val = strchr(t, '=');
+
+        if (!*t) {
+            continue;
+        }
+        if (!val) {
+            return false;
+        }
+        *val++ = 0;
+        if (!strcmp(t, "peer")) {
+            ok = parse_addr(val, addr) && !memcmp(addr, p->addr, 6);
+            if (!ok) {
+                return false;
+            }
+        } else if (!strcmp(t, "host")) {
+            have_host = parse_addr(val, b.host);
+        } else if (!strcmp(t, "le")) {
+            b.le = !strcmp(val, "1");
+        } else if (!strcmp(t, "type") && sscanf(val, "%u", &v) == 1) {
+            b.key_type = v;
+        } else if (!strcmp(t, "key")) {
+            have_key = parse_hex(val, b.key, 16);
+        } else if (!strcmp(t, "ediv") && sscanf(val, "%u", &v) == 1) {
+            b.ediv = v;
+        } else if (!strcmp(t, "rand")) {
+            parse_hex(val, b.rand, 8);
+        } else if (!strcmp(t, "irk")) {
+            b.has_irk = parse_hex(val, b.irk, 16);
+        }
+    }
+    if (!ok || !have_key || !have_host) {
+        return false;
+    }
+    *peer_bond_new(p, b.host, b.le) = b;
+    return true;
+}
+
+bool bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
+                           uint8_t key[16])
+{
+    PeerBond *b = peer_bond_find(p, host_addr, 0, false);
+
+    if (b) {
+        memcpy(key, b->key, 16);
+        return true;
+    }
+    if (p->persistent) {
+        return false;
+    }
+    peer_derive_key(p, host_addr, 0x01, key);
+    return true;
+}
+
+void bt_virt_peer_new_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
+                               uint8_t key_type, uint8_t key[16])
+{
+    PeerBond *b = peer_bond_new(p, host_addr, false);
+
+    if (p->persistent) {
+        qemu_guest_getrandom_nofail(key, 16);
+    } else {
+        peer_derive_key(p, host_addr, 0x01, key);
+    }
+    memcpy(b->key, key, 16);
+    b->key_type = key_type;
+    peer_bonds_changed(p);
+}
+
+/* ---- pairing user interface ---- */
+
+void bt_virt_peer_set_io_cap(BTVirtPeer *p, BTIOCap cap)
+{
+    p->io_cap = cap;
+}
+
+BTIOCap bt_virt_peer_io_cap(BTVirtPeer *p)
+{
+    return p->io_cap;
+}
+
+void bt_virt_peer_pair_show(BTVirtPeer *p, BTPairUI ui, uint32_t passkey)
+{
+    if (ui != p->ui || passkey != p->ui_passkey) {
+        trace_bt_virt_peer_pair_ui(p->kind, ui, passkey);
+    }
+    p->ui = ui;
+    p->ui_passkey = passkey;
+}
+
+BTPairUI bt_virt_peer_pair_ui(BTVirtPeer *p, uint32_t *passkey)
+{
+    *passkey = p->ui_passkey;
+    return p->ui;
+}
+
+static void smp_user_answer(BTVirtPeer *p, BTPairUI ui, bool ok,
+                            uint32_t passkey);
+
+void bt_virt_peer_pair_answer(BTVirtPeer *p, bool ok, uint32_t passkey)
+{
+    BTPairUI ui = p->ui;
+
+    if (ui == BT_PAIR_UI_NONE) {
+        return;
+    }
+    if (ui != BT_PAIR_UI_DISPLAY || !ok) {
+        bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
+    }
+    if (peer_is_le(p)) {
+        smp_user_answer(p, ui, ok, passkey);
+    } else if (p->ops->pair_reply) {
+        p->ops->pair_reply(p->opaque, ok, passkey);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2444,17 +2744,29 @@ uint8_t bt_virt_peer_get_battery(BTVirtPeer *p)
 #define SMP_KEYPRESS            0x0e
 
 #define SMP_AUTH_BONDING        0x01
+#define SMP_AUTH_MITM           0x04
 #define SMP_AUTH_SC             0x08
 
 #define SMP_DIST_ENC_KEY        0x01
 #define SMP_DIST_ID_KEY         0x02
 #define SMP_DIST_SIGN           0x04
 
+#define SMP_ERR_PASSKEY_ENTRY   0x01
 #define SMP_ERR_CONFIRM_FAILED  0x04
 #define SMP_ERR_PAIRING_NOTSUPP 0x05
 #define SMP_ERR_UNSPECIFIED     0x08
 #define SMP_ERR_INVALID_PARAMS  0x0a
 #define SMP_ERR_DHKEY_CHECK     0x0b
+#define SMP_ERR_NUMERIC_COMP    0x0c
+
+/* association models */
+enum {
+    SMP_JUST_WORKS,
+    SMP_NUMERIC_COMP,
+    SMP_PASSKEY_DISPLAY,        /* we show the passkey, the host's user types */
+    SMP_PASSKEY_ENTRY,          /* the host shows it, our user types */
+    SMP_PASSKEY_BOTH,           /* both users type the same passkey */
+};
 
 static void smp_send(BTVirtPeer *p, const uint8_t *d, size_t len)
 {
@@ -2469,26 +2781,60 @@ static void smp_fail(BTVirtPeer *p, uint8_t reason)
     p->smp_active = false;
     p->stk_valid = false;
     p->sc_ltk_valid = false;
+    bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
 }
 
-/* Remember the Secure Connections LTK for the host on this link */
-static void smp_bond(BTVirtPeer *p, const uint8_t ltk[16])
+/*
+ * Association model (Core Vol 3 Part H 2.3.5.1) for the host's IO
+ * capability @icap and ours as responder
+ */
+static uint8_t smp_method(uint8_t icap, uint8_t rcap, bool sc)
 {
-    int i;
+    bool ikbd = icap == BT_IOCAP_KEYBOARD_ONLY ||
+                icap == BT_IOCAP_KEYBOARD_DISPLAY;
 
-    for (i = 0; i < p->nbonds; i++) {
-        if (!memcmp(p->bonds[i].host, p->host_addr, 6)) {
-            break;
+    if (icap >= BT_IOCAP_NONE && icap != BT_IOCAP_KEYBOARD_DISPLAY) {
+        return SMP_JUST_WORKS;
+    }
+    switch (rcap) {
+    case BT_IOCAP_DISPLAY_ONLY:
+        return ikbd ? SMP_PASSKEY_DISPLAY : SMP_JUST_WORKS;
+    case BT_IOCAP_DISPLAY_YESNO:
+        if (icap == BT_IOCAP_KEYBOARD_ONLY) {
+            return SMP_PASSKEY_DISPLAY;
         }
+        if (icap == BT_IOCAP_DISPLAY_ONLY) {
+            return SMP_JUST_WORKS;
+        }
+        return sc ? SMP_NUMERIC_COMP :
+               ikbd ? SMP_PASSKEY_DISPLAY : SMP_JUST_WORKS;
+    case BT_IOCAP_KEYBOARD_ONLY:
+        return icap == BT_IOCAP_KEYBOARD_ONLY ? SMP_PASSKEY_BOTH :
+               SMP_PASSKEY_ENTRY;
+    case BT_IOCAP_KEYBOARD_DISPLAY:
+        if (icap == BT_IOCAP_KEYBOARD_ONLY) {
+            return SMP_PASSKEY_DISPLAY;
+        }
+        if (icap == BT_IOCAP_DISPLAY_ONLY) {
+            return SMP_PASSKEY_ENTRY;
+        }
+        return sc ? SMP_NUMERIC_COMP : SMP_PASSKEY_ENTRY;
+    default:
+        return SMP_JUST_WORKS;
     }
-    if (i == ARRAY_SIZE(p->bonds)) {   /* full: forget the oldest */
-        memmove(&p->bonds[0], &p->bonds[1], sizeof(p->bonds[0]) * (i - 1));
-        i--;
-    } else if (i == p->nbonds) {
-        p->nbonds++;
-    }
-    memcpy(p->bonds[i].host, p->host_addr, 6);
-    memcpy(p->bonds[i].ltk, ltk, 16);
+}
+
+static bool smp_passkey_method(BTVirtPeer *p)
+{
+    return p->method >= SMP_PASSKEY_DISPLAY;
+}
+
+static void smp_set_passkey(BTVirtPeer *p, uint32_t passkey)
+{
+    p->passkey = passkey;
+    p->passkey_known = true;
+    memset(p->tk, 0, 16);
+    stl_le_p(p->tk, passkey);
 }
 
 /* A1/A2 of f5/f6: address and type */
@@ -2500,11 +2846,46 @@ static void smp_sc_addrs(BTVirtPeer *p, uint8_t a[7], uint8_t b[7])
     b[6] = 1;                           /* static random */
 }
 
+/* SC passkey entry, round p->pk_round: our commitment Cbi */
+static void smp_sc_pk_confirm(BTVirtPeer *p)
+{
+    uint8_t r[17];
+
+    qemu_guest_getrandom_nofail(p->nb, 16);
+    r[0] = SMP_PAIRING_CONFIRM;
+    bt_smp_f4(p->sc_pub, p->host_pub, p->nb,
+              0x80 | ((p->passkey >> p->pk_round) & 1), &r[1]);
+    smp_send(p, r, 17);
+}
+
+/* SC: check the host's DHKey check value p->ea and answer with ours */
+static void smp_sc_dhkey_check(BTVirtPeer *p)
+{
+    uint8_t r[17], a[7], b[7], mackey[16], rv[16] = { 0 };
+
+    if (smp_passkey_method(p)) {
+        stl_le_p(rv, p->passkey);
+    }
+    smp_sc_addrs(p, a, b);
+    bt_smp_f5(p->dhkey, p->na, p->nb, a, b, mackey, p->sc_ltk);
+    bt_smp_f6(mackey, p->na, p->nb, rv, p->preq + 1, a, b, &r[1]);
+    if (memcmp(&r[1], p->ea, 16)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "bt-virt-peer: SMP DHKey check failed\n");
+        smp_fail(p, SMP_ERR_DHKEY_CHECK);
+        return;
+    }
+    r[0] = SMP_DHKEY_CHECK;
+    bt_smp_f6(mackey, p->nb, p->na, rv, p->pres + 1, b, a, &r[1]);
+    smp_send(p, r, 17);
+    p->sc_ltk_valid = true;
+    bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
+}
+
 /* Secure Connections steps after the pairing feature exchange */
 static void smp_sc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
 {
-    static const uint8_t zero16[16];
-    uint8_t r[65], a[7], b[7], mackey[16];
+    uint8_t r[65];
 
     switch (d[0]) {
     case SMP_PUBLIC_KEY:
@@ -2523,38 +2904,58 @@ static void smp_sc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         r[0] = SMP_PUBLIC_KEY;
         memcpy(&r[1], p->sc_pub, 64);
         smp_send(p, r, 65);
-        /* Just Works: the responder commits to its nonce right away */
-        qemu_guest_getrandom_nofail(p->nb, 16);
-        r[0] = SMP_PAIRING_CONFIRM;
-        bt_smp_f4(p->sc_pub, p->host_pub, p->nb, 0, &r[1]);
-        smp_send(p, r, 17);
+        if (!smp_passkey_method(p)) {
+            /* Just Works / Numeric Comparison: commit to our nonce now */
+            qemu_guest_getrandom_nofail(p->nb, 16);
+            r[0] = SMP_PAIRING_CONFIRM;
+            bt_smp_f4(p->sc_pub, p->host_pub, p->nb, 0, &r[1]);
+            smp_send(p, r, 17);
+        }
+        return;
+    case SMP_PAIRING_CONFIRM:           /* passkey entry: the host's Cai */
+        if (len != 17 || !smp_passkey_method(p) || p->pk_round >= 20) {
+            break;
+        }
+        memcpy(p->cai, d + 1, 16);
+        if (p->passkey_known) {
+            smp_sc_pk_confirm(p);
+        } else {
+            p->cai_pending = true;
+        }
         return;
     case SMP_PAIRING_RANDOM:
         if (len != 17) {
             break;
         }
         memcpy(p->na, d + 1, 16);
+        if (smp_passkey_method(p)) {
+            bt_smp_f4(p->host_pub, p->sc_pub, p->na,
+                      0x80 | ((p->passkey >> p->pk_round) & 1), r);
+            if (!p->passkey_known || memcmp(r, p->cai, 16)) {
+                smp_fail(p, SMP_ERR_CONFIRM_FAILED);
+                return;
+            }
+            p->pk_round++;
+        }
         r[0] = SMP_PAIRING_RANDOM;
         memcpy(&r[1], p->nb, 16);
         smp_send(p, r, 17);
+        if (p->method == SMP_NUMERIC_COMP) {
+            bt_virt_peer_pair_show(p, BT_PAIR_UI_CONFIRM,
+                                   bt_smp_g2(p->host_pub, p->sc_pub,
+                                             p->na, p->nb));
+        }
         return;
     case SMP_DHKEY_CHECK:
         if (len != 17) {
             break;
         }
-        smp_sc_addrs(p, a, b);
-        bt_smp_f5(p->dhkey, p->na, p->nb, a, b, mackey, p->sc_ltk);
-        bt_smp_f6(mackey, p->na, p->nb, zero16, p->preq + 1, a, b, &r[1]);
-        if (memcmp(&r[1], d + 1, 16)) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "bt-virt-peer: SMP DHKey check failed\n");
-            smp_fail(p, SMP_ERR_DHKEY_CHECK);
+        memcpy(p->ea, d + 1, 16);
+        if (p->method == SMP_NUMERIC_COMP && !p->user_ok) {
+            p->dhkey_pending = true;    /* until our user confirms */
             return;
         }
-        r[0] = SMP_DHKEY_CHECK;
-        bt_smp_f6(mackey, p->nb, p->na, zero16, p->pres + 1, b, a, &r[1]);
-        smp_send(p, r, 17);
-        p->sc_ltk_valid = true;
+        smp_sc_dhkey_check(p);
         return;
     case SMP_KEYPRESS:
         return;
@@ -2565,16 +2966,95 @@ static void smp_sc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
 static void smp_confirm_value(BTVirtPeer *p, const uint8_t rnd[16],
                               uint8_t out[16])
 {
-    static const uint8_t tk[16];        /* Just Works */
-
-    bt_smp_c1(tk, rnd, p->preq, p->pres, p->host_addr_type, p->host_addr,
+    bt_smp_c1(p->tk, rnd, p->preq, p->pres, p->host_addr_type, p->host_addr,
               1, p->addr, out);
+}
+
+/* Legacy pairing: our Sconfirm */
+static void smp_legacy_confirm(BTVirtPeer *p)
+{
+    uint8_t r[17];
+
+    qemu_guest_getrandom_nofail(p->srand, 16);
+    r[0] = SMP_PAIRING_CONFIRM;
+    smp_confirm_value(p, p->srand, &r[1]);
+    smp_send(p, r, 17);
+}
+
+static void smp_user_answer(BTVirtPeer *p, BTPairUI ui, bool ok,
+                            uint32_t passkey)
+{
+    if (!p->smp_active) {
+        return;
+    }
+    if (!ok) {
+        smp_fail(p, ui == BT_PAIR_UI_CONFIRM ? SMP_ERR_NUMERIC_COMP :
+                                               SMP_ERR_PASSKEY_ENTRY);
+        return;
+    }
+    if (ui == BT_PAIR_UI_CONFIRM) {
+        p->user_ok = true;
+        if (p->dhkey_pending) {
+            p->dhkey_pending = false;
+            smp_sc_dhkey_check(p);
+        }
+    } else if (ui == BT_PAIR_UI_ENTRY) {
+        smp_set_passkey(p, passkey);
+        if (p->cai_pending) {
+            p->cai_pending = false;
+            smp_sc_pk_confirm(p);
+        } else if (p->mconfirm_pending) {
+            p->mconfirm_pending = false;
+            smp_legacy_confirm(p);
+        }
+    }
+}
+
+static void smp_pairing_req(BTVirtPeer *p, const uint8_t *d)
+{
+    memcpy(p->preq, d, 7);
+    /* Secure Connections if the host can; LTKs aren't distributed */
+    p->sc = d[3] & SMP_AUTH_SC;
+    p->pres[0] = SMP_PAIRING_RSP;
+    p->pres[1] = p->io_cap;
+    p->pres[2] = 0x00;                  /* no OOB */
+    p->pres[3] = (d[3] & SMP_AUTH_BONDING) | (p->sc ? SMP_AUTH_SC : 0) |
+                 (p->io_cap != BT_IOCAP_NONE ? SMP_AUTH_MITM : 0);
+    p->pres[4] = 16;
+    p->pres[5] = d[5] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY | SMP_DIST_SIGN);
+    p->pres[6] = d[6] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY);
+    if (p->sc) {
+        p->pres[5] &= ~SMP_DIST_ENC_KEY;
+        p->pres[6] &= ~SMP_DIST_ENC_KEY;
+    }
+    p->method = (d[3] | p->pres[3]) & SMP_AUTH_MITM ?
+                smp_method(d[1], p->io_cap, p->sc) : SMP_JUST_WORKS;
+    p->auth = p->method != SMP_JUST_WORKS;
+    p->smp_active = true;
+    p->stk_valid = false;
+    p->sc_ltk_valid = false;
+    p->keys_pending = false;
+    p->passkey_known = false;
+    p->user_ok = false;
+    p->mconfirm_pending = p->cai_pending = p->dhkey_pending = false;
+    p->pk_round = 0;
+    memset(p->tk, 0, 16);
+    if (p->method == SMP_PASSKEY_DISPLAY) {
+        smp_set_passkey(p, g_random_int_range(0, 1000000));
+        bt_virt_peer_pair_show(p, BT_PAIR_UI_DISPLAY, p->passkey);
+    } else if (smp_passkey_method(p)) {
+        bt_virt_peer_pair_show(p, BT_PAIR_UI_ENTRY, 0);
+    } else {
+        bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
+    }
+    trace_bt_virt_peer_smp_pairing(p->sc, d[3], d[1], p->method);
+    smp_send(p, p->pres, 7);
 }
 
 static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
 {
-    static const uint8_t tk[16];
     uint8_t r[17];
+    PeerBond *b;
 
     if (!len) {
         return;
@@ -2591,27 +3071,7 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
             smp_fail(p, SMP_ERR_UNSPECIFIED);
             return;
         }
-        memcpy(p->preq, d, 7);
-        /* Secure Connections if the host can; LTKs aren't distributed */
-        p->sc = d[3] & SMP_AUTH_SC;
-        p->pres[0] = SMP_PAIRING_RSP;
-        p->pres[1] = 0x03;              /* NoInputNoOutput */
-        p->pres[2] = 0x00;              /* no OOB */
-        p->pres[3] = (d[3] & SMP_AUTH_BONDING) | (p->sc ? SMP_AUTH_SC : 0);
-        p->pres[4] = 16;
-        p->pres[5] = d[5] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY |
-                             SMP_DIST_SIGN);
-        p->pres[6] = d[6] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY);
-        if (p->sc) {
-            p->pres[5] &= ~SMP_DIST_ENC_KEY;
-            p->pres[6] &= ~SMP_DIST_ENC_KEY;
-        }
-        p->smp_active = true;
-        p->stk_valid = false;
-        p->sc_ltk_valid = false;
-        p->keys_pending = false;
-        trace_bt_virt_peer_smp_pairing(p->sc, d[3]);
-        smp_send(p, p->pres, 7);
+        smp_pairing_req(p, d);
         return;
     case SMP_PAIRING_CONFIRM:
         if (!p->smp_active || len != 17) {
@@ -2619,10 +3079,11 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
             return;
         }
         memcpy(p->mconfirm, d + 1, 16);
-        qemu_guest_getrandom_nofail(p->srand, 16);
-        r[0] = SMP_PAIRING_CONFIRM;
-        smp_confirm_value(p, p->srand, &r[1]);
-        smp_send(p, r, 17);
+        if (smp_passkey_method(p) && !p->passkey_known) {
+            p->mconfirm_pending = true;         /* until the user types */
+            return;
+        }
+        smp_legacy_confirm(p);
         return;
     case SMP_PAIRING_RANDOM:
         if (!p->smp_active || len != 17) {
@@ -2636,16 +3097,18 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
             smp_fail(p, SMP_ERR_CONFIRM_FAILED);
             return;
         }
-        bt_smp_s1(tk, p->srand, d + 1, p->stk);
+        bt_smp_s1(p->tk, p->srand, d + 1, p->stk);
         p->stk_valid = true;
         r[0] = SMP_PAIRING_RANDOM;
         memcpy(&r[1], p->srand, 16);
         smp_send(p, r, 17);
+        bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
         return;
     case SMP_PAIRING_FAILED:
         p->smp_active = false;
         p->stk_valid = false;
         p->sc_ltk_valid = false;
+        bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
         return;
     case SMP_PUBLIC_KEY:
     case SMP_DHKEY_CHECK:
@@ -2657,12 +3120,32 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         return;
     case SMP_KEYPRESS:
         return;
+    case SMP_IDENT_INFO:                /* the host's IRK ... */
+        if (len == 17) {
+            memcpy(p->host_irk, d + 1, 16);
+        }
+        return;
+    case SMP_IDENT_ADDR_INFO:           /* ... and identity address */
+        b = peer_bond_find(p, p->host_addr, p->host_addr_type, true);
+        if (len == 8 && b) {
+            PeerBond *old = peer_bond_find(p, d + 2, 0, true);
+
+            if (old && old != b) {
+                if (old < b) {
+                    b--;
+                }
+                peer_bond_del(p, old);
+            }
+            memcpy(b->host, d + 2, 6);
+            memcpy(b->irk, p->host_irk, 16);
+            b->has_irk = true;
+            peer_bonds_changed(p);
+        }
+        return;
     case SMP_ENCRYPT_INFO:
     case SMP_CENTRAL_IDENT:
-    case SMP_IDENT_INFO:
-    case SMP_IDENT_ADDR_INFO:
     case SMP_SIGN_INFO:
-        /* the host's keys: we derive what we need from its address */
+        /* the host's LTK (we are never central) and CSRK: not needed */
         return;
     default:
         smp_fail(p, SMP_ERR_PAIRING_NOTSUPP);
@@ -2674,36 +3157,44 @@ bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
                                uint16_t ediv, const uint8_t ltk[16])
 {
     static const uint8_t zero8[8];
+    bool zero = !ediv && !memcmp(rand, zero8, 8);
     uint8_t key[16], r[8];
+    PeerBond *b;
     uint16_t e;
 
-    if (!ediv && !memcmp(rand, zero8, 8)) {
-        int i;
-
-        if (p->sc_ltk_valid) {          /* end of an SC pairing */
-            if (memcmp(ltk, p->sc_ltk, 16)) {
-                return false;
-            }
-            p->sc_ltk_valid = false;
-            smp_bond(p, ltk);
-            p->keys_pending = true;
-            return true;
+    if (zero && p->sc_ltk_valid) {      /* end of an SC pairing */
+        if (memcmp(ltk, p->sc_ltk, 16)) {
+            return false;
         }
-        if (p->stk_valid) {             /* legacy pairing in progress */
-            if (memcmp(ltk, p->stk, 16)) {
-                return false;
-            }
-            p->keys_pending = true;
-            return true;
+        p->sc_ltk_valid = false;
+        b = peer_bond_new(p, p->host_addr, true);
+        memcpy(b->key, ltk, 16);
+        b->key_type = 2 | p->auth;
+        p->keys_pending = true;
+        peer_bonds_changed(p);
+        return true;
+    }
+    if (zero && p->stk_valid) {         /* legacy pairing in progress */
+        if (memcmp(ltk, p->stk, 16)) {
+            return false;
         }
-        /* a Secure Connections LTK from an earlier pairing */
-        for (i = 0; i < p->nbonds; i++) {
-            if (!memcmp(p->bonds[i].host, p->host_addr, 6)) {
-                return !memcmp(p->bonds[i].ltk, ltk, 16);
-            }
-        }
+        p->keys_pending = true;
+        return true;
+    }
+    b = peer_bond_find(p, p->host_addr, p->host_addr_type, true);
+    if (b) {
+        return b->ediv == ediv && !memcmp(b->rand, rand, 8) &&
+               !memcmp(b->key, ltk, 16);
+    }
+    if (p->persistent) {
+        return false;                   /* not bonded with this host */
+    }
+    if (zero) {
+        /* an SC key from before a QEMU restart */
         trace_bt_virt_peer_smp_adopt_ltk();
-        smp_bond(p, ltk);
+        b = peer_bond_new(p, p->host_addr, true);
+        memcpy(b->key, ltk, 16);
+        b->key_type = 2;
         return true;
     }
     peer_ltk(p, key, &e, r);
@@ -2713,7 +3204,6 @@ bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
 void bt_virt_peer_le_encrypted(BTVirtPeer *p)
 {
     uint8_t r[17];
-    uint16_t ediv;
 
     p->encrypted = true;
     if (!p->keys_pending) {
@@ -2724,15 +3214,17 @@ void bt_virt_peer_le_encrypted(BTVirtPeer *p)
     p->smp_active = false;
 
     if (p->pres[6] & SMP_DIST_ENC_KEY) {
-        uint8_t ltk[16], rnd[8];
+        PeerBond *b = peer_bond_new(p, p->host_addr, true);
 
-        peer_ltk(p, ltk, &ediv, rnd);
+        peer_ltk(p, b->key, &b->ediv, b->rand);
+        b->key_type = p->auth;
+        peer_bonds_changed(p);
         r[0] = SMP_ENCRYPT_INFO;
-        memcpy(&r[1], ltk, 16);
+        memcpy(&r[1], b->key, 16);
         smp_send(p, r, 17);
         r[0] = SMP_CENTRAL_IDENT;
-        stw_le_p(&r[1], ediv);
-        memcpy(&r[3], rnd, 8);
+        stw_le_p(&r[1], b->ediv);
+        memcpy(&r[3], b->rand, 8);
         smp_send(p, r, 11);
     }
     if (p->pres[6] & SMP_DIST_ID_KEY) {
@@ -2796,6 +3288,7 @@ void bt_virt_peer_disconnected(BTVirtPeer *p)
     p->smp_active = false;
     p->sc_ltk_valid = false;
     p->initiator = false;
+    bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
     if (p->a2dp) {
         bt_a2dp_disconnected(p->a2dp);
     }
@@ -2876,6 +3369,7 @@ BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
     p->rfc_txq = g_byte_array_new();
     p->hid_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, hid_timer_cb, p);
     p->battery = 87;
+    p->io_cap = BT_IOCAP_NONE;
     p->att_mtu = 23;
     switch (kind) {
     case BT_PEER_HID_KEYBOARD:
