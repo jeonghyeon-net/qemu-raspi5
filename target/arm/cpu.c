@@ -1439,28 +1439,30 @@ static void aarch64_cpu_set_aarch64(Object *obj, bool value, Error **errp)
     }
 }
 
-unsigned int gt_cntfrq_period_ns(ARMCPU *cpu)
+uint64_t gt_ns_to_ticks(ARMCPU *cpu, int64_t ns)
 {
     /*
-     * The exact approach to calculating guest ticks is:
-     *
-     *     muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cpu->gt_cntfrq_hz,
-     *              NANOSECONDS_PER_SECOND);
-     *
-     * We don't do that. Rather we intentionally use integer division
-     * truncation below and in the caller for the conversion of host monotonic
-     * time to guest ticks to provide the exact inverse for the semantics of
-     * the QEMUTimer scale factor. QEMUTimer's scale facter is an integer, so
-     * it loses precision when representing frequencies where
-     * `(NANOSECONDS_PER_SECOND % cpu->gt_cntfrq) > 0` holds. Failing to
-     * provide an exact inverse leads to scheduling timers with negative
-     * periods, which in turn leads to sticky behaviour in the guest.
-     *
-     * Finally, CNTFRQ is effectively capped at 1GHz to ensure our scale factor
-     * cannot become zero.
+     * Exact, so that a counter of a frequency that does not divide 1 GHz
+     * (54 MHz on the Raspberry Pi 4 and 5) runs at its real rate rather
+     * than at 1 / truncated period.
      */
-    return NANOSECONDS_PER_SECOND > cpu->gt_cntfrq_hz ?
-      NANOSECONDS_PER_SECOND / cpu->gt_cntfrq_hz : 1;
+    return muldiv64(ns, cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND);
+}
+
+int64_t gt_ticks_to_ns(ARMCPU *cpu, uint64_t ticks)
+{
+    /*
+     * The first nanosecond at which the counter has reached @ticks:
+     * rounding up keeps this the exact inverse of gt_ns_to_ticks(), so
+     * a timer never fires before its compare value is reached. Ticks
+     * beyond the signed 64-bit QEMUTimer range give INT64_MAX; the
+     * timer is then re-armed for the rest when it fires.
+     */
+    if (ticks >= gt_ns_to_ticks(cpu, INT64_MAX)) {
+        return INT64_MAX;
+    }
+    return muldiv64_round_up(ticks, NANOSECONDS_PER_SECOND,
+                             cpu->gt_cntfrq_hz);
 }
 
 static void arm_cpu_propagate_feature_implications(ARMCPU *cpu)
@@ -1959,7 +1961,7 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     }
 #ifndef CONFIG_USER_ONLY
     {
-        uint64_t scale = gt_cntfrq_period_ns(cpu);
+        uint64_t scale = SCALE_NS;
 
         cpu->gt_timer[GTIMER_PHYS] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
                                                arm_gt_ptimer_cb, cpu);

@@ -452,15 +452,8 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        /*
-         * If the timeout is too long for the signed 64-bit range
-         * of a QEMUTimer, let it expire early.
-         */
-        timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-    } else {
-        timer_mod(cpu->wfxt_timer, nexttick);
-    }
+    /* beyond the QEMUTimer range, gt_ticks_to_ns() lets it expire early */
+    timer_mod_ns(cpu->wfxt_timer, gt_ticks_to_ns(cpu, nexttick));
     qatomic_set(&env->halt_reason, HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
@@ -527,20 +520,16 @@ static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t of
         if (uadd64_overflow(next_tick, offset, &abstick)) {
             abstick = UINT64_MAX;
         }
-        if (abstick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-            return INT64_MAX;
-        } else {
-            return abstick;
-        }
+        return gt_ticks_to_ns(cpu, abstick);
     }
 
     return -1;
 }
 
 /*
- * Calculate the next event stream time and return it. Returns -1 if
- * no event streams are enabled. It is up to the WFE helpers to decide
- * on the next time.
+ * Calculate the next event stream time, in QEMU_CLOCK_VIRTUAL ns, and
+ * return it. Returns -1 if no event streams are enabled. It is up to the
+ * WFE helpers to decide on the next time.
  */
 static int64_t gt_calc_next_event_stream(CPUARMState *env)
 {
@@ -629,7 +618,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     if (cpu->wfxt_timer) {
         int64_t next_event = gt_calc_next_event_stream(env);
         if (next_event > 0) {
-            timer_mod(cpu->wfxt_timer, next_event);
+            timer_mod_ns(cpu->wfxt_timer, next_event);
         }
     }
 
@@ -654,7 +643,7 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     int target_el;
     ARMCPU *cpu;
     uint64_t cntval, timeout, offset, cntvct, nexttick;
-    int64_t next_event;
+    int64_t next_event, next_ns;
 
     /*
      * As for WFE if the event register is already set we can consume
@@ -713,19 +702,13 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        nexttick = INT64_MAX;
-    }
+    next_ns = gt_ticks_to_ns(cpu, nexttick);
 
     next_event = gt_calc_next_event_stream(env);
-    if (next_event > 0 && next_event < nexttick) {
-        timer_mod(cpu->wfxt_timer, next_event);
+    if (next_event > 0 && next_event < next_ns) {
+        timer_mod_ns(cpu->wfxt_timer, next_event);
     } else {
-        if (nexttick == INT64_MAX) {
-            timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-        } else {
-            timer_mod(cpu->wfxt_timer, nexttick);
-        }
+        timer_mod_ns(cpu->wfxt_timer, next_ns);
     }
 
     qatomic_set(&env->halt_reason, HALT_WFE);
