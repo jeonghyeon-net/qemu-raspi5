@@ -97,6 +97,7 @@ struct BCM2712FirmwareState {
     bool rtc_alarm_enabled;
     bool rtc_alarm_pending;
     uint32_t rtc_charge_uv;
+    uint32_t rtc_battery_uv;    /* "rtc-battery": 0 when none is fitted */
 
     /* PMIC registers written with "vcgencmd pmicwr" (others read 0) */
     uint32_t pmic_nregs;

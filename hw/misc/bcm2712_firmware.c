@@ -510,7 +510,7 @@ static bool bcm2712_fw_rtc(BCM2712FirmwareState *s, uint32_t reg, bool write,
         *out = RTC_CHARGE_MAX_UV;
         return true;
     case RTC_BBAT_VOLTS:
-        *out = 0;               /* no battery fitted */
+        *out = s->rtc_battery_uv;       /* 0: no battery on J5 */
         return true;
     }
     return false;
@@ -2519,6 +2519,9 @@ static void bcm2712_fw_init(Object *obj)
     /* for an external boot loop (-action reboot=shutdown): tryboot etc. */
     object_property_add_uint32_ptr(obj, "reboot-flags", &s->reboot_flags,
                                    OBJ_PROP_FLAG_READ);
+    /* the RTC battery (J5) the PMIC measures, in uV; 0 when none */
+    object_property_add_uint32_ptr(obj, "rtc-battery", &s->rtc_battery_uv,
+                                   OBJ_PROP_FLAG_READWRITE);
 }
 
 static void bcm2712_fw_finalize(Object *obj)
