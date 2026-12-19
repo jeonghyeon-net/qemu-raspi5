@@ -19,3 +19,12 @@ rp1_cfe_fe_drop(uint32_t seq) "fe has no job, frame %u dropped"
 pisp_be_job(unsigned w, unsigned h, uint32_t bayer_en, uint32_t rgb_en, unsigned tiles) "job %ux%u bayer 0x%08x rgb 0x%08x tiles %u"
 pisp_be_output(int i, unsigned w, unsigned h, uint32_t fmt, unsigned cx, unsigned cy, unsigned cw, unsigned ch, int bin) "output%d %ux%u format 0x%08x from %u,%u %ux%u bin %d"
 pisp_be_job_done(int64_t us) "job processed in %" PRId64 " us"
+
+# sony_ccs.c
+sony_ccs_write(const char *model, uint16_t reg, uint8_t val) "%s: reg 0x%04x = 0x%02x"
+sony_ccs_streaming(const char *model, int on, unsigned pixel_rate_khz, int64_t frame_us) "%s: streaming %d, pixel rate %u kHz, frame %" PRId64 " us"
+sony_ccs_frame(const char *model, uint32_t seq, unsigned w, unsigned h, unsigned bits, unsigned exposure_us, unsigned again_milli, unsigned dgain_milli, unsigned blur) "%s: frame %u %ux%u RAW%u exposure %uus again %u/1000 dgain %u/1000 blur %u"
+
+# dw9807.c
+dw9807_position(unsigned pos) "lens position %u"
+dw9807_control(uint8_t val) "control 0x%02x"

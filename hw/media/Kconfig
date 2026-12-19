@@ -8,6 +8,16 @@ config IMX219
     depends on I2C
     select CSI2
 
+config SONY_CCS
+    bool
+    depends on I2C
+    select CSI2
+    select DW9807
+
+config DW9807
+    bool
+    depends on I2C
+
 config PISP
     bool
 
