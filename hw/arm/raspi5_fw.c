@@ -264,22 +264,76 @@ static void raspi5_fw_chosen(void *fdt, const Raspi5FwDtInfo *fi)
     }
 }
 
+void raspi5_fw_mac_plus(const uint8_t *mac, unsigned n, uint8_t out[6])
+{
+    uint32_t nic = (mac[3] << 16 | mac[4] << 8 | mac[5]) + n;
+
+    memcpy(out, mac, 3);
+    out[3] = nic >> 16;
+    out[4] = nic >> 8;
+    out[5] = nic;
+}
+
 static void raspi5_fw_addresses(void *fdt, const Raspi5FwDtInfo *fi)
 {
     int off = raspi5_fw_symbol(fdt, "ethernet0");
-    uint8_t bd[6];
+    uint8_t m[6], bd[6];
 
     if (off >= 0) {
         fdt_setprop(fdt, off, "local-mac-address", fi->mac, 6);
     }
+    /* Wi-Fi: MAC + 1 */
+    off = raspi5_fw_symbol(fdt, "wifi0");
+    if (off >= 0) {
+        raspi5_fw_mac_plus(fi->mac, 1, m);
+        fdt_setprop(fdt, off, "local-mac-address", m, 6);
+    }
     /* Bluetooth: MAC + 2 (the OTP's BT entry), little-endian */
     off = raspi5_fw_symbol(fdt, "bluetooth");
     if (off >= 0) {
+        raspi5_fw_mac_plus(fi->mac, 2, m);
         for (int i = 0; i < 6; i++) {
-            bd[i] = fi->mac[5 - i];
+            bd[i] = m[5 - i];
         }
-        bd[0] += 2;
         fdt_setprop(fdt, off, "local-bd-address", bd, 6);
+    }
+}
+
+/*
+ * Clocks, DMA channels and nodes the firmware sets: the PL011s' real
+ * reference clock, the DMA channels it keeps for itself, /axi/vc_mem, and
+ * the PSCI node as the stock tree has it (QEMU's boot code adds the
+ * PSCI 0.1 function IDs)
+ */
+static void raspi5_fw_platform(void *fdt, const Raspi5FwDtInfo *fi)
+{
+    int off = raspi5_fw_symbol(fdt, "clk_uart");
+
+    if (off >= 0) {
+        fdt_setprop_u32(fdt, off, "clock-frequency", 44236800);
+    }
+    off = raspi5_fw_symbol(fdt, "dma40");
+    if (off >= 0) {
+        fdt_setprop_u32(fdt, off, "dma-channel-mask", 0xf80);
+        fdt_setprop_u32(fdt, off, "brcm,dma-channel-mask", 0xf80);
+    }
+    off = fdt_path_offset(fdt, "/axi");
+    if (off >= 0) {
+        fdt32_t r[3] = { cpu_to_fdt32(fi->vc_base), cpu_to_fdt32(1 * GiB),
+                         cpu_to_fdt32(3 * GiB) };
+
+        off = raspi5_fw_subnode(fdt, off, "vc_mem");
+        fdt_setprop(fdt, off, "reg", r, sizeof(r));
+    }
+    off = fdt_path_offset(fdt, "/psci");
+    if (off >= 0) {
+        static const char compat[] = "arm,psci-1.0\0arm,psci-0.2";
+
+        fdt_setprop(fdt, off, "compatible", compat, sizeof(compat));
+        fdt_delprop(fdt, off, "cpu_on");
+        fdt_delprop(fdt, off, "cpu_off");
+        fdt_delprop(fdt, off, "cpu_suspend");
+        fdt_delprop(fdt, off, "migrate");
     }
 }
 
@@ -390,6 +444,7 @@ bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *fi)
     fdt_setprop_string(fdt, root, "serial-number", serial);
     raspi5_fw_chosen(fdt, fi);
     raspi5_fw_addresses(fdt, fi);
+    raspi5_fw_platform(fdt, fi);
     if (fi->cooling_fan) {
         int fan = raspi5_fw_symbol(fdt, "fan");
 

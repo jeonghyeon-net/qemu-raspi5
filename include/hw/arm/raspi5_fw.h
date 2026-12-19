@@ -53,6 +53,9 @@ typedef struct Raspi5FwDtInfo {
 /* The EEPROM config the bootloader passes on (nvmem "blconfig") */
 #define RASPI5_FW_BLCONFIG_OFFSET 0x11b634
 
+/* @mac + @n over its NIC-specific (lower three) bytes */
+void raspi5_fw_mac_plus(const uint8_t *mac, unsigned n, uint8_t out[6]);
+
 /* Patch @fdt as the firmware does; returns true if simplefb was added */
 bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *info);
 
