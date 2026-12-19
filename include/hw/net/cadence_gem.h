@@ -64,6 +64,8 @@ struct CadenceGEMState {
     uint32_t phy_id;            /* PHYID1 (high half) and PHYID2 */
     uint16_t jumbo_max_len;
     bool pcs_enabled;
+    bool tsu;                   /* IEEE 1588 time stamp unit present */
+    uint32_t tsu_freq;          /* its clock, in Hz */
 
     /* GEM registers backing store */
     uint32_t regs[CADENCE_GEM_MAXREG];
@@ -97,6 +99,13 @@ struct CadenceGEMState {
     uint32_t rx_desc[MAX_PRIORITY_QUEUES][DESC_MAX_NUM_WORDS];
 
     bool sar_active[4];
+
+    /* 1588 timer: seconds, nanoseconds and 2^-24 ns, at tsu_last */
+    uint64_t tsu_sec;
+    uint32_t tsu_ns;
+    uint32_t tsu_subns;
+    uint32_t tsu_incr;          /* per TSU clock: ns << 24 | sub-ns */
+    int64_t tsu_last;           /* QEMU_CLOCK_VIRTUAL of the last update */
 };
 
 #endif
