@@ -279,7 +279,7 @@ values; `led` is write-only (`echo 5 > led` increments the device's
 
 ## Verification on Raspberry Pi OS (kernel 6.18.65+rpt-rpi-2712)
 
-Booted with the launcher's DTB (`dtoverlay=pisound` merged) and
+Booted with a DTB that has `dtoverlay=pisound` merged and
 `-M raspi5b,stepping=d0,hat=pisound,audiodev=snd0,midi=midi
 -audiodev wav,id=snd0,path=out.wav`:
 

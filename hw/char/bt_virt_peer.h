@@ -116,7 +116,7 @@ void bt_virt_peer_pair_answer(BTVirtPeer *p, bool ok, uint32_t passkey);
  * has reported the encryption change to the host.
  *
  * Without persistence, as QEMU itself may have been restarted since the
- * pairing (the launcher does that on a guest reboot), a device that has no
+ * pairing (say, by a boot loop, on a guest reboot), a device that has no
  * Secure Connections key for the host adopts the one the host presents.
  */
 bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],

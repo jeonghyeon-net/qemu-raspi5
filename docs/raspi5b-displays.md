@@ -85,20 +85,16 @@ display.)
 ### display_auto_detect
 
 The firmware's `display_auto_detect=1` (in the stock config.txt) asks the
-DISP ports' I2C what is connected and loads the matching overlay.  The
-`rpi5` launcher does this for the display it attaches with
-`--dsi-panel MODEL[:disp0|disp1]` (MODEL = `7inch`, `touch2-7inch`,
-`touch2-5inch`, `touch2-10inch`; repeatable for both ports): it sets
-`-M raspi5b,dsi0-panel=...,dsi1-panel=...` and applies
-`vc4-kms-dsi-7inch`, `vc4-kms-dsi-ili9881-7inch`,
+DISP ports' I2C what is connected and loads the matching overlay.  Here,
+attach a panel with `-M raspi5b,dsi0-panel=...,dsi1-panel=...` (`7inch`,
+`touch2-7inch`, `touch2-5inch`, `touch2-10inch`) and merge its overlay
+into the DTB: `vc4-kms-dsi-7inch`, `vc4-kms-dsi-ili9881-7inch`,
 `vc4-kms-dsi-ili9881-5inch` or `vc4-kms-dsi-ili79600-10-1inch` (with
-`dsi0` for DISP0) unless config.txt already loads that overlay (for
-example with parameters such as `rotation=180`).
+`dsi0` for DISP0).
 
 ## Verified on Raspberry Pi OS Lite (2026-12-18, 6.18.65+rpt-rpi-2712)
 
-* Touch Display 2 (2026-12-19, `--dsi-panel touch2-7inch` with the stock
-  config.txt, i.e. through display_auto_detect): `rpi_touchscreen_v2`,
+* Touch Display 2 (2026-12-19, `dsi1-panel=touch2-7inch`): `rpi_touchscreen_v2`,
   `ili9881c-dsi` (`Attach DSI device name=dsi-7inch lanes=2`) and
   `Goodix-TS 11-005d: ID 911, version: 1060` probe; `kmsprint` shows
   `DSI-2 (connected) 720x1280@60.04`; fbcon and `modetest -s
@@ -136,8 +132,8 @@ example with parameters such as `rotation=180`).
   DCS traffic, but there is no panel/I2C model for them.
 * The GT911 "int" line is not wired (the DISP connectors have none), so
   the `goodix` overlay for a GT911 on the 40-pin header is not covered.
-* The panel MCU ID registers the real firmware probes are not known; the
-  launcher, not the emulated firmware, implements `display_auto_detect`.
+* The panel MCU ID registers the real firmware probes are not known;
+  the emulated firmware does not implement `display_auto_detect`.
 * DSI/DPI pixel clocks: the frame rate is fixed at 60 Hz whatever the
   mode's clock; RP1 PIO-generated VSYNC for interlaced DPI; the VEC's
   analogue back end (sync, colour burst, test bars).

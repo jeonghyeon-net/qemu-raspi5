@@ -21,8 +21,8 @@ Kconfig: `IMX219`, `RP1_CFE`, `PISP_BE` are selected by `config RASPI5`.
     -M raspi5b,cam1=imx219,cam-image=scene.ppm   # binary PPM instead of the test scene
 
 The guest needs the overlay the firmware would load for `camera_auto_detect=1`:
-`dtoverlay=imx219` for CAM1, `dtoverlay=imx219,cam0` for CAM0.  The `rpi5`
-launcher does this with `--camera imx219[:cam0]` (see the launcher patch).
+`dtoverlay=imx219` for CAM1, `dtoverlay=imx219,cam0` for CAM0.
+Merge it into the DTB passed with `-dtb`.
 
 `imx219` properties: `image` (PPM, P6, 8 or 16 bit), `rotation` (180, as
 the overlay says), `moving` (ball and frame counter), `noise`, `shading`

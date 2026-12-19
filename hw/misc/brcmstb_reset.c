@@ -13,7 +13,7 @@
  * SET asserts lines, to CLEAR deasserts them, and STATUS reads which are
  * asserted. The bank's other three words are unknown and read as zero;
  * Linux never touches them. Every line is deasserted at reset.
- * Unverified (PLAN.md P16): the lines the boot firmware leaves asserted.
+ * Unverified: the lines the boot firmware leaves asserted.
  *
  * brcmstb-rescal (brcm,bcm7216-pcie-sata-rescal) calibrates the PHYs'
  * termination resistors. Setting START runs the calibration, which in the

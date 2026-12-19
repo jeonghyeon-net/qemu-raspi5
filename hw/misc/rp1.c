@@ -1004,7 +1004,7 @@ static uint32_t rp1_fan_drive(RP1State *s)
 
 /*
  * The Active Cooler's speed against its drive, both in 1/65536 of full:
- * as a Pi 5 measured it with rpi5-go's example/fan and pwm-fan (levels 75,
+ * as a Pi 5 measured it with a bare-metal fan test and pwm-fan (levels 75,
  * 125, 175 and 250 of 255 settle at 3210, 5550, 7330 and 9640 rpm), and a
  * guess below level 75. It stops under a tenth of full drive.
  */

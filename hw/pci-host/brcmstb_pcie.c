@@ -40,7 +40,7 @@
  * controls, statistics, QoS maps, timeouts) keep what is written to
  * them. The MDIO bus completes each access at once and reads as zero.
  * Reset clears every register but those noted.
- * Unverified (PLAN.md P07): the reset values, the PHY's MDIO registers
+ * Unverified: the reset values, the PHY's MDIO registers
  * and MISC_REVISION.
  */
 

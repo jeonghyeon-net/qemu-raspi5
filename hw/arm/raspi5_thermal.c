@@ -18,7 +18,7 @@
  * ticks, would otherwise keep two of the four cores busy. The heat sink's
  * conductance to the air grows with the fan's speed.
  *
- * The values were fitted to two runs of rpi5-go's example/fan on a Pi 5
+ * The values were fitted to two runs of a bare-metal fan test on a Pi 5
  * Rev 1.1 with the Active Cooler in a 25 'C room (assumed): sha256 on four
  * cores at 2.4 GHz with the fan stopped took the SoC from 49 to 74 'C in
  * 120 s, and from 54 to 80 'C in 152 s; the fan at full speed with the
