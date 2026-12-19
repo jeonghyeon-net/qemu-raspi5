@@ -1123,18 +1123,44 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
                                  OBJECT(&s->dma_root), &error_abort);
         /*
          * Each controller has one USB 3 and two USB 2 ports (one of each
-         * is a connector), as xHCI 1.1 with the exit latencies of the
-         * DWC3 ("xHC0 ver: 272 HCS: 03000440 140000f1 07ff000a")
+         * is a connector), as xHCI 1.1 with the parameters of the DWC3
+         * ("xHC0 ver: 272 HCS: 03000440 140000f1 07ff000a HCC: 0240fe6d"):
+         * 64 slots, 4 interrupters, IST 1 microframe, ERST Max 15, two
+         * scratchpad buffers (allocated by the driver, never used here),
+         * the U1/U2 exit latencies, and 64-byte contexts, port power
+         * control, light reset, LTC, SPC, SEC, CFC, 64K primary streams
+         * and the extended capabilities at 0x900.  Of HCCPARAMS1 only
+         * NSS=0 (secondary stream arrays) is not implemented; Linux only
+         * uses linear stream arrays.
          */
         qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "p2", 2);
         qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "p3", 1);
         qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "hci-version",
                              0x110);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "hcsparams2",
+                             0x140000f1);
         qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "hcsparams3",
                              0x07ff000a);
         /* must be set explicitly: the sysbus-xhci defaults do not stick */
-        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "intrs", 1);
-        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "slots", 32);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "intrs", 4);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "slots", 64);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "context-size",
+                             64);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "max-psa-size",
+                             15);
+        qdev_prop_set_uint32(DEVICE(&s->usb[i].sysbus_xhci), "xecp", 0x900);
+        qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci),
+                          "port-power-control", true);
+        qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci), "light-reset",
+                          true);
+        qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci), "latency-tolerance",
+                          true);
+        qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci),
+                          "stopped-short-packet", true);
+        qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci), "stopped-edtla",
+                          true);
+        qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci),
+                          "contiguous-frame-id", true);
         /* DWC3 latches ERSTBA on the low write; Linux writes it hi-then-lo */
         qdev_prop_set_bit(DEVICE(&s->usb[i].sysbus_xhci), "erstba-lo-latch",
                           true);
@@ -1143,6 +1169,7 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
         }
         rp1_map_peripheral(s, RP1_USB_BASE(i),
                            sysbus_mmio_get_region(SYS_BUS_DEVICE(usb), 0), 0);
+        /* Linux uses interrupter 0 only, the rest stay unwired */
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->usb[i].sysbus_xhci), 0,
                            rp1_get_source_irq(s, i ? RP1_INT_USBHOST1_0
                                                    : RP1_INT_USBHOST0_0));
