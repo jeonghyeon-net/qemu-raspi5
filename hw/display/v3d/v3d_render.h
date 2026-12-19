@@ -123,16 +123,24 @@ typedef struct V3DDrawState {
     int32_t base_vertex;
     uint32_t base_instance;
     float depth_bounds[2];
+    uint32_t gs_rec;            /* geometry shader state, 0 without GS */
 } V3DDrawState;
 
 #define V3D_MAX_ATTRS       16
 #define V3D_SHADER_REC_LEN  32
 #define V3D_ATTR_REC_LEN    16
+/*
+ * GEOMETRY_SHADER_STATE_RECORD, common and 2x shader params before the GL
+ * shader state record
+ */
+#define V3D_GS_PREFIX_LEN   36
 
 typedef struct V3DDraw {
     V3DDrawState st;
     /* GL shader state record and attribute records, copied at bin time */
     uint8_t rec[V3D_SHADER_REC_LEN + V3D_MAX_ATTRS * V3D_ATTR_REC_LEN];
+    bool has_gs;
+    uint8_t gs[V3D_GS_PREFIX_LEN];
     uint8_t mode;               /* V3D_PRIM_* */
     bool indexed;
     bool restart;
@@ -201,10 +209,10 @@ void v3d_tlb_color_write(V3DTile *t, const V3DFrame *f,
 typedef struct V3DRender V3DRender;
 V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
                           V3DTile *tile, V3DBinList *bin);
-void v3d_render_tile(V3DRender *r, int tx, int ty);
+void v3d_render_tile(V3DRender *r, int tx, int ty, unsigned layer);
 void v3d_render_free(V3DRender *r);
 void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
                  V3DTFState *tf);
-uint32_t v3d_count_prims(V3DMem *mem, const V3DDraw *d);
+uint32_t v3d_count_prims(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d);
 
 #endif

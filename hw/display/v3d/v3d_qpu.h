@@ -32,6 +32,9 @@ typedef struct V3DQPUEnv {
                       bool has_cfg, uint32_t cfg);
     /* ldtlb/ldtlbu */
     void (*tlb_read)(V3DQPU *q, uint32_t *out, bool has_cfg, uint32_t cfg);
+    /* VPM input reads of geometry shaders (generic: row, column) */
+    uint32_t (*vpm_in)(V3DQPU *q, int lane, uint32_t row, uint32_t col,
+                       bool generic);
 } V3DQPUEnv;
 
 typedef struct V3DTMUState {

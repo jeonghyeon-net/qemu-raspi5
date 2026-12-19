@@ -439,6 +439,10 @@ static void bin_add_draw(CLReader *r, V3DBinList *bl, V3DDrawState *st,
     v3d_mem_read(r->mem, st->shader_rec, d.rec,
                  V3D_SHADER_REC_LEN +
                  MIN(st->num_attrs, V3D_MAX_ATTRS) * V3D_ATTR_REC_LEN);
+    if (st->gs_rec) {
+        d.has_gs = true;
+        v3d_mem_read(r->mem, st->gs_rec, d.gs, V3D_GS_PREFIX_LEN);
+    }
     d.mode = mode & 0xf;
     d.indexed = indexed;
     d.restart = restart;
@@ -466,8 +470,8 @@ static void bin_prim_counts(CLReader *r, V3DBinList *bl, const uint8_t *p)
     V3D71_PRIMITIVE_COUNTS_FEEDBACK_unpack(p, &v);
     for (; r->counted < bl->draws->len; r->counted++) {
         tf->counts[V3D_PC_WRITTEN] +=
-            v3d_count_prims(r->mem, &g_array_index(bl->draws, V3DDraw,
-                                                   r->counted));
+            v3d_count_prims(r->s, r->mem,
+                            &g_array_index(bl->draws, V3DDraw, r->counted));
     }
     switch (v.op) {
     case 0:     /* store */
@@ -538,14 +542,17 @@ void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
         case OP_GL_SHADER_STATE_TS_GS: {
             struct V3D71_GL_SHADER_STATE v;
             V3D71_GL_SHADER_STATE_unpack(p, &v);
-            if (p[0] != OP_GL_SHADER_STATE) {
+            if (p[0] != OP_GL_SHADER_STATE &&
+                p[0] != OP_GL_SHADER_STATE + 2) {
                 qemu_log_mask(LOG_UNIMP,
-                              "v3d: geometry/tessellation shaders not "
-                              "supported\n");
+                              "v3d: tessellation shaders not supported\n");
                 st->shader_rec = 0;
                 break;
             }
-            st->shader_rec = v.address;
+            /* with a geometry shader its state comes first */
+            st->gs_rec = p[0] == OP_GL_SHADER_STATE ? 0 : v.address;
+            st->shader_rec = v.address +
+                             (st->gs_rec ? V3D_GS_PREFIX_LEN : 0);
             st->num_attrs = v.number_of_attribute_arrays;
             break;
         }
@@ -686,7 +693,8 @@ typedef struct RenderCtx {
     uint32_t gtl_start, gtl_end;
     V3DBinList *bin;
     V3DRender *render;
-    bool layer0;
+    int layer;                  /* layer of the bin list being rendered */
+    uint32_t tl_block;          /* initial tile list block size, bytes */
     int tx, ty;
 } RenderCtx;
 
@@ -810,12 +818,12 @@ static bool tile_packet(RenderCtx *c, const uint8_t *p)
         return true;
     case OP_BRANCH_TO_IMPLICIT_TILE_LIST:
         render_finish_cfg(c);
-        if (c->bin && c->layer0 && c->bin->draws->len) {
+        if (c->bin && c->layer >= 0 && c->bin->draws->len) {
             if (!c->render) {
                 c->render = v3d_render_new(c->s, c->mem, &c->f, c->tile,
                                            c->bin);
             }
-            v3d_render_tile(c->render, c->tx, c->ty);
+            v3d_render_tile(c->render, c->tx, c->ty, c->layer);
         }
         return true;
     case OP_END_OF_LOADS:
@@ -907,11 +915,23 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
                     v3d_bin_release(s, used_bin, true);
                 }
                 c->bin = b;
-                c->layer0 = true;
+                c->layer = 0;
                 used_bin = b;
             } else if (used_bin) {
-                /* a further layer of the same frame: nothing binned */
-                c->layer0 = false;
+                /*
+                 * A further layer of the same frame: its tile lists follow
+                 * those of layer 0 in the tile allocation.
+                 */
+                uint32_t tw = c->frame_tw ? c->frame_tw :
+                              DIV_ROUND_UP(c->f.width, c->f.tile_w);
+                uint32_t th = c->frame_th ? c->frame_th :
+                              DIV_ROUND_UP(c->f.height, c->f.tile_h);
+                uint32_t stride = MAX(tw * th, 1u) *
+                                  (c->tl_block ? c->tl_block : 128);
+                uint32_t off = v.address - used_bin->key;
+                c->layer = v.address > used_bin->key && off % stride == 0 &&
+                           off / stride < used_bin->layers ?
+                           (int)(off / stride) : -1;
             } else {
                 c->bin = NULL;
             }
@@ -949,7 +969,12 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job)
             }
             break;
         }
-        case 126:   /* TILE_LIST_INITIAL_BLOCK_SIZE */
+        case 126: { /* TILE_LIST_INITIAL_BLOCK_SIZE */
+            struct V3D71_TILE_LIST_INITIAL_BLOCK_SIZE v;
+            V3D71_TILE_LIST_INITIAL_BLOCK_SIZE_unpack(p, &v);
+            c->tl_block = 64u << v.size_of_first_block_in_chained_tile_lists;
+            break;
+        }
         case 4:     /* FLUSH */
         case 7:     /* INCREMENT_SEMAPHORE */
         case 8:     /* WAIT_ON_SEMAPHORE */

@@ -46,6 +46,7 @@ typedef struct RPrim {
     uint32_t prim_id;
     uint8_t nv;
     bool back;
+    uint8_t layer;              /* framebuffer layer (geometry shaders) */
     uint16_t tx0, ty0, tx1, ty1;
 } RPrim;
 
@@ -53,6 +54,8 @@ typedef struct RDraw {
     const V3DDraw *d;
     struct V3D71_GL_SHADER_STATE_RECORD rec;
     struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD attr[V3D_MAX_ATTRS];
+    struct V3D71_GEOMETRY_SHADER_STATE_RECORD gs;
+    struct V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS gsc;
     unsigned nattr;
     unsigned nvary;             /* varyings per vertex */
     unsigned vary_row;          /* first varying row in the VS output */
@@ -392,6 +395,7 @@ typedef struct Assembly {
     uint32_t prim_id;
     int zmode;
     float gx, gy;
+    uint8_t layer;
 } Assembly;
 
 static bool vert_needs_cs(Assembly *as, uint32_t v)
@@ -497,7 +501,8 @@ static void add_prim(Assembly *as, int nv, const uint32_t *v, uint32_t prov)
     }
 
     if (!clip) {
-        RPrim p = { .nv = nv, .prov = as->vbase + prov, .prim_id = prim_id };
+        RPrim p = { .nv = nv, .prov = as->vbase + prov, .prim_id = prim_id,
+                    .layer = as->layer };
         memcpy(p.v, g, sizeof(uint32_t) * nv);
         if (nv == 3) {
             RVert *a = &g_array_index(rd->verts, RVert, g[0]);
@@ -545,7 +550,7 @@ static void add_prim(Assembly *as, int nv, const uint32_t *v, uint32_t prov)
         out[i] = emit_clipped_vert(as, &cv[i], src);
     }
     if (nv == 2) {
-        RPrim p = { .nv = 2, .v = { out[0], out[1] },
+        RPrim p = { .nv = 2, .v = { out[0], out[1] }, .layer = as->layer,
                     .prov = as->vbase + prov, .prim_id = prim_id };
         prim_bbox(as->r, rd, &p);
         g_array_append_val(rd->prims, p);
@@ -570,6 +575,7 @@ static void add_prim(Assembly *as, int nv, const uint32_t *v, uint32_t prov)
     }
     for (int i = 1; i + 1 < n; i++) {
         RPrim p = { .nv = 3, .v = { out[0], out[i], out[i + 1] },
+                    .layer = as->layer,
                     .prov = as->vbase + prov, .prim_id = prim_id,
                     .back = !front };
         prim_bbox(as->r, rd, &p);
@@ -658,6 +664,11 @@ static void rdraw_unpack(RDraw *rd)
     const V3DDraw *d = rd->d;
 
     V3D71_GL_SHADER_STATE_RECORD_unpack(d->rec, &rd->rec);
+    if (d->has_gs) {
+        V3D71_GEOMETRY_SHADER_STATE_RECORD_unpack(d->gs, &rd->gs);
+        V3D71_TESSELLATION_GEOMETRY_COMMON_PARAMS_unpack(
+            d->gs + V3D71_GEOMETRY_SHADER_STATE_RECORD_length, &rd->gsc);
+    }
     rd->nattr = MIN(d->st.num_attrs, V3D_MAX_ATTRS);
     for (unsigned a = 0; a < rd->nattr; a++) {
         V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack(
@@ -707,6 +718,9 @@ static uint32_t gather_vertices(V3DMem *mem, const V3DDraw *d,
     return nuniq;
 }
 
+static void prepare_draw_gs(V3DRender *r, RDraw *rd, const uint32_t *slot,
+                            const uint32_t *uniq, uint32_t nuniq);
+
 static void prepare_draw(V3DRender *r, RDraw *rd)
 {
     const V3DDraw *d = rd->d;
@@ -737,6 +751,13 @@ static void prepare_draw(V3DRender *r, RDraw *rd)
     /* Gather the vertex indices once; they are the same per instance */
     uint32_t *uniq = g_new(uint32_t, d->count);
     uint32_t nuniq = gather_vertices(r->mem, d, slot, uniq);
+
+    if (d->has_gs) {
+        prepare_draw_gs(r, rd, slot, uniq, nuniq);
+        g_free(uniq);
+        g_free(slot);
+        return;
+    }
 
     uint32_t *vs_out = g_new(uint32_t, (size_t)MAX(nuniq, 1) * rows);
     int zmode = (st->cfg >> 30) & 3;
@@ -1559,12 +1580,17 @@ static void raster_line(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
             lane_xy(bx, by, px, py);
             for (int l = 0; l < V3D_LANES; l++) {
                 float cx = px[l] + 0.5f - a->x, cy = py[l] + 0.5f - a->y;
-                float t = (cx * dx + cy * dy) / len2;
-                /* perpendicular distance along the minor axis */
-                float d = xmajor ? fabsf(cy - t * dy) : fabsf(cx - t * dx);
+                /* position along the major axis */
+                float t = xmajor ? cx / dx : cy / dy;
+                /*
+                 * Signed distance along the minor axis, half-open so a line
+                 * on a pixel boundary still covers one row (column)
+                 */
+                float d = xmajor ? cy - t * dy : cx - t * dx;
                 bool in = px[l] >= x0 && px[l] < x1 &&
                           py[l] >= y0 && py[l] < y1;
-                x->smask[l] = in && t >= 0.0f && t < 1.0f && d < hw;
+                x->smask[l] = in && t >= 0.0f && t < 1.0f && d >= -hw &&
+                              d < hw;
                 if (r->f->msaa) {
                     bool ovs = (rd->d->st.cfg >> 14) & 3;
                     x->smask[l] = 0;
@@ -1626,7 +1652,7 @@ V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
     return r;
 }
 
-void v3d_render_tile(V3DRender *r, int tx, int ty)
+void v3d_render_tile(V3DRender *r, int tx, int ty, unsigned layer)
 {
     FSCtx *x = g_new0(FSCtx, 1);
 
@@ -1645,7 +1671,8 @@ void v3d_render_tile(V3DRender *r, int tx, int ty)
         x->rd = rd;
         for (unsigned k = 0; k < rd->prims->len; k++) {
             RPrim *p = &g_array_index(rd->prims, RPrim, k);
-            if (tx < p->tx0 || tx > p->tx1 || ty < p->ty0 || ty > p->ty1) {
+            if (tx < p->tx0 || tx > p->tx1 || ty < p->ty0 || ty > p->ty1 ||
+                p->layer != layer) {
                 continue;
             }
             x->p = p;
@@ -1777,9 +1804,16 @@ static void count_prim(void *opaque, unsigned nv, const uint32_t *v)
 }
 
 /* Number of primitives a draw generates (all instances) */
-uint32_t v3d_count_prims(V3DMem *mem, const V3DDraw *d)
+static uint32_t gs_count_prims(BCM2712V3DState *s, V3DMem *mem,
+                               const V3DDraw *d);
+
+uint32_t v3d_count_prims(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d)
 {
     uint32_t n = 0, *slot;
+
+    if (d->has_gs) {
+        return gs_count_prims(s, mem, d);
+    }
 
     if (!d->indexed || !d->restart) {
         uint32_t c = d->count, per;
@@ -1863,6 +1897,9 @@ static void tf_prim(void *opaque, unsigned nv, const uint32_t *v)
  * The specs index the coordinate shader's VPM output (Xc, Yc, Zc, Wc, Xs,
  * Ys, [point size], varyings).
  */
+static void gs_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
+                       V3DTFState *tf);
+
 void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
                  V3DTFState *tf)
 {
@@ -1870,6 +1907,10 @@ void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
     V3DRender r = { .s = s, .mem = mem };
     unsigned rows = 1;
 
+    if (d->has_gs) {
+        gs_tf_draw(s, mem, d, tf);
+        return;
+    }
     for (unsigned i = 0; i < tf->nspecs; i++) {
         rows = MAX(rows, tf->spec[i].first + tf->spec[i].count);
     }
@@ -1897,4 +1938,457 @@ void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
     g_free(slot);
     g_free(r.vpm_in);
     g_free(r.vpm_out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Geometry shaders */
+
+#define GS_VPM_ROWS     2048    /* output header and vertices of a lane */
+#define GS_IN_ROWS      64      /* VS output words per vertex read by a GS */
+
+typedef struct GSPrim {
+    uint8_t nv, layer;
+    uint32_t v[3];              /* output vertices */
+    uint32_t prov;              /* provoking vertex */
+} GSPrim;
+
+typedef struct GSOut {
+    GArray *data;               /* uint32_t, vsize words per vertex */
+    unsigned vsize;
+    uint32_t nverts;
+    GArray *prims;              /* GSPrim */
+} GSOut;
+
+typedef struct GSIn {
+    const uint32_t *vs_out;     /* GS_IN_ROWS words per vertex */
+    const uint32_t *pv;         /* nin vertices per input primitive */
+    unsigned nin;
+    uint32_t nprims;
+    uint32_t first;             /* input primitive of lane 0 */
+} GSIn;
+
+static uint32_t gs_vpm_in(V3DQPU *q, int l, uint32_t row, uint32_t col,
+                          bool generic)
+{
+    GSIn *g = q->opaque;
+
+    if (!generic) {
+        /* the primitive ID is in the first word of the input header */
+        return row == 0 ? g->first + l : 0;
+    }
+    if (col >= g->nin || row >= GS_IN_ROWS || g->first + l >= g->nprims) {
+        return 0;
+    }
+    uint32_t v = g->pv[(g->first + l) * g->nin + col];
+    return g->vs_out[(size_t)v * GS_IN_ROWS + row];
+}
+
+static const V3DQPUEnv gs_env = {
+    .vpm_in = gs_vpm_in,
+};
+
+/* Input primitives of a draw as the geometry shader sees them */
+static unsigned gs_in_verts(uint8_t mode)
+{
+    static const uint8_t n[16] = {
+        1, 2, 2, 2, 3, 3, 3, 0, 4, 4, 6, 6, 0, 0, 0, 0,
+    };
+    return n[mode & 15];
+}
+
+static void gs_collect(void *opaque, unsigned nv, const uint32_t *v)
+{
+    g_array_append_vals(opaque, v, nv);
+}
+
+static void gs_inputs(const uint32_t *slot, uint32_t count, uint8_t mode,
+                      bool first_pv, GArray *pv)
+{
+    uint32_t start = 0;
+
+    if (mode < 7) {
+        decompose(slot, count, mode, first_pv, gs_collect, pv);
+        return;
+    }
+    while (start < count) {
+        uint32_t end = start;
+        while (end < count && slot[end] != RESTART_SLOT) {
+            end++;
+        }
+        const uint32_t *s = slot + start;
+        uint32_t n = end - start;
+        switch (mode) {
+        case 8:     /* lines with adjacency */
+            for (uint32_t i = 0; i + 3 < n; i += 4) {
+                g_array_append_vals(pv, &s[i], 4);
+            }
+            break;
+        case 9:     /* line strip with adjacency */
+            for (uint32_t i = 0; i + 3 < n; i++) {
+                g_array_append_vals(pv, &s[i], 4);
+            }
+            break;
+        case 10:    /* triangles with adjacency */
+            for (uint32_t i = 0; i + 5 < n; i += 6) {
+                g_array_append_vals(pv, &s[i], 6);
+            }
+            break;
+        case 11: {  /* triangle strip with adjacency (GL table 10.1) */
+            uint32_t nt = n >= 6 ? (n - 4) / 2 : 0;
+            for (uint32_t i = 0; i < nt; i++) {
+                uint32_t v[6], j = 2 * i;
+                bool odd = i & 1;
+                v[0] = odd ? j + 2 : j;
+                v[2] = odd ? j : j + 2;
+                v[4] = j + 4;
+                v[1] = i == 0 ? 1 : j - 2;
+                if (nt == 1) {
+                    v[3] = 5;
+                    v[5] = 3;
+                } else if (i == 0) {
+                    v[3] = 6;
+                    v[5] = 3;
+                } else if (i == nt - 1) {
+                    v[3] = odd ? j + 3 : j + 5;
+                    v[5] = odd ? j + 5 : j + 3;
+                } else {
+                    v[3] = odd ? j + 3 : j + 6;
+                    v[5] = odd ? j + 6 : j + 3;
+                }
+                for (int k = 0; k < 6; k++) {
+                    v[k] = s[v[k]];
+                }
+                g_array_append_vals(pv, v, 6);
+            }
+            break;
+        }
+        default:
+            qemu_log_mask(LOG_UNIMP, "v3d: GS input primitive %u\n", mode);
+            return;
+        }
+        start = end + 1;
+    }
+}
+
+/* Collect the vertices of one GS lane into output primitives */
+static void gs_parse(uint32_t (*vpm)[V3D_LANES], int l, unsigned fmt,
+                     bool first_pv, GSOut *out)
+{
+    uint32_t h0 = vpm[0][l];
+    unsigned count = h0 >> 16, hsize = h0 & 0xffff;
+    uint32_t strip[3];
+    unsigned len = 0;
+
+    for (unsigned k = 0; k < count && 1 + k < hsize; k++) {
+        uint32_t vh = vpm[1 + k][l];
+        unsigned dlen = (vh >> 8) & 0xff, layer = (vh >> 16) & 0xff;
+        unsigned base = hsize + k * dlen;
+        uint32_t v;
+
+        if (!dlen || base + dlen > GS_VPM_ROWS) {
+            break;
+        }
+        if (vh & 1) {
+            len = 0;            /* a new primitive (strip) starts */
+        }
+        if (!out->vsize) {
+            out->vsize = dlen;
+        }
+        for (unsigned j = 0; j < out->vsize; j++) {
+            uint32_t w = j < dlen ? vpm[base + j][l] : 0;
+            g_array_append_val(out->data, w);
+        }
+        v = out->nverts++;
+
+        GSPrim p = { .layer = layer };
+        if (len < 3) {
+            strip[len] = v;
+        } else {
+            strip[0] = strip[1];
+            strip[1] = strip[2];
+            strip[2] = v;
+        }
+        len++;
+        switch (fmt) {
+        case 0:     /* points */
+            p.nv = 1;
+            p.v[0] = p.prov = v;
+            break;
+        case 1:     /* line strip */
+            if (len < 2) {
+                continue;
+            }
+            p.nv = 2;
+            p.v[0] = strip[MIN(len, 3) - 2];
+            p.v[1] = v;
+            p.prov = first_pv ? p.v[0] : v;
+            break;
+        default:    /* triangle strip, keeping the winding */
+            if (len < 3) {
+                continue;
+            }
+            p.nv = 3;
+            if ((len - 3) & 1) {
+                p.v[0] = strip[1];
+                p.v[1] = strip[0];
+            } else {
+                p.v[0] = strip[0];
+                p.v[1] = strip[1];
+            }
+            p.v[2] = v;
+            p.prov = first_pv ? strip[0] : v;
+            break;
+        }
+        g_array_append_val(out->prims, p);
+    }
+}
+
+/*
+ * Run the geometry shader (bin or render mode) over the input primitives
+ * pv of one instance; vs_out holds the outputs of the shaded vertices.
+ */
+static void gs_run(V3DRender *r, RDraw *rd, bool bin, const uint32_t *vs_out,
+                   GArray *pv, unsigned nin, GSOut *out)
+{
+    const struct V3D71_GEOMETRY_SHADER_STATE_RECORD *g = &rd->gs;
+    unsigned ninv = MAX(rd->gsc.geometry_shader_instances, 1);
+    uint32_t nprims = nin ? pv->len / nin : 0;
+    uint32_t pc = bin ? g->geometry_bin_mode_shader_code_address
+                      : g->geometry_render_mode_shader_code_address;
+    uint32_t unif = bin ? g->geometry_bin_mode_shader_uniforms_address
+                        : g->geometry_render_mode_shader_uniforms_address;
+    bool single = bin ?
+        g->geometry_bin_mode_shader_start_in_final_thread_section :
+        g->geometry_render_mode_shader_start_in_final_thread_section;
+    bool first_pv = rd->d->st.cfg & (1u << 29);
+    size_t lane_buf = sizeof(uint32_t) * V3D_LANES * GS_VPM_ROWS;
+    uint32_t (*vpm)[V3D_LANES] = g_malloc(lane_buf * ninv);
+    V3DQPU *q = g_new(V3DQPU, 1);
+    GSIn in = { .vs_out = vs_out, .pv = (const uint32_t *)pv->data,
+                .nin = nin, .nprims = nprims };
+
+    for (uint32_t base = 0; base < nprims; base += V3D_LANES) {
+        unsigned cnt = MIN(V3D_LANES, nprims - base);
+
+        in.first = base;
+        for (unsigned inv = 0; inv < ninv; inv++) {
+            uint32_t (*o)[V3D_LANES] = vpm + inv * GS_VPM_ROWS;
+            memset(o, 0, lane_buf);
+            v3d_qpu_init(q, r->s, r->mem, V3D_STAGE_GS, pc, unif, single);
+            q->env = &gs_env;
+            q->opaque = &in;
+            q->valid = (1u << cnt) - 1;
+            q->iid = inv;
+            q->vpm_out = o;
+            q->vpm_out_rows = GS_VPM_ROWS;
+            if (!v3d_qpu_run(q, VS_BUDGET) || !q->ended) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "v3d: geometry shader at 0x%08x did not "
+                              "finish\n", pc);
+            }
+        }
+        /* primitives in order, the invocations of each one in turn */
+        for (unsigned l = 0; l < cnt; l++) {
+            for (unsigned inv = 0; inv < ninv; inv++) {
+                gs_parse(vpm + inv * GS_VPM_ROWS, l,
+                         rd->gsc.geometry_shader_output_format, first_pv,
+                         out);
+            }
+        }
+    }
+    g_free(q);
+    g_free(vpm);
+}
+
+static void gs_out_init(GSOut *o)
+{
+    o->data = g_array_new(false, false, sizeof(uint32_t));
+    o->prims = g_array_new(false, false, sizeof(GSPrim));
+    o->vsize = 0;
+    o->nverts = 0;
+}
+
+static void gs_out_reset(GSOut *o)
+{
+    g_array_set_size(o->data, 0);
+    g_array_set_size(o->prims, 0);
+    o->vsize = 0;
+    o->nverts = 0;
+}
+
+static void gs_out_free(GSOut *o)
+{
+    g_array_free(o->data, true);
+    g_array_free(o->prims, true);
+}
+
+/* Render: shade, run both geometry shader variants and assemble */
+static void prepare_draw_gs(V3DRender *r, RDraw *rd, const uint32_t *slot,
+                            const uint32_t *uniq, uint32_t nuniq)
+{
+    const V3DDraw *d = rd->d;
+    const V3DDrawState *st = &d->st;
+    bool first_pv = st->cfg & (1u << 29);
+    unsigned nin = gs_in_verts(d->mode);
+    GArray *pv = g_array_new(false, false, sizeof(uint32_t));
+    uint32_t *vs_out = g_new0(uint32_t, (size_t)MAX(nuniq, 1) * GS_IN_ROWS);
+    uint32_t *cs_out = g_new0(uint32_t, (size_t)MAX(nuniq, 1) * GS_IN_ROWS);
+    int zmode = (st->cfg >> 30) & 3;
+    GSOut ro, bo;
+
+    if (!nin) {
+        qemu_log_mask(LOG_UNIMP, "v3d: GS with primitive mode %u\n",
+                      d->mode);
+        goto out;
+    }
+    gs_inputs(slot, d->count, d->mode, first_pv, pv);
+    gs_out_init(&ro);
+    gs_out_init(&bo);
+    for (uint32_t inst = 0; inst < d->instances; inst++) {
+        uint32_t iid = d->first_instance_id + inst;
+
+        shade_vertices(r, rd, false, uniq, nuniq, iid, GS_IN_ROWS, vs_out);
+        shade_vertices(r, rd, true, uniq, nuniq, iid, GS_IN_ROWS, cs_out);
+        gs_out_reset(&ro);
+        gs_out_reset(&bo);
+        gs_run(r, rd, false, vs_out, pv, nin, &ro);
+        gs_run(r, rd, true, cs_out, pv, nin, &bo);
+
+        const uint32_t *rv = (const uint32_t *)ro.data->data;
+        Assembly as = {
+            .r = r, .rd = rd, .vbase = rd->verts->len, .nverts = ro.nverts,
+            .vs_out = rv, .vs_rows = ro.vsize, .iid = iid,
+            .zmode = zmode == 3 ? 1 : zmode,
+        };
+        as.gx = st->vp_half_w ? GUARDBAND_PX * 64.0f / fabsf(st->vp_half_w)
+                              : 1e6f;
+        as.gy = st->vp_half_h ? GUARDBAND_PX * 64.0f / fabsf(st->vp_half_h)
+                              : 1e6f;
+        if (bo.nverts == ro.nverts && bo.vsize >= 4) {
+            /* clip coordinates from the bin mode shader */
+            as.cs_out = g_new(uint32_t, (size_t)MAX(ro.nverts, 1) * 4);
+            for (uint32_t v = 0; v < bo.nverts; v++) {
+                memcpy(&as.cs_out[v * 4],
+                       &g_array_index(bo.data, uint32_t, v * bo.vsize),
+                       sizeof(uint32_t) * 4);
+            }
+        } else if (bo.nverts != ro.nverts) {
+            qemu_log_mask(LOG_GUEST_ERROR, "v3d: GS bin/render outputs "
+                          "differ (%u/%u vertices)\n", bo.nverts, ro.nverts);
+        }
+        for (uint32_t v = 0; v < ro.nverts; v++) {
+            const uint32_t *o = &rv[v * ro.vsize];
+            uint32_t vary[V3D_MAX_VARYINGS] = { 0 };
+            RVert vt;
+            vt.x = (int32_t)o[0] / 64.0f + st->vp_x;
+            vt.y = (int32_t)o[1] / 64.0f + st->vp_y;
+            vt.z = v3d_uif(o[2]);
+            vt.invw = v3d_uif(o[3]);
+            vt.psize = rd->rec.point_size_in_shaded_vertex_data ?
+                       v3d_uif(o[4]) : st->point_size;
+            g_array_append_val(rd->verts, vt);
+            for (unsigned i = 0; i < rd->nvary && i < V3D_MAX_VARYINGS; i++) {
+                if (rd->vary_row + i < ro.vsize) {
+                    vary[i] = o[rd->vary_row + i];
+                }
+            }
+            g_array_append_vals(rd->vary, vary, rd->nvary);
+        }
+        v3d_dbg(r->s, V3D_DBG_CL, "gs draw: fmt %u, %u/%u verts (%u/%u "
+                "words), %u prims\n", rd->gsc.geometry_shader_output_format,
+                ro.nverts, bo.nverts, ro.vsize, bo.vsize, ro.prims->len);
+        for (unsigned k = 0; k < ro.prims->len; k++) {
+            GSPrim *p = &g_array_index(ro.prims, GSPrim, k);
+            as.layer = p->layer;
+            add_prim(&as, p->nv, p->v, p->prov);
+        }
+        g_free(as.cs_out);
+    }
+    gs_out_free(&ro);
+    gs_out_free(&bo);
+out:
+    g_array_free(pv, true);
+    g_free(vs_out);
+    g_free(cs_out);
+}
+
+/* Bin mode geometry shader outputs of a whole draw */
+static void gs_bin_outputs(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
+                           void (*fn)(void *, GSOut *), void *opaque)
+{
+    RDraw rd = { .d = d };
+    V3DRender r = { .s = s, .mem = mem };
+    unsigned nin = gs_in_verts(d->mode);
+
+    if (!nin || !d->count) {
+        return;
+    }
+    rdraw_unpack(&rd);
+    r.vpm_in = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+    r.vpm_out = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+
+    uint32_t *slot = g_new(uint32_t, d->count);
+    uint32_t *uniq = g_new(uint32_t, d->count);
+    uint32_t nuniq = gather_vertices(mem, d, slot, uniq);
+    uint32_t *cs = g_new0(uint32_t, (size_t)MAX(nuniq, 1) * GS_IN_ROWS);
+    GArray *pv = g_array_new(false, false, sizeof(uint32_t));
+    GSOut bo;
+
+    gs_inputs(slot, d->count, d->mode, d->st.cfg & (1u << 29), pv);
+    gs_out_init(&bo);
+    for (uint32_t inst = 0; inst < d->instances; inst++) {
+        shade_vertices(&r, &rd, true, uniq, nuniq,
+                       d->first_instance_id + inst, GS_IN_ROWS, cs);
+        gs_out_reset(&bo);
+        gs_run(&r, &rd, true, cs, pv, nin, &bo);
+        fn(opaque, &bo);
+    }
+    gs_out_free(&bo);
+    g_array_free(pv, true);
+    g_free(cs);
+    g_free(uniq);
+    g_free(slot);
+    g_free(r.vpm_in);
+    g_free(r.vpm_out);
+}
+
+static void gs_count_fn(void *opaque, GSOut *o)
+{
+    *(uint32_t *)opaque += o->prims->len;
+}
+
+static uint32_t gs_count_prims(BCM2712V3DState *s, V3DMem *mem,
+                               const V3DDraw *d)
+{
+    uint32_t n = 0;
+
+    gs_bin_outputs(s, mem, d, gs_count_fn, &n);
+    return n;
+}
+
+static void gs_tf_fn(void *opaque, GSOut *o)
+{
+    TFCtx *c = opaque;
+    unsigned need = 0;
+
+    for (unsigned i = 0; i < c->tf->nspecs; i++) {
+        need = MAX(need, c->tf->spec[i].first + c->tf->spec[i].count);
+    }
+    if (need > o->vsize) {
+        return;
+    }
+    c->out = (const uint32_t *)o->data->data;
+    c->rows = o->vsize;
+    for (unsigned k = 0; k < o->prims->len; k++) {
+        GSPrim *p = &g_array_index(o->prims, GSPrim, k);
+        tf_prim(c, p->nv, p->v);
+    }
+}
+
+static void gs_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
+                       V3DTFState *tf)
+{
+    TFCtx c = { .mem = mem, .tf = tf };
+
+    gs_bin_outputs(s, mem, d, gs_tf_fn, &c);
 }

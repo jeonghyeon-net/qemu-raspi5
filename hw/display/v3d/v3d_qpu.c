@@ -918,6 +918,10 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
         bool out = op == V3D_QPU_A_LDVPMV_OUT || op == V3D_QPU_A_LDVPMD_OUT;
         uint32_t (*seg)[V3D_LANES] = out ? q->vpm_out : q->vpm_in;
         unsigned rows = out ? q->vpm_out_rows : q->vpm_in_rows;
+        if (!out && op != V3D_QPU_A_LDVPMP && q->env && q->env->vpm_in) {
+            LANES o->v[l] = q->env->vpm_in(q, l, a[l], 0, false);
+            break;
+        }
         LANES {
             uint32_t row = a[l];
             o->v[l] = seg && row < rows ? seg[row][l] : 0;
@@ -930,6 +934,10 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
         bool out = op == V3D_QPU_A_LDVPMG_OUT;
         uint32_t (*seg)[V3D_LANES] = out ? q->vpm_out : q->vpm_in;
         unsigned rows = out ? q->vpm_out_rows : q->vpm_in_rows;
+        if (!out && q->env && q->env->vpm_in) {
+            LANES o->v[l] = q->env->vpm_in(q, l, a[l], b[l], true);
+            break;
+        }
         LANES {
             uint32_t row = a[l], col = b[l] & 15;
             o->v[l] = seg && row < rows ? seg[row][col] : 0;
