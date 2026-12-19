@@ -656,14 +656,39 @@ static bool bcm2712_fw_rev_1_1(BCM2712FirmwareState *s)
     return (s->board_rev & 0xf) >= 1;
 }
 
+/* A config.txt setting in MHz, within what the firmware accepts */
+static uint32_t bcm2712_fw_setting_mhz(BCM2712FirmwareState *s,
+                                       const char *key, uint32_t dflt)
+{
+    int64_t n;
+
+    for (gint i = s->settings ? s->settings->len - 2 : -1; i >= 0; i -= 2) {
+        if (!strcmp(g_ptr_array_index(s->settings, i), key)) {
+            if (qemu_strtoi64(g_ptr_array_index(s->settings, i + 1), NULL,
+                              0, &n) == 0 && n >= 100 && n <= 4000) {
+                return MHZ(n);
+            }
+            break;
+        }
+    }
+    return dflt;
+}
+
 /*
  * The clock's top rate: the 2026 firmware lets V3D run at 1150 MHz on
- * revision 1.1 boards ("v3d_freq=1150" in their get_config dumps)
+ * revision 1.1 boards ("v3d_freq=1150" in their get_config dumps); the
+ * ARM's follows arm_freq, which is how a Pi 5 is overclocked (cpufreq
+ * then offers up to 2.8 GHz with arm_freq=2800).
  */
 static uint32_t bcm2712_fw_clock_max(BCM2712FirmwareState *s, int clk)
 {
     if (clk == CLK_V3D && bcm2712_fw_rev_1_1(s)) {
         return MHZ(1150);
+    }
+    if (clk == CLK_ARM) {
+        return MAX(bcm2712_fw_setting_mhz(s, "arm_freq",
+                                          bcm2712_fw_clocks[clk].max),
+                   bcm2712_fw_clocks[clk].min);
     }
     return bcm2712_fw_clocks[clk].max;
 }
@@ -678,7 +703,7 @@ static uint32_t bcm2712_fw_clock_max(BCM2712FirmwareState *s, int clk)
 static uint32_t bcm2712_fw_vcore(BCM2712FirmwareState *s)
 {
     uint64_t lo = bcm2712_fw_clocks[CLK_ARM].min;
-    uint64_t hi = bcm2712_fw_clocks[CLK_ARM].max;
+    uint64_t hi = MAX(bcm2712_fw_clock_max(s, CLK_ARM), lo + 1);
     uint64_t f = MIN(MAX(s->clk_rate[CLK_ARM], lo), hi);
 
     return VCORE_MIN_UV + (f - lo) * (VCORE_MAX_UV - VCORE_MIN_UV) / (hi - lo);
@@ -741,7 +766,7 @@ static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
     } ints[] = {
         { "arm_64bit", 1 },
         { "arm_boost", 1 },
-        { "arm_freq", bcm2712_fw_clocks[CLK_ARM].max / MHZ(1) },
+        { "arm_freq", bcm2712_fw_clock_max(s, CLK_ARM) / MHZ(1) },
         { "arm_freq_min", bcm2712_fw_clocks[CLK_ARM].min / MHZ(1) },
         { "arm_peri_high", 1 },
         { "audio_pwm_mode", 2 },
@@ -1934,6 +1959,9 @@ static void bcm2712_fw_reset_hold(Object *obj, ResetType type)
     s->addr = 0;
     for (int i = 0; i < BCM2712_FW_NUM_CLOCKS; i++) {
         s->clk_rate[i] = bcm2712_fw_clocks[i].rate;
+        if (i == CLK_ARM) {         /* it boots at arm_freq */
+            s->clk_rate[i] = bcm2712_fw_clock_max(s, i);
+        }
         s->clk_on = deposit32(s->clk_on, i, 1, bcm2712_fw_clocks[i].on);
     }
     s->domain_on = BIT(DOMAIN_ARM);
