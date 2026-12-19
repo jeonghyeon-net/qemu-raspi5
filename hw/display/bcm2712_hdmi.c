@@ -14,8 +14,7 @@
  *  - RAM_PACKET_STATUS reporting the infoframes RAM_PACKET_CONFIG enables;
  *  - FIFO_CTL.RECENTER_DONE and SCHEDULER_CONTROL.HDMI_ACTIVE answering
  *    at once;
- *  - CEC transmissions completing at once, unacknowledged (no CEC device
- *    on the bus), with the cec-tx interrupt;
+ *  - the CEC controller, with a virtual TV on the bus (see below);
  *  - the pixel (TMDS character) rate recovered from the PHY PLL set-up
  *    (RM_OFFSET and PLL_VCOCLK_DIV) so the pixel valve can pace vblanks;
  *  - an EDID responder on the port's DDC bus: a 1920x1080@60 HDMI monitor
@@ -32,6 +31,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/ctype.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/display/bcm2712_hdmi.h"
@@ -40,6 +41,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
+#include "trace.h"
 
 static const uint32_t bcm2712_hdmi_mr_size[BCM2712_HDMI_NUM_MR] = {
     [BCM2712_HDMI_MR_CORE] = 0x300,
@@ -74,11 +76,6 @@ static const char *const bcm2712_hdmi_mr_name[BCM2712_HDMI_NUM_MR] = {
 #define RM_OFFSET                   0x018
 #define  RM_OFFSET_OFFSET_MASK      0x7fffffff
 #define HDMI_REFCLK_HZ              54000000ULL
-
-/* "cec" */
-#define CEC_CNTRL_1                 0x010
-#define  CEC_TX_STATUS_GOOD         BIT(30)
-#define  CEC_START_XMIT_BEGIN       BIT(20)
 
 /* "hd" (shared) */
 #define HD_DVP_CTL                  0x000
@@ -425,6 +422,546 @@ static void bcm2712_hdmi_pulse(BCM2712HDMIState *s, int n)
     qemu_irq_pulse(s->irq[n]);
 }
 
+/* ---------------------------------------------------------------------- */
+/* CEC: the controller and a virtual TV on the bus */
+
+/*
+ * One message at a time goes over the CEC line: the controller's
+ * transmission (TX_DATA, CNTRL_1 MESSAGE_LENGTH and START_XMIT_BEGIN)
+ * or one of the TV's.  Each takes as long as on the wire (a 4.5 ms start
+ * bit and 24 ms per byte), then the cec-tx interrupt reports whether a
+ * follower acknowledged it (TX_STATUS_GOOD; broadcasts always are), or
+ * a message for the controller's logical address (CNTRL_1 ADDR) or a
+ * broadcast lands in RX_DATA with the cec-rx interrupt, and the receiver
+ * stays off until CLEAR_RECEIVE_OFF.  CNTRL_5's TX/RX_SW_RESET hold the
+ * controller off the bus.
+ *
+ * The TV (logical address 0, physical address 0.0.0.0, while a monitor
+ * is plugged in and "cec-tv" is on) acknowledges what is sent to it and
+ * answers as a CEC 2.0 TV would: physical address, OSD name, CEC
+ * version, vendor id, power status, features, menu language, current
+ * latency, and <Feature Abort> for what it does not support.  It turns
+ * on with <Image View On>/<Text View On> and off with <Standby>
+ * (broadcasting its new power status), follows <Active Source>, and
+ * goes back to its own tuner on <Inactive Source>.  "cec-key" makes it
+ * send a remote control key press (<User Control Pressed>, then <User
+ * Control Released>) to the device on this port; "cec-send" sends any
+ * message (hex bytes, header included).
+ */
+#define CEC_CNTRL_1                 0x010
+#define  CEC_TX_EOM                 BIT(31)
+#define  CEC_TX_STATUS_GOOD         BIT(30)
+#define  CEC_RX_EOM                 BIT(29)
+#define  CEC_RX_STATUS_GOOD         BIT(28)
+#define  CEC_REC_WRD_CNT_SHIFT      24
+#define  CEC_REC_WRD_CNT_MASK       (0xfu << CEC_REC_WRD_CNT_SHIFT)
+#define  CEC_CLEAR_RECEIVE_OFF      BIT(21)
+#define  CEC_START_XMIT_BEGIN       BIT(20)
+#define  CEC_MESSAGE_LENGTH_SHIFT   16
+#define  CEC_ADDR_SHIFT             12
+#define CEC_CNTRL_5                 0x020
+#define  CEC_TX_SW_RESET            BIT(27)
+#define  CEC_RX_SW_RESET            BIT(26)
+#define  CEC_RX_CEC_INT             BIT(23)
+#define CEC_TX_DATA_1               0x028
+#define CEC_RX_DATA_1               0x038
+
+#define CEC_START_NS                (4500 * SCALE_US)
+#define CEC_BYTE_NS                 (24 * SCALE_MS)
+#define CEC_TV_DELAY_NS             (20 * SCALE_MS)     /* to reply */
+#define CEC_KEY_HOLD_NS             (200 * SCALE_MS)
+
+#define CEC_LA_TV                   0
+#define CEC_LA_BROADCAST            15
+
+/* opcodes the TV deals with */
+#define CEC_FEATURE_ABORT           0x00
+#define CEC_IMAGE_VIEW_ON           0x04
+#define CEC_TEXT_VIEW_ON            0x0d
+#define CEC_SET_MENU_LANGUAGE       0x32
+#define CEC_STANDBY                 0x36
+#define CEC_USER_CONTROL_PRESSED    0x44
+#define CEC_USER_CONTROL_RELEASED   0x45
+#define CEC_GIVE_OSD_NAME           0x46
+#define CEC_SET_SYSTEM_AUDIO_MODE   0x72
+#define CEC_SYSTEM_AUDIO_MODE_STATUS 0x7e
+#define CEC_SET_OSD_NAME            0x47
+#define CEC_ROUTING_CHANGE          0x80
+#define CEC_ROUTING_INFORMATION     0x81
+#define CEC_ACTIVE_SOURCE           0x82
+#define CEC_GIVE_PHYSICAL_ADDR      0x83
+#define CEC_REPORT_PHYSICAL_ADDR    0x84
+#define CEC_REQUEST_ACTIVE_SOURCE   0x85
+#define CEC_SET_STREAM_PATH         0x86
+#define CEC_DEVICE_VENDOR_ID        0x87
+#define CEC_GIVE_DEVICE_VENDOR_ID   0x8c
+#define CEC_MENU_STATUS             0x8e
+#define CEC_GIVE_DEVICE_POWER_STATUS 0x8f
+#define CEC_REPORT_POWER_STATUS     0x90
+#define CEC_GET_MENU_LANGUAGE       0x91
+#define CEC_INACTIVE_SOURCE         0x9d
+#define CEC_CEC_VERSION             0x9e
+#define CEC_GET_CEC_VERSION         0x9f
+#define CEC_REPORT_FEATURES         0xa6
+#define CEC_GIVE_FEATURES           0xa5
+#define CEC_REQUEST_CURRENT_LATENCY 0xa7
+#define CEC_REPORT_CURRENT_LATENCY  0xa8
+#define CEC_ABORT                   0xff
+
+#define CEC_ABORT_UNRECOGNIZED      0
+#define CEC_ABORT_REFUSED           4
+
+#define CEC_VERSION_2_0             0x06
+#define CEC_TV_OSD_NAME             "QEMU TV"
+
+static bool bcm2712_hdmi_cec_tv_present(BCM2712HDMIState *s)
+{
+    return s->cec_tv && s->connected;
+}
+
+static bool bcm2712_hdmi_cec_enabled(BCM2712HDMIState *s)
+{
+    return !(s->regs[BCM2712_HDMI_MR_CEC][CEC_CNTRL_5 / 4] &
+             (CEC_TX_SW_RESET | CEC_RX_SW_RESET));
+}
+
+static unsigned bcm2712_hdmi_cec_la(BCM2712HDMIState *s)
+{
+    return extract32(s->regs[BCM2712_HDMI_MR_CEC][CEC_CNTRL_1 / 4],
+                     CEC_ADDR_SHIFT, 4);
+}
+
+static void bcm2712_hdmi_cec_schedule(BCM2712HDMIState *s);
+
+/* The TV queues a message (header from the TV to @dest) */
+static void bcm2712_hdmi_cec_tv_send(BCM2712HDMIState *s, unsigned dest,
+                                     const uint8_t *data, unsigned len)
+{
+    BCM2712HDMICECMsg *m;
+
+    if (s->cec_queue_len == BCM2712_HDMI_CEC_QUEUE || len > 15) {
+        return;
+    }
+    m = &s->cec_queue[(s->cec_queue_head + s->cec_queue_len++) %
+                      BCM2712_HDMI_CEC_QUEUE];
+    m->len = len + 1;
+    m->msg[0] = CEC_LA_TV << 4 | dest;
+    memcpy(&m->msg[1], data, len);
+    bcm2712_hdmi_cec_schedule(s);
+}
+
+/* CEC 2.0: a power state change is broadcast */
+static void bcm2712_hdmi_cec_tv_power(BCM2712HDMIState *s, bool on)
+{
+    uint8_t m[] = { CEC_REPORT_POWER_STATUS, on ? 0 : 1 };
+
+    if (s->cec_tv_on != on) {
+        s->cec_tv_on = on;
+        bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, m, sizeof(m));
+    }
+}
+
+static void bcm2712_hdmi_cec_tv_report_pa(BCM2712HDMIState *s)
+{
+    /* physical address 0.0.0.0, primary device type TV */
+    static const uint8_t m[] = { CEC_REPORT_PHYSICAL_ADDR, 0x00, 0x00, 0 };
+
+    bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, m, sizeof(m));
+}
+
+/* The TV takes a message the controller sent */
+static void bcm2712_hdmi_cec_tv_receive(BCM2712HDMIState *s,
+                                        const uint8_t *msg, unsigned len)
+{
+    unsigned from = msg[0] >> 4, to = msg[0] & 0xf;
+    bool directed = to == CEC_LA_TV;
+    uint8_t op, r[16];
+
+    if (len < 2 || from == CEC_LA_BROADCAST) {
+        return;                 /* a poll, or from no one */
+    }
+    op = msg[1];
+    switch (op) {
+    case CEC_GIVE_PHYSICAL_ADDR:
+        if (directed) {
+            bcm2712_hdmi_cec_tv_report_pa(s);
+        }
+        return;
+    case CEC_GIVE_OSD_NAME:
+        if (directed) {
+            r[0] = CEC_SET_OSD_NAME;
+            memcpy(&r[1], CEC_TV_OSD_NAME, strlen(CEC_TV_OSD_NAME));
+            bcm2712_hdmi_cec_tv_send(s, from, r,
+                                     1 + strlen(CEC_TV_OSD_NAME));
+        }
+        return;
+    case CEC_GET_CEC_VERSION:
+        if (directed) {
+            r[0] = CEC_CEC_VERSION;
+            r[1] = CEC_VERSION_2_0;
+            bcm2712_hdmi_cec_tv_send(s, from, r, 2);
+        }
+        return;
+    case CEC_GIVE_DEVICE_POWER_STATUS:
+        if (directed) {
+            r[0] = CEC_REPORT_POWER_STATUS;
+            r[1] = s->cec_tv_on ? 0 : 1;        /* on / standby */
+            bcm2712_hdmi_cec_tv_send(s, from, r, 2);
+        }
+        return;
+    case CEC_GIVE_DEVICE_VENDOR_ID:
+        if (directed) {
+            /* no IEEE OUI of its own: the "unknown vendor" id */
+            r[0] = CEC_DEVICE_VENDOR_ID;
+            r[1] = r[2] = r[3] = 0;
+            bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, r, 4);
+        }
+        return;
+    case CEC_GIVE_FEATURES:
+        if (directed) {
+            /* CEC 2.0, a TV, no RC profile or device features */
+            r[0] = CEC_REPORT_FEATURES;
+            r[1] = CEC_VERSION_2_0;
+            r[2] = 0x80;
+            r[3] = 0x00;
+            r[4] = 0x00;
+            bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, r, 5);
+        }
+        return;
+    case CEC_GET_MENU_LANGUAGE:
+        if (directed) {
+            r[0] = CEC_SET_MENU_LANGUAGE;
+            memcpy(&r[1], "eng", 3);
+            bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, r, 4);
+        }
+        return;
+    case CEC_IMAGE_VIEW_ON:
+    case CEC_TEXT_VIEW_ON:
+        if (directed) {
+            bcm2712_hdmi_cec_tv_power(s, true);
+        }
+        return;
+    case CEC_STANDBY:
+        bcm2712_hdmi_cec_tv_power(s, false);
+        return;
+    case CEC_REQUEST_CURRENT_LATENCY:
+        if (len >= 4 && !directed && !msg[2] && !msg[3]) {
+            /* 0.0.0.0, 20 ms of video latency, audio not delayed */
+            r[0] = CEC_REPORT_CURRENT_LATENCY;
+            r[1] = r[2] = 0;
+            r[3] = 20 / 2 + 1;
+            r[4] = 1;
+            bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, r, 5);
+        }
+        return;
+    case CEC_ACTIVE_SOURCE:
+        if (len >= 4 && !directed) {
+            s->cec_active_source = msg[2] << 8 | msg[3];
+        }
+        return;
+    case CEC_INACTIVE_SOURCE:
+        if (len >= 4 && directed &&
+            (s->cec_active_source == (msg[2] << 8 | msg[3]) ||
+             s->cec_active_source == 0xffff)) {
+            /* back to the TV's own tuner, which it announces */
+            r[0] = CEC_ACTIVE_SOURCE;
+            r[1] = r[2] = 0;
+            s->cec_active_source = 0;
+            bcm2712_hdmi_cec_tv_send(s, CEC_LA_BROADCAST, r, 3);
+        }
+        return;
+    case CEC_REPORT_PHYSICAL_ADDR:
+    case CEC_REQUEST_ACTIVE_SOURCE:     /* the TV is no source */
+    case CEC_FEATURE_ABORT:
+    case CEC_SET_OSD_NAME:
+    case CEC_CEC_VERSION:
+    case CEC_REPORT_POWER_STATUS:
+    case CEC_DEVICE_VENDOR_ID:
+    case CEC_REPORT_FEATURES:
+    case CEC_SET_MENU_LANGUAGE:
+    case CEC_MENU_STATUS:
+    case CEC_ROUTING_CHANGE:
+    case CEC_ROUTING_INFORMATION:
+    case CEC_SET_STREAM_PATH:
+    case CEC_USER_CONTROL_PRESSED:
+    case CEC_USER_CONTROL_RELEASED:
+    case CEC_SET_SYSTEM_AUDIO_MODE:     /* an audio system's, noted */
+    case CEC_SYSTEM_AUDIO_MODE_STATUS:
+        return;
+    }
+    if (directed) {
+        r[0] = CEC_FEATURE_ABORT;
+        r[1] = op;
+        r[2] = op == CEC_ABORT ? CEC_ABORT_REFUSED : CEC_ABORT_UNRECOGNIZED;
+        bcm2712_hdmi_cec_tv_send(s, from, r, 3);
+    }
+}
+
+/* The message on the line has been sent: who saw it */
+static void bcm2712_hdmi_cec_done(BCM2712HDMIState *s)
+{
+    uint32_t *r = s->regs[BCM2712_HDMI_MR_CEC];
+    BCM2712HDMICECMsg *m = &s->cec_line;
+    unsigned to = m->msg[0] & 0xf;
+
+    if (s->cec_line_from_tv) {
+        bool ours = bcm2712_hdmi_cec_enabled(s) &&
+                    (to == CEC_LA_BROADCAST || to == bcm2712_hdmi_cec_la(s));
+
+        trace_bcm2712_hdmi_cec_rx(s->port, m->len, m->msg[0],
+                                  m->len > 1 ? m->msg[1] : 0, ours);
+        if (!ours) {
+            return;             /* nobody acknowledged */
+        }
+        for (int i = 0; i < 4; i++) {
+            r[CEC_RX_DATA_1 / 4 + i] = ldl_le_p(&m->msg[i * 4]);
+        }
+        r[CEC_CNTRL_1 / 4] = (r[CEC_CNTRL_1 / 4] & ~CEC_REC_WRD_CNT_MASK) |
+                             (m->len - 1) << CEC_REC_WRD_CNT_SHIFT |
+                             CEC_RX_EOM | CEC_RX_STATUS_GOOD;
+        r[CEC_CNTRL_5 / 4] |= CEC_RX_CEC_INT;
+        s->cec_rx_off = true;
+        bcm2712_hdmi_pulse(s, BCM2712_HDMI_IRQ_CEC_RX);
+    } else {
+        bool tv = bcm2712_hdmi_cec_tv_present(s);
+        bool acked = to == CEC_LA_BROADCAST || (tv && to == CEC_LA_TV);
+
+        trace_bcm2712_hdmi_cec_tx(s->port, m->len, m->msg[0],
+                                  m->len > 1 ? m->msg[1] : 0, acked);
+        r[CEC_CNTRL_1 / 4] = (r[CEC_CNTRL_1 / 4] & ~CEC_TX_STATUS_GOOD) |
+                             CEC_TX_EOM | (acked ? CEC_TX_STATUS_GOOD : 0);
+        r[CEC_CNTRL_5 / 4] &= ~CEC_RX_CEC_INT;
+        bcm2712_hdmi_pulse(s, BCM2712_HDMI_IRQ_CEC_TX);
+        if (tv) {
+            bcm2712_hdmi_cec_tv_receive(s, m->msg, m->len);
+        }
+    }
+}
+
+/*
+ * The line is free: start the controller's message if it has one, else
+ * the TV's next one when the controller can take it.
+ */
+static void bcm2712_hdmi_cec_start(BCM2712HDMIState *s, int64_t now)
+{
+    uint32_t *r = s->regs[BCM2712_HDMI_MR_CEC];
+    int64_t delay = 0;
+
+    if (s->cec_tx_pending) {
+        s->cec_tx_pending = false;
+        s->cec_line_from_tv = false;
+        s->cec_line.len = extract32(r[CEC_CNTRL_1 / 4],
+                                    CEC_MESSAGE_LENGTH_SHIFT, 4) + 1;
+        for (int i = 0; i < 4; i++) {
+            stl_le_p(&s->cec_line.msg[i * 4], r[CEC_TX_DATA_1 / 4 + i]);
+        }
+    } else if (s->cec_queue_len && !s->cec_rx_off) {
+        s->cec_line = s->cec_queue[s->cec_queue_head];
+        s->cec_queue_head = (s->cec_queue_head + 1) % BCM2712_HDMI_CEC_QUEUE;
+        s->cec_queue_len--;
+        s->cec_line_from_tv = true;
+        delay = CEC_TV_DELAY_NS;
+    } else {
+        return;
+    }
+    s->cec_busy = true;
+    timer_mod(s->cec_timer, now + delay + CEC_START_NS +
+                            s->cec_line.len * CEC_BYTE_NS);
+}
+
+static void bcm2712_hdmi_cec_schedule(BCM2712HDMIState *s)
+{
+    if (!s->cec_busy) {
+        bcm2712_hdmi_cec_start(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+static void bcm2712_hdmi_cec_timer(void *opaque)
+{
+    BCM2712HDMIState *s = opaque;
+
+    s->cec_busy = false;
+    bcm2712_hdmi_cec_done(s);
+    bcm2712_hdmi_cec_schedule(s);
+}
+
+static void bcm2712_hdmi_cec_key_release(void *opaque)
+{
+    BCM2712HDMIState *s = opaque;
+    uint8_t m = CEC_USER_CONTROL_RELEASED;
+
+    bcm2712_hdmi_cec_tv_send(s, s->cec_key_dest, &m, 1);
+}
+
+#define CEC_CNTRL_1_STATUS          (CEC_TX_EOM | CEC_TX_STATUS_GOOD | \
+                                     CEC_RX_EOM | CEC_RX_STATUS_GOOD | \
+                                     CEC_REC_WRD_CNT_MASK)
+
+static void bcm2712_hdmi_cec_write(BCM2712HDMIState *s, hwaddr addr,
+                                   uint32_t v, uint32_t old)
+{
+    uint32_t *r = s->regs[BCM2712_HDMI_MR_CEC];
+
+    switch (addr) {
+    case CEC_CNTRL_1:
+        r[addr / 4] = (v & ~CEC_CNTRL_1_STATUS) | (old & CEC_CNTRL_1_STATUS);
+        if ((v & CEC_START_XMIT_BEGIN) && !(old & CEC_START_XMIT_BEGIN) &&
+            bcm2712_hdmi_cec_enabled(s)) {
+            r[addr / 4] &= ~(CEC_TX_EOM | CEC_TX_STATUS_GOOD);
+            s->cec_tx_pending = true;
+            bcm2712_hdmi_cec_schedule(s);
+        }
+        if ((v & CEC_CLEAR_RECEIVE_OFF) && s->cec_rx_off) {
+            r[addr / 4] &= ~(CEC_RX_EOM | CEC_RX_STATUS_GOOD);
+            s->cec_rx_off = false;
+            bcm2712_hdmi_cec_schedule(s);
+        }
+        break;
+    case CEC_CNTRL_5:
+        if (v & (CEC_TX_SW_RESET | CEC_RX_SW_RESET)) {
+            if (s->cec_busy && !s->cec_line_from_tv) {
+                timer_del(s->cec_timer);
+                s->cec_busy = false;
+            }
+            s->cec_tx_pending = false;
+            s->cec_rx_off = false;
+        } else if (old & (CEC_TX_SW_RESET | CEC_RX_SW_RESET)) {
+            bcm2712_hdmi_cec_schedule(s);
+        }
+        break;
+    }
+}
+
+/* remote control keys "cec-key" knows by name (CEC UI command codes) */
+static const struct {
+    const char *name;
+    uint8_t code;
+} cec_keys[] = {
+    { "select", 0x00 }, { "up", 0x01 }, { "down", 0x02 }, { "left", 0x03 },
+    { "right", 0x04 }, { "root-menu", 0x09 }, { "setup-menu", 0x0a },
+    { "contents-menu", 0x0b }, { "back", 0x0d }, { "exit", 0x0d },
+    { "0", 0x20 }, { "1", 0x21 }, { "2", 0x22 }, { "3", 0x23 },
+    { "4", 0x24 }, { "5", 0x25 }, { "6", 0x26 }, { "7", 0x27 },
+    { "8", 0x28 }, { "9", 0x29 }, { "enter", 0x2b }, { "channel-up", 0x30 },
+    { "channel-down", 0x31 }, { "info", 0x35 }, { "epg", 0x53 },
+    { "power", 0x40 }, { "volume-up", 0x41 }, { "volume-down", 0x42 },
+    { "mute", 0x43 }, { "play", 0x44 }, { "stop", 0x45 }, { "pause", 0x46 },
+    { "record", 0x47 }, { "rewind", 0x48 }, { "fast-forward", 0x49 },
+    { "forward", 0x4b }, { "backward", 0x4c }, { "power-toggle", 0x6b },
+    { "power-off", 0x6c }, { "power-on", 0x6d }, { "blue", 0x71 },
+    { "red", 0x72 }, { "green", 0x73 }, { "yellow", 0x74 },
+};
+
+static void bcm2712_hdmi_set_cec_key(Object *obj, const char *value,
+                                     Error **errp)
+{
+    BCM2712HDMIState *s = BCM2712_HDMI(obj);
+    uint8_t m[2] = { CEC_USER_CONTROL_PRESSED };
+    unsigned la = bcm2712_hdmi_cec_la(s);
+    uint64_t code;
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(cec_keys); i++) {
+        if (!strcmp(value, cec_keys[i].name)) {
+            break;
+        }
+    }
+    if (i < ARRAY_SIZE(cec_keys)) {
+        m[1] = cec_keys[i].code;
+    } else if (!qemu_strtou64(value, NULL, 0, &code) && code < 0x80) {
+        m[1] = code;
+    } else {
+        error_setg(errp, "unknown key '%s': a UI command code (0x00-0x7f) "
+                   "or select, up, down, left, right, back, exit, enter, "
+                   "0-9, play, pause, stop, red, green, ...", value);
+        return;
+    }
+    if (!bcm2712_hdmi_cec_tv_present(s)) {
+        error_setg(errp, "no TV on the CEC bus of this port");
+        return;
+    }
+    if (la == CEC_LA_BROADCAST) {
+        error_setg(errp, "the Raspberry Pi has no CEC logical address");
+        return;
+    }
+    s->cec_key_dest = la;
+    bcm2712_hdmi_cec_tv_send(s, la, m, 2);
+    timer_mod(s->cec_key_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CEC_KEY_HOLD_NS);
+}
+
+static void bcm2712_hdmi_set_cec_send(Object *obj, const char *value,
+                                      Error **errp)
+{
+    BCM2712HDMIState *s = BCM2712_HDMI(obj);
+    uint8_t m[16];
+    unsigned len = 0;
+
+    for (const char *p = value; *p; ) {
+        unsigned hi, lo;
+
+        if (*p == ':' || *p == ' ') {
+            p++;
+            continue;
+        }
+        if (len == sizeof(m) || !qemu_isxdigit(p[0]) ||
+            !qemu_isxdigit(p[1])) {
+            error_setg(errp, "a CEC message is 1 to 16 hex bytes, header "
+                       "first (e.g. 0f:36 for <Standby> to all)");
+            return;
+        }
+        hi = g_ascii_xdigit_value(p[0]);
+        lo = g_ascii_xdigit_value(p[1]);
+        m[len++] = hi << 4 | lo;
+        p += 2;
+    }
+    if (!len || (m[0] >> 4) != CEC_LA_TV) {
+        error_setg(errp, "a CEC message from the TV: 1 to 16 hex bytes, "
+                   "the header 0x0N (N: destination)");
+        return;
+    }
+    if (!bcm2712_hdmi_cec_tv_present(s)) {
+        error_setg(errp, "no TV on the CEC bus of this port");
+        return;
+    }
+    bcm2712_hdmi_cec_tv_send(s, m[0] & 0xf, &m[1], len - 1);
+}
+
+static char *bcm2712_hdmi_get_cec_tv_power(Object *obj, Error **errp)
+{
+    BCM2712HDMIState *s = BCM2712_HDMI(obj);
+
+    return g_strdup(!bcm2712_hdmi_cec_tv_present(s) ? "absent" :
+                    s->cec_tv_on ? "on" : "standby");
+}
+
+static char *bcm2712_hdmi_get_cec_active_source(Object *obj, Error **errp)
+{
+    BCM2712HDMIState *s = BCM2712_HDMI(obj);
+    uint16_t pa = s->cec_active_source;
+
+    return g_strdup_printf("%x.%x.%x.%x", pa >> 12, (pa >> 8) & 0xf,
+                           (pa >> 4) & 0xf, pa & 0xf);
+}
+
+static void bcm2712_hdmi_cec_reset(BCM2712HDMIState *s)
+{
+    timer_del(s->cec_timer);
+    timer_del(s->cec_key_timer);
+    s->cec_busy = false;
+    s->cec_tx_pending = false;
+    s->cec_rx_off = false;
+    s->cec_queue_head = 0;
+    s->cec_queue_len = 0;
+    s->cec_tv_on = true;
+    s->cec_active_source = 0xffff;
+    /* Out of reset the controller sits off the bus with no address */
+    s->regs[BCM2712_HDMI_MR_CEC][CEC_CNTRL_1 / 4] =
+        CEC_LA_BROADCAST << CEC_ADDR_SHIFT;
+    s->regs[BCM2712_HDMI_MR_CEC][CEC_CNTRL_5 / 4] =
+        CEC_TX_SW_RESET | CEC_RX_SW_RESET;
+}
+
 static uint64_t bcm2712_hdmi_read(void *opaque, hwaddr addr, unsigned size,
                                   int mr)
 {
@@ -466,11 +1003,8 @@ static void bcm2712_hdmi_write(void *opaque, hwaddr addr, uint64_t value,
     }
     r[addr / 4] = value;
 
-    if (mr == BCM2712_HDMI_MR_CEC && addr == CEC_CNTRL_1 &&
-        (value & CEC_START_XMIT_BEGIN) && !(old & CEC_START_XMIT_BEGIN)) {
-        /* Nobody acknowledges on the CEC line */
-        r[addr / 4] &= ~CEC_TX_STATUS_GOOD;
-        bcm2712_hdmi_pulse(s, BCM2712_HDMI_IRQ_CEC_TX);
+    if (mr == BCM2712_HDMI_MR_CEC) {
+        bcm2712_hdmi_cec_write(s, addr, value, old);
     }
 }
 
@@ -531,6 +1065,7 @@ static void bcm2712_hdmi_reset(DeviceState *dev)
     for (int i = 0; i < BCM2712_HDMI_NUM_MR; i++) {
         memset(s->regs[i], 0, bcm2712_hdmi_mr_size[i]);
     }
+    bcm2712_hdmi_cec_reset(s);
     s->mai_ctl = MAI_CTL_EMPTY;
     s->mai_thr = 0;
     s->mai_fmt = 0;
@@ -568,6 +1103,25 @@ static void bcm2712_hdmi_init(Object *obj)
                              bcm2712_hdmi_set_connected);
     object_property_set_description(obj, "connected",
         "A monitor is plugged in (hot-plug at run time with qom-set)");
+    object_property_add_str(obj, "cec-key", NULL, bcm2712_hdmi_set_cec_key);
+    object_property_set_description(obj, "cec-key",
+        "Press a key on the TV's remote control: the TV sends <User Control "
+        "Pressed> (then <Released>) over CEC; a UI command code or a name "
+        "(select, up, down, left, right, back, enter, 0-9, play, pause...)");
+    object_property_add_str(obj, "cec-send", NULL,
+                            bcm2712_hdmi_set_cec_send);
+    object_property_set_description(obj, "cec-send",
+        "Make the TV send a CEC message: hex bytes, header first (0N: to "
+        "logical address N), e.g. 0f:36 for <Standby> to all");
+    object_property_add_str(obj, "cec-tv-power",
+                            bcm2712_hdmi_get_cec_tv_power, NULL);
+    object_property_set_description(obj, "cec-tv-power",
+        "The TV's power state as CEC set it: on, standby or absent");
+    object_property_add_str(obj, "cec-active-source",
+                            bcm2712_hdmi_get_cec_active_source, NULL);
+    object_property_set_description(obj, "cec-active-source",
+        "The physical address of the active source the TV shows "
+        "(f.f.f.f: none)");
 }
 
 static void bcm2712_hdmi_finalize(Object *obj)
@@ -586,6 +1140,9 @@ static void bcm2712_hdmi_realize(DeviceState *dev, Error **errp)
 
     bcm2712_hdmi_build_edid(s);
     s->drain_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcm2712_hdmi_drain, s);
+    s->cec_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcm2712_hdmi_cec_timer, s);
+    s->cec_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    bcm2712_hdmi_cec_key_release, s);
 }
 
 static int bcm2712_hdmi_post_load(void *opaque, int version_id)
@@ -596,6 +1153,42 @@ static int bcm2712_hdmi_post_load(void *opaque, int version_id)
     bcm2712_hdmi_audio_update(s);
     return 0;
 }
+
+static const VMStateDescription vmstate_bcm2712_hdmi_cec_msg = {
+    .name = "bcm2712-hdmi-cec-msg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(msg, BCM2712HDMICECMsg, 16),
+        VMSTATE_UINT8(len, BCM2712HDMICECMsg),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_bcm2712_hdmi_cec = {
+    .name = "bcm2712-hdmi/cec",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(cec_line, BCM2712HDMIState, 1,
+                       vmstate_bcm2712_hdmi_cec_msg, BCM2712HDMICECMsg),
+        VMSTATE_STRUCT_ARRAY(cec_queue, BCM2712HDMIState,
+                             BCM2712_HDMI_CEC_QUEUE, 1,
+                             vmstate_bcm2712_hdmi_cec_msg, BCM2712HDMICECMsg),
+        VMSTATE_UINT8(cec_queue_head, BCM2712HDMIState),
+        VMSTATE_UINT8(cec_queue_len, BCM2712HDMIState),
+        VMSTATE_BOOL(cec_busy, BCM2712HDMIState),
+        VMSTATE_BOOL(cec_line_from_tv, BCM2712HDMIState),
+        VMSTATE_BOOL(cec_tx_pending, BCM2712HDMIState),
+        VMSTATE_BOOL(cec_rx_off, BCM2712HDMIState),
+        VMSTATE_BOOL(cec_tv_on, BCM2712HDMIState),
+        VMSTATE_UINT16(cec_active_source, BCM2712HDMIState),
+        VMSTATE_UINT8(cec_key_dest, BCM2712HDMIState),
+        VMSTATE_TIMER_PTR(cec_timer, BCM2712HDMIState),
+        VMSTATE_TIMER_PTR(cec_key_timer, BCM2712HDMIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_bcm2712_hdmi = {
     .name = TYPE_BCM2712_HDMI,
@@ -611,6 +1204,10 @@ static const VMStateDescription vmstate_bcm2712_hdmi = {
         VMSTATE_UINT32(vid_ctl, BCM2712HDMIState),
         VMSTATE_FIFO32(mai_fifo, BCM2712HDMIState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_bcm2712_hdmi_cec,
+        NULL
     }
 };
 
@@ -618,6 +1215,7 @@ static const Property bcm2712_hdmi_props[] = {
     DEFINE_PROP_UINT32("port", BCM2712HDMIState, port, 0),
     DEFINE_PROP_UINT32("xres", BCM2712HDMIState, xres, 1920),
     DEFINE_PROP_UINT32("yres", BCM2712HDMIState, yres, 1080),
+    DEFINE_PROP_BOOL("cec-tv", BCM2712HDMIState, cec_tv, true),
     DEFINE_AUDIO_PROPERTIES(BCM2712HDMIState, audio_be),
 };
 

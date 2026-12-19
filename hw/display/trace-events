@@ -228,6 +228,10 @@ apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p fro
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
 
+# bcm2712_hdmi.c
+bcm2712_hdmi_cec_tx(unsigned port, unsigned len, unsigned header, unsigned opcode, int acked) "hdmi%u: sent %u bytes, header 0x%02x opcode 0x%02x, acked %d"
+bcm2712_hdmi_cec_rx(unsigned port, unsigned len, unsigned header, unsigned opcode, int received) "hdmi%u: TV sent %u bytes, header 0x%02x opcode 0x%02x, received %d"
+
 # rp1_display.c
 rp1_scanout_write(const char *name, uint64_t addr, uint64_t value) "%s [0x%02" PRIx64 "] <- 0x%08" PRIx64
 rp1_scanout_start(const char *name, uint64_t addr) "%s start at 0x%" PRIx64

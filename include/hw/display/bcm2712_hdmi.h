@@ -46,6 +46,12 @@ enum {
 };
 
 #define BCM2712_HDMI_EDID_SIZE  256
+#define BCM2712_HDMI_CEC_QUEUE  8
+
+typedef struct BCM2712HDMICECMsg {
+    uint8_t msg[16];
+    uint8_t len;
+} BCM2712HDMICECMsg;
 #define BCM2712_HDMI_MAI_FIFO   64      /* words */
 
 struct BCM2712HDMIState {
@@ -75,11 +81,27 @@ struct BCM2712HDMIState {
     QEMUTimer *drain_timer;     /* paces the MAI without an audio backend */
     int64_t drain_last;
 
+    /* CEC: the line, and the virtual TV's messages waiting for it */
+    QEMUTimer *cec_timer;       /* the message on the line is through */
+    QEMUTimer *cec_key_timer;   /* the TV's remote key is let go */
+    BCM2712HDMICECMsg cec_line;
+    BCM2712HDMICECMsg cec_queue[BCM2712_HDMI_CEC_QUEUE];
+    uint8_t cec_queue_head;
+    uint8_t cec_queue_len;
+    bool cec_busy;
+    bool cec_line_from_tv;
+    bool cec_tx_pending;        /* START_XMIT_BEGIN while the line was busy */
+    bool cec_rx_off;            /* received, until CLEAR_RECEIVE_OFF */
+    bool cec_tv_on;
+    uint16_t cec_active_source;
+    uint8_t cec_key_dest;
+
     /* properties */
     uint32_t port;
     bool connected;
     uint32_t xres;
     uint32_t yres;
+    bool cec_tv;
 };
 
 struct BCM2712HDMIHDState {
