@@ -23,7 +23,8 @@
  *    CEC physical address 1.0.0.0 / 2.0.0.0;
  *  - audio: the MAI FIFO (in the shared "hd" block) raises DREQ to the
  *    40-bit DMA while it has room and drains at the sample rate into the
- *    "audiodev" backend (16 bits per sample, MAI_CTL's channel count).
+ *    "audiodev" backend (16 bits per sample, MAI_CTL's channel count), or
+ *    into nothing, in virtual time, without one.
  *
  * TYPE_BCM2712_HDMI_HD is the "hd" block both ports share (DVP_CTL, the
  * MAI audio FIFOs, VID_CTL, frame counters) and the DVP clock/reset
@@ -744,27 +745,26 @@ static void bcm2712_hdmi_audio_update(BCM2712HDMIState *s)
     uint32_t ch = bcm2712_hdmi_mai_channels(s);
     bool on = (s->mai_ctl & MAI_CTL_ENABLE) && rate;
 
-    if (on && (!s->voice || s->voice_rate != rate ||
-               s->voice_channels != ch)) {
-        Error *err = NULL;
+    /*
+     * Only an explicitly given audiodev is used: a default host backend
+     * could block the main loop (CoreAudio does when it cannot start) or
+     * play out of the host's speakers unasked.
+     */
+    if (on && s->audio_be && (!s->voice || s->voice_rate != rate ||
+                              s->voice_channels != ch)) {
+        struct audsettings as = {
+            .freq = rate,
+            .nchannels = ch,
+            .fmt = AUDIO_FORMAT_S16,
+            .big_endian = HOST_BIG_ENDIAN,
+        };
+        g_autofree char *name = g_strdup_printf("vc4-hdmi-%u", s->port);
 
-        if (s->audio_be || audio_be_check(&s->audio_be, &err)) {
-            struct audsettings as = {
-                .freq = rate,
-                .nchannels = ch,
-                .fmt = AUDIO_FORMAT_S16,
-                .big_endian = HOST_BIG_ENDIAN,
-            };
-            g_autofree char *name = g_strdup_printf("vc4-hdmi-%u", s->port);
-
-            s->voice = audio_be_open_out(s->audio_be, s->voice, name, s,
-                                         bcm2712_hdmi_audio_out, &as);
-            s->voice_rate = rate;
-            s->voice_channels = ch;
-            s->voice_on = false;
-        } else {
-            error_free(err);
-        }
+        s->voice = audio_be_open_out(s->audio_be, s->voice, name, s,
+                                     bcm2712_hdmi_audio_out, &as);
+        s->voice_rate = rate;
+        s->voice_channels = ch;
+        s->voice_on = false;
     }
     if (s->voice && on != s->voice_on) {
         s->voice_on = on;
