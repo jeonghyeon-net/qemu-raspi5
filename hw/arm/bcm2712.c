@@ -32,9 +32,10 @@
 
 /*
  * SDHCI v3, 200 MHz base clock, SDMA + ADMA2, 64-bit system bus,
- * 3.3V/1.8V, high speed
+ * 3.3V/1.8V, high speed and the UHS-I modes SDR50, SDR104 and DDR50
+ * (Linux takes the UHS-I modes from the device tree instead)
  */
-#define BCM2712_SDHC_CAPAREG    0x1569c8b4
+#define BCM2712_SDHC_CAPAREG    0x000000071569c8b4ULL
 /* The command queue engine (CQHCI 5.10) at host + 0x200 */
 #define BCM2712_SDHC_CQE_OFFSET 0x200
 #define BCM2712_SDHC_CQE_SIZE   0x60
@@ -179,6 +180,41 @@ static const MemoryRegionOps bcm2712_cqe_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * The Preset Value registers (SDHCI 3.00, 0x60..0x6f), which Linux uses for
+ * the UHS-I timings: SDCLK divisors of the 200 MHz base clock for 400 kHz
+ * (initialisation), 25 MHz (default speed, SDR12), 50 MHz (high speed,
+ * SDR25, DDR50), 100 MHz (SDR50) and 200 MHz (SDR104), driver type B.
+ */
+#define BCM2712_SDHC_PRESET_OFFSET 0x60
+static const uint16_t bcm2712_sdhci_preset[8] = {
+    250, 4, 2, 4, 2, 1, 0, 2,
+};
+
+static uint64_t bcm2712_preset_read(void *opaque, hwaddr addr, unsigned sz)
+{
+    uint64_t v = 0;
+
+    for (unsigned i = 0; i < sz; i++) {
+        v |= (uint64_t)extract16(bcm2712_sdhci_preset[(addr + i) / 2],
+                                 ((addr + i) & 1) * 8, 8) << (i * 8);
+    }
+    return v;
+}
+
+static void bcm2712_preset_write(void *opaque, hwaddr addr, uint64_t v,
+                                 unsigned sz)
+{
+}
+
+static const MemoryRegionOps bcm2712_preset_ops = {
+    .read = bcm2712_preset_read,
+    .write = bcm2712_preset_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static void map_unimp(const char *name, hwaddr base, uint64_t size)
 {
     create_unimplemented_device(name, base, size);
@@ -258,6 +294,8 @@ static bool bcm2712_realize_sdhci(SDHCIState *sd, hwaddr base, int spi,
     object_property_set_uint(OBJECT(sd), "sd-spec-version", 3, &error_abort);
     object_property_set_uint(OBJECT(sd), "capareg", BCM2712_SDHC_CAPAREG,
                              &error_abort);
+    /* 1.8 V signalling: Host Control 2 switches the card over */
+    object_property_set_uint(OBJECT(sd), "uhs", UHS_I, &error_abort);
     object_property_set_bool(OBJECT(sd), "pending-insert-quirk", true,
                              &error_abort);
     if (!sysbus_realize(SYS_BUS_DEVICE(sd), errp)) {
@@ -714,6 +752,14 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
                                      BCM2712_SDIO1_BASE) +
                                     BCM2712_SDHC_CQE_OFFSET,
                                     &s->sdhci_cqe[i]);
+        memory_region_init_io(&s->sdhci_preset[i], OBJECT(s),
+                              &bcm2712_preset_ops, s, "bcm2712-sdhci-preset",
+                              sizeof(bcm2712_sdhci_preset));
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            (i ? BCM2712_SDIO2_BASE :
+                                             BCM2712_SDIO1_BASE) +
+                                            BCM2712_SDHC_PRESET_OFFSET,
+                                            &s->sdhci_preset[i], 1);
     }
 
     /* fw: GPIO, pinctrl, L2 interrupt controllers, IOMMU stubs, DMA */

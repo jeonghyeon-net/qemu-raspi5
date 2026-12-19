@@ -134,6 +134,7 @@ struct BCM2712State {
     SDHCIState sdio1;
     SDHCIState sdio2;
     MemoryRegion sdhci_cqe[2];      /* their command queue engines */
+    MemoryRegion sdhci_preset[2];   /* their Preset Value registers */
     BCM2712GlueState glue;          /* fw: GPIO/pinctrl/L2 intc/IOMMU/DMA */
     BrcmstbPCIeHostState pcie[BCM2712_NUM_PCIE];
     BCM2712MIPState mip[BCM2712_NUM_MIP];
