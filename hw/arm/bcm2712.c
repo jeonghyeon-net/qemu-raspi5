@@ -648,6 +648,8 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->rng), 0, BCM2712_RNG_BASE, 1);
 
     /* PM / watchdog */
+    object_property_set_bool(OBJECT(&s->powermgt), "keep-por", true,
+                             &error_abort);
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->powermgt), errp)) {
         return;
     }

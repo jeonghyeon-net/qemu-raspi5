@@ -12,6 +12,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/misc/bcm2835_powermgt.h"
+#include "hw/core/qdev-properties.h"
+#include "qapi/visitor.h"
 #include "migration/vmstate.h"
 #include "system/runstate.h"
 
@@ -194,22 +196,49 @@ static void bcm2835_powermgt_finalize(Object *obj)
     timer_free(s->wdog_timer);
 }
 
+/*
+ * RSTS lives in the always-on domain: a reset of the running system (the
+ * watchdog, which is how the firmware and Linux reboot - a real watchdog
+ * timeout looks the same) keeps the partition the OS asked for (tryboot,
+ * halt) and records the watchdog reset; only power-on starts from
+ * scratch.  On a Pi 5 the power-on flag is still there after the first
+ * reboot: get_rsts reads 1000 after power-on, 1020 after the first
+ * reboot and 20 after the next ones (fpgas.online-setup-pi#27).
+ */
+uint32_t bcm2835_powermgt_rsts_after_reset(BCM2835PowerMgtState *s)
+{
+    uint32_t rsts = (s->rsts & V_RSTS_PARTITION) | V_RSTS_HADWRF;
+
+    if (s->keep_por && (s->rsts & (V_RSTS_HADPOR | V_RSTS_HADWRF)) ==
+        V_RSTS_HADPOR) {
+        rsts |= V_RSTS_HADPOR;
+    }
+    return rsts;
+}
+
+static void bcm2835_powermgt_get_next_rsts(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    uint32_t rsts = bcm2835_powermgt_rsts_after_reset(BCM2835_POWERMGT(obj));
+
+    visit_type_uint32(v, name, &rsts, errp);
+}
+
 static void bcm2835_powermgt_reset(DeviceState *dev)
 {
     BCM2835PowerMgtState *s = BCM2835_POWERMGT(dev);
 
     /* https://elinux.org/BCM2835_registers#PM */
     s->rstc = 0x00000102;
-    /*
-     * RSTS lives in the always-on domain: a reset of the running system
-     * (the watchdog, which is how the firmware and Linux reboot) keeps
-     * the partition the OS asked for (tryboot, halt) and records the
-     * watchdog reset; only power-on starts from scratch.
-     */
     if (s->powered_on) {
-        s->rsts = (s->rsts & V_RSTS_PARTITION) | V_RSTS_HADWRF;
+        s->rsts = bcm2835_powermgt_rsts_after_reset(s);
     } else {
-        s->rsts = V_RSTS_HADPOR;
+        /*
+         * The first reset of this QEMU: power-on, or what an external
+         * boot loop that restarts QEMU on a reboot says the reset was
+         */
+        s->rsts = s->reset_status ?: V_RSTS_HADPOR;
         s->powered_on = true;
     }
     s->wdog = 0x00000000;
@@ -217,11 +246,21 @@ static void bcm2835_powermgt_reset(DeviceState *dev)
     timer_del(s->wdog_timer);
 }
 
+static const Property bcm2835_powermgt_props[] = {
+    DEFINE_PROP_UINT32("reset-status", BCM2835PowerMgtState, reset_status, 0),
+    DEFINE_PROP_BOOL("keep-por", BCM2835PowerMgtState, keep_por, false),
+};
+
 static void bcm2835_powermgt_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, bcm2835_powermgt_reset);
+    device_class_set_props(dc, bcm2835_powermgt_props);
+    /* for an external boot loop: the "reset-status" of the next start */
+    object_class_property_add(OBJECT_CLASS(klass), "next-reset-status",
+                              "uint32", NULL, bcm2835_powermgt_get_next_rsts,
+                              NULL, NULL, NULL);
     dc->vmsd = &vmstate_bcm2835_powermgt;
 }
 

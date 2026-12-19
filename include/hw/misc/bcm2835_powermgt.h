@@ -27,8 +27,14 @@ struct BCM2835PowerMgtState {
     uint32_t wdog;
     QEMUTimer *wdog_timer;
     bool powered_on;    /* not the first (power-on) reset any more */
+    /* properties */
+    uint32_t reset_status;  /* RSTS at the first reset, 0: power-on */
+    bool keep_por;          /* HADPOR survives one watchdog reset (2712) */
     /* power domain control words (PM_IMAGE, PM_GRAFX, PM_GRAFX_2712...) */
     uint32_t pd[0x400 / 4];
 };
+
+/* PM_RSTS as a watchdog (full) reset now would leave it */
+uint32_t bcm2835_powermgt_rsts_after_reset(BCM2835PowerMgtState *s);
 
 #endif

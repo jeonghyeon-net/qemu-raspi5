@@ -57,6 +57,7 @@ struct Raspi5bMachineState {
     bool kms_fallback;
     bool hdmi1;                 /* a monitor on HDMI1 too */
     uint32_t boot_mode;         /* device the boot loader booted from */
+    uint32_t reset_status;      /* PM_RSTS of this start, 0: power-on */
     char *hat;                  /* HAT on the 40-pin header */
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *bt_audiodev;          /* what the virtual BT speaker plays to */
@@ -450,6 +451,8 @@ static void raspi5_init(MachineState *machine)
         object_property_set_str(OBJECT(&s->soc), "audiodev",
                                 machine->audiodev, &error_abort);
     }
+    object_property_set_uint(OBJECT(&s->soc.powermgt), "reset-status",
+                             s->reset_status, &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
     s->fw.cooling_fan = s->soc.rp1 && s->soc.rp1->fan_max_rpm;
     raspi5_attach_hat(s);
@@ -525,6 +528,20 @@ static void raspi5_set_hdmi1(Object *obj, bool v, Error **errp)
 static const char *const raspi5_boot_modes[] = {
     [1] = "sd", [4] = "usb", [6] = "nvme",
 };
+
+static void raspi5_get_reset_status(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    visit_type_uint32(v, name, &RASPI5B_MACHINE(obj)->reset_status, errp);
+}
+
+static void raspi5_set_reset_status(Object *obj, Visitor *v,
+                                    const char *name, void *opaque,
+                                    Error **errp)
+{
+    visit_type_uint32(v, name, &RASPI5B_MACHINE(obj)->reset_status, errp);
+}
 
 static char *raspi5_get_boot_mode(Object *obj, Error **errp)
 {
@@ -772,6 +789,13 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "boot-mode",
         "Device the EEPROM boot loader loaded the OS from: sd (default), "
         "usb or nvme (/chosen/bootloader/boot-mode)");
+    object_class_property_add(oc, "reset-status", "uint32", NULL,
+                              raspi5_get_reset_status,
+                              raspi5_set_reset_status, NULL, NULL);
+    object_class_property_set_description(oc, "reset-status",
+        "PM_RSTS this start finds (vcgencmd get_rsts), for a boot loop that "
+        "restarts QEMU on a reboot: 0 (default) power-on, else the "
+        "previous run's /machine/soc/powermgt next-reset-status");
     object_class_property_add_str(oc, "hat", raspi5_get_hat, raspi5_set_hat);
     object_class_property_set_description(oc, "hat",
         "HAT on the GPIO header: none (default) or pisound (SPI0 CE0 + "
