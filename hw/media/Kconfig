@@ -14,6 +14,11 @@ config SONY_CCS
     select CSI2
     select DW9807
 
+config IMX296
+    bool
+    depends on I2C
+    select CSI2
+
 config DW9807
     bool
     depends on I2C

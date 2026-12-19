@@ -28,3 +28,8 @@ sony_ccs_frame(const char *model, uint32_t seq, unsigned w, unsigned h, unsigned
 # dw9807.c
 dw9807_position(unsigned pos) "lens position %u"
 dw9807_control(uint8_t val) "control 0x%02x"
+
+# imx296.c
+imx296_write(uint16_t reg, uint8_t val) "reg 0x%04x = 0x%02x"
+imx296_streaming(int on, int64_t frame_us) "streaming %d, frame %" PRId64 " us"
+imx296_frame(uint32_t seq, unsigned w, unsigned h, unsigned exposure_us, unsigned gain_milli) "frame %u %ux%u exposure %uus gain %u/1000"
