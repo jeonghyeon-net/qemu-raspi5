@@ -32,7 +32,7 @@
 /* Texel encodings */
 enum TexKind {
     TK_UNORM, TK_SNORM, TK_FLOAT, TK_UINT, TK_SINT, TK_RAW, TK_SPECIAL,
-    TK_UNSUPPORTED,
+    TK_COMPRESSED, TK_UNSUPPORTED,
 };
 
 typedef struct TexFormat {
@@ -47,7 +47,7 @@ typedef struct TexFormat {
  * Texture data types (V3D71_TEXTURE_SHADER_STATE texture_type), from Mesa's
  * v3d_formats.c and v3d_tiling.c; cpp 0 marks an unknown type.  Packed and
  * depth formats (TK_SPECIAL) are decoded case by case; block-compressed
- * ones (ETC2/EAC, BC1-5, ASTC) only have their layout.
+ * ones (ETC2/EAC, BC1-3, ASTC) are decoded in v3d_texcomp.c.
  */
 static const TexFormat tex_formats[128] = {
     [0] = { 1, 1, 1, TK_UNORM, 1, 8 },
@@ -80,16 +80,16 @@ static const TexFormat tex_formats[128] = {
     [29] = { 4, 1, 1, TK_RAW, 1, 32 },
     [30] = { 8, 1, 1, TK_RAW, 2, 32 },
     [31] = { 16, 1, 1, TK_RAW, 4, 32 },
-    [32] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [33] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [34] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [35] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [36] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [37] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [38] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [48] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [49] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
-    [50] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [32] = { 8, 4, 4, TK_COMPRESSED, 4, 0 },
+    [33] = { 8, 4, 4, TK_COMPRESSED, 4, 0 },
+    [34] = { 8, 4, 4, TK_COMPRESSED, 4, 0 },
+    [35] = { 8, 4, 4, TK_COMPRESSED, 4, 0 },
+    [36] = { 16, 4, 4, TK_COMPRESSED, 4, 0 },
+    [37] = { 16, 4, 4, TK_COMPRESSED, 4, 0 },
+    [38] = { 16, 4, 4, TK_COMPRESSED, 4, 0 },
+    [48] = { 8, 4, 4, TK_COMPRESSED, 4, 0 },
+    [49] = { 16, 4, 4, TK_COMPRESSED, 4, 0 },
+    [50] = { 16, 4, 4, TK_COMPRESSED, 4, 0 },
     [96] = { 1, 1, 1, TK_SINT, 1, 8 },
     [97] = { 1, 1, 1, TK_UINT, 1, 8 },
     [98] = { 2, 1, 1, TK_SINT, 2, 8 },
@@ -123,7 +123,7 @@ static TexFormat tex_format(uint32_t type)
 
     if (type >= 64 && type <= 77) {
         f = (TexFormat){ 16, astc[type - 64][0], astc[type - 64][1],
-                         TK_UNSUPPORTED, 4, 0 };
+                         TK_COMPRESSED, 4, 0 };
     } else if (type < ARRAY_SIZE(tex_formats) && tex_formats[type].cpp) {
         f = tex_formats[type];
     }
@@ -435,6 +435,14 @@ static void fetch_texel(V3DQPU *q, const TexInfo *ti, unsigned level,
     if (ti->ts.flip_texture_y_axis) {
         y = minify(ti->height, level) - 1 - y;
     }
+    if (ti->fmt.kind == TK_COMPRESSED) {
+        unsigned bw = ti->fmt.bw, bh = ti->fmt.bh;
+        v3d_mem_read(q->mem, texel_addr(ti, level, x / bw, y / bh, z), buf,
+                     ti->fmt.cpp);
+        v3d_texcomp_texel(ti->ts.texture_type, ti->ts.transfer_func == 1,
+                          buf, ti->fmt.cpp, bw, bh, x % bw, y % bh, o->f);
+        return;
+    }
     v3d_mem_read(q->mem, texel_addr(ti, level, x, y, z), buf, ti->fmt.cpp);
     decode(ti, buf, o);
 }
@@ -446,6 +454,7 @@ typedef struct Sampler {
     struct V3D71_SAMPLER_STATE ss;
     bool unnormalized;
     bool out32;
+    bool srgb;                  /* decode sRGB texels before filtering */
 } Sampler;
 
 static int wrap_coord(int i, int size, unsigned mode, bool *border)
@@ -499,6 +508,18 @@ static void border_color(const Sampler *sm, bool is_int, Texel *o)
     }
 }
 
+static float srgb_to_linear(float c)
+{
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static void srgb_decode(Texel *o)
+{
+    for (int c = 0; c < 3; c++) {
+        o->f[c] = srgb_to_linear(o->f[c]);
+    }
+}
+
 static void texel_wrapped(V3DQPU *q, const TexInfo *ti, const Sampler *sm,
                           unsigned level, int x, int y, int z, Texel *o)
 {
@@ -516,11 +537,9 @@ static void texel_wrapped(V3DQPU *q, const TexInfo *ti, const Sampler *sm,
         return;
     }
     fetch_texel(q, ti, level, x, y, z, o);
-}
-
-static float srgb_to_linear(float c)
-{
-    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+    if (sm->srgb) {
+        srgb_decode(o);
+    }
 }
 
 static bool cmp_func(uint32_t func, float a, float b)
@@ -751,7 +770,7 @@ static void tex_store(V3DQPU *q, const TexInfo *ti, const uint32_t *s,
     V3DTMUState *t = &q->tmu;
     const TexFormat *f = &ti->fmt;
 
-    if (f->kind == TK_UNSUPPORTED) {
+    if (f->kind == TK_UNSUPPORTED || f->kind == TK_COMPRESSED) {
         return;
     }
     for (int l = 0; l < V3D_LANES; l++) {
@@ -812,6 +831,7 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
     }
     load_tex(q, p0 & ~0xfu, ti, is_3d);
     is_int = fmt_is_int(ti);
+    sm.srgb = ti->ts.transfer_func == 1 && !sm.ss.srgb_disable && !is_int;
     words = p0 & 0xf;
     if (!words) {
         words = sm.out32 ? 0xf : 0x3;
@@ -861,6 +881,9 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
             x = MIN(MAX(x, 0), (int)minify(ti->width, level) - 1);
             y = MIN(MAX(y, 0), (int)minify(ti->height, level) - 1);
             fetch_texel(q, ti, level, x, y, MAX(z, 0), o);
+            if (sm.srgb) {
+                srgb_decode(o);
+            }
         } else {
             float sw = ti->width, sh = ti->height;
             float lod;
@@ -931,12 +954,6 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
             if (has_dref && gather < 0) {
                 o->f[1] = o->f[2] = o->f[0];
                 o->f[3] = 1.0f;
-            }
-        }
-        if (ti->ts.transfer_func == 1 && !sm.ss.srgb_disable && !is_int &&
-            !c2.gather_mode) {
-            for (int c = 0; c < 3; c++) {
-                o->f[c] = srgb_to_linear(o->f[c]);
             }
         }
         if (!c2.gather_mode) {

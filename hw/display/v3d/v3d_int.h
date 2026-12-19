@@ -226,6 +226,11 @@ void v3d_exec_render(BCM2712V3DState *s, V3DJob *job);
 void v3d_exec_csd(BCM2712V3DState *s, V3DJob *job);
 void v3d_exec_tfu(BCM2712V3DState *s, V3DJob *job);
 
+/* Decode texel (x, y) of a compressed texture block (v3d_texcomp.c) */
+void v3d_texcomp_texel(uint32_t type, bool srgb, const uint8_t *blk,
+                       unsigned cpp, unsigned bw, unsigned bh,
+                       unsigned x, unsigned y, float out[4]);
+
 #define V3D_DBG_JOBS   (1u << 0)
 #define V3D_DBG_CL     (1u << 1)
 #define V3D_DBG_QPU    (1u << 2)
