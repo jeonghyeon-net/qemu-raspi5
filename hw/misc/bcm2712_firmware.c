@@ -1316,20 +1316,47 @@ static int32_t gencmd_pmicwr(BCM2712FirmwareState *s, GString *out,
 }
 
 /*
- * Ring oscillator: "read_ring_osc(N)=F MHz (@V) (T)" as older Pis print
- * it with the temperature the documentation mentions; its speed follows
- * the core voltage.
+ * A number as the firmware's gencmd handlers read one: strtoul(str, NULL,
+ * 0) with a 32-bit long, given back with %d ("abc" is 0, "4abc" 4, "010"
+ * 8, "-1" and anything above 0xffffffff -1), as a Pi 5 answers
+ * "read_ring_osc abc" / "readmr 4294967301".
  */
+static int32_t bcm2712_fw_atoi(const char *str)
+{
+    const char *end;
+    unsigned int v;
+
+    qemu_strtoui(str, &end, 0, &v);
+    return (int32_t)v;
+}
+
+/*
+ * The SoC's 34 ring oscillators, kHz at 1.0 V and about 51 'C, as the
+ * reference board reads them (+-7 kHz from one reading to the next);
+ * their speed follows the core voltage.  Others read 0.
+ */
+static const uint16_t bcm2712_fw_ring_osc_khz[] = {
+    1569, 8010, 10600, 10429, 8491, 7805, 7179, 5827, 5346, 4687,
+    4291, 4179, 3639, 9163, 8537, 7436, 6909, 6559, 5887, 10363,
+    8234, 10027, 9453, 7265, 8359, 6335, 7871, 6704, 6210, 698,
+    441, 4258, 3520, 3124,
+};
+
+/* "read_ring_osc(N)=F MHz (@V) (T)", N 2 by default */
 static int32_t gencmd_read_ring_osc(BCM2712FirmwareState *s, GString *out,
                                     int argc, char **argv)
 {
-    uint32_t n = 2, uv = bcm2712_fw_vcore(s);
+    int32_t n = argc > 1 ? bcm2712_fw_atoi(argv[1]) : 2;
+    uint32_t uv = bcm2712_fw_vcore(s), khz = 0;
 
-    if (argc > 1 && !bcm2712_fw_parse_u32(argv[1], &n, 2)) {
+    if (argc > 2) {
         return bcm2712_fw_bad_args(out);
     }
-    g_string_append_printf(out, "read_ring_osc(%u)=", n);
-    bcm2712_fw_fmt_fixed(out, (uint64_t)uv * 10600 / 1000000, 1000, 3);
+    if (n >= 0 && n < ARRAY_SIZE(bcm2712_fw_ring_osc_khz)) {
+        khz = bcm2712_fw_ring_osc_khz[n];
+    }
+    g_string_append_printf(out, "read_ring_osc(%d)=", n);
+    bcm2712_fw_fmt_fixed(out, (uint64_t)uv * khz / 1000000, 1000, 3);
     g_string_append(out, "MHz (@");
     bcm2712_fw_fmt_fixed(out, uv, 1000000, 4);
     g_string_append(out, "V) (");
