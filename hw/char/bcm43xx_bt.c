@@ -146,7 +146,9 @@ enum { PEER_KBD, PEER_LE, PEER_SPK, PEER_HOG, BT_NUM_PEERS };
 /* Broadcom LMP sub-versions (see btbcm.c) */
 #define BCM4345C0_SUBVER            0x6119
 #define BCM4345C0_ROM_REV           0x0000
-#define BCM4345C0_PATCH_REV         0x0382  /* "build 0898" */
+#define BCM4345C0_PATCH_REV         0x017e  /* "build 0382" */
+/* The name the Raspberry Pi patch (BCM4345C0.hcd) gives the controller */
+#define BCM4345C0_PATCH_NAME        "BCM43455 37.4MHz Raspberry Pi 3+-0190"
 
 typedef struct BTPeerDesc {
     BTVirtPeerKind kind;
@@ -1493,15 +1495,16 @@ static void bt_handle_cmd(BCM43xxBTChardev *s, const uint8_t *cmd)
     case 0xfc4e: /* Launch RAM */
         s->patch_ram_running = false;
         s->patched = true;
+        pstrcpy(s->local_name, sizeof(s->local_name), BCM4345C0_PATCH_NAME);
         break;
     case 0xfc79: /* Read Verbose Config Version Info */
-        r[1] = 101;                              /* chip id 4345 */
+        r[1] = 107;                              /* chip id 4345C0 */
         stw_le_p(&r[2], 0x0002);                 /* target id */
         stw_le_p(&r[4], s->patched ? BCM4345C0_PATCH_REV : 0);
         rlen = 7;
         break;
     case 0xfc6e: /* Read Controller Features */
-        r[1] = 0x07;
+        r[1] = 0x2f;
         rlen = 9;
         break;
     case 0xfc5a: /* Read USB Product */
@@ -1639,12 +1642,12 @@ static bool bt_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
 {
     BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(chr);
     /*
-     * The chip's unprogrammed address (43:45:C5:00:1F:AC): btbcm marks it
+     * The chip's unprogrammed address (43:45:C0:00:1F:AC): btbcm marks it
      * invalid, so Linux programs the DT local-bd-address with Write BD ADDR,
      * as on a real Pi.
      */
     static const uint8_t default_bdaddr[6] = {
-        0xac, 0x1f, 0x00, 0xc5, 0x45, 0x43
+        0xac, 0x1f, 0x00, 0xc0, 0x45, 0x43
     };
 
     memcpy(s->bdaddr, default_bdaddr, 6);
