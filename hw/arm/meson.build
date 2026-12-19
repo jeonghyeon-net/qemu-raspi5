@@ -32,7 +32,8 @@ arm_common_ss.add(when: 'CONFIG_RASPI', if_true: files(
   'raspi4b.c'
 ))
 arm_common_ss.add(when: 'CONFIG_RASPI5', if_true: files('bcm2712.c', 'raspi5.c',
-                                                     'bcm2712_glue.c', 'raspi5_fw.c'))
+                                                     'bcm2712_glue.c', 'raspi5_fw.c',
+                                                     'raspi5_thermal.c'))
 arm_common_ss.add(when: 'CONFIG_RP1_AUDIO_TESTBENCH', if_true: files('rp1_audio_testbench.c'))
 arm_common_ss.add(when: 'CONFIG_STM32F100_SOC', if_true: files('stm32f100_soc.c'))
 arm_common_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'))

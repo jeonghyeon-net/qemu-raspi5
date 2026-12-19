@@ -101,6 +101,9 @@ bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
 bcm2838_pcie_host_read(unsigned int size, uint64_t offset, uint64_t value) "%u bytes @ 0x%04"PRIx64": 0x%016"PRIx64
 bcm2838_pcie_host_write(unsigned int size, uint64_t offset, uint64_t value) "%u bytes @ 0x%04"PRIx64": 0x%016"PRIx64
 
+# raspi5_thermal.c
+raspi5_thermal(int busy, uint32_t mw, int rpm, int die, int heatsink, int board) "cores busy %d/1000, SoC %u mW, fan %d rpm, die %d heat sink %d board %d mC"
+
 # bcm2712_glue.c
 bcm2712_glue_led(const char *name, int on) "%s LED %d"
 bcm2712_glue_gpio(const char *name, int level) "%s %d"

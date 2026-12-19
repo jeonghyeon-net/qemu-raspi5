@@ -20,6 +20,7 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/bcm2712.h"
 #include "hw/arm/raspi5_fw.h"
+#include "hw/arm/raspi5_thermal.h"
 #include "hw/audio/pisound.h"
 #include "hw/display/rp1_display.h"
 #include "hw/display/rpi_touch_display2.h"
@@ -54,6 +55,9 @@ struct Raspi5bMachineState {
     uint32_t fb_height;
     uint32_t fb_bpp;
     uint32_t temperature;       /* m°C */
+    bool temperature_set;       /* ...pinned there */
+    int32_t ambient;            /* m°C, the room around the board */
+    Raspi5ThermalState thermal; /* SoC, Active Cooler and board */
     bool kms_fallback;
     bool hdmi1;                 /* a monitor on HDMI1 too */
     uint32_t boot_mode;         /* device the boot loader booted from */
@@ -490,6 +494,27 @@ static void raspi5_init(MachineState *machine)
                              s->reset_status, &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
     s->fw.cooling_fan = s->soc.rp1 && s->soc.rp1->fan_max_rpm;
+
+    /* the SoC warms with its work and the fan cools it */
+    object_initialize_child(OBJECT(machine), "thermal", &s->thermal,
+                            TYPE_RASPI5_THERMAL);
+    for (int i = 0; i < MIN(machine->smp.cpus, RASPI5_THERMAL_NCPUS); i++) {
+        g_autofree char *name = g_strdup_printf("cpu%d", i);
+
+        object_property_set_link(OBJECT(&s->thermal), name,
+                                 OBJECT(&s->soc.cpu[i]), &error_abort);
+    }
+    object_property_set_link(OBJECT(&s->thermal), "firmware",
+                             OBJECT(&s->soc.property), &error_abort);
+    object_property_set_link(OBJECT(&s->thermal), "sensor",
+                             OBJECT(&s->soc.thermal), &error_abort);
+    if (s->soc.rp1) {
+        object_property_set_link(OBJECT(&s->thermal), "rp1",
+                                 OBJECT(s->soc.rp1), &error_abort);
+    }
+    qdev_prop_set_int32(DEVICE(&s->thermal), "ambient", s->ambient);
+    qdev_prop_set_bit(DEVICE(&s->thermal), "pinned", s->temperature_set);
+    qdev_realize(DEVICE(&s->thermal), NULL, &error_fatal);
     raspi5_attach_hat(s);
     raspi5_attach_cameras(s);
     raspi5_attach_displays(s);
@@ -731,16 +756,21 @@ static void raspi5_set_cam_image(Object *obj, const char *v, Error **errp)
     s->cam_image = g_strdup(v);
 }
 
+/* What the sensor reads now */
 static void raspi5_get_temperature(Object *obj, Visitor *v,
                                    const char *name, void *opaque,
                                    Error **errp)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+    uint32_t t = s->temperature;
 
-    visit_type_uint32(v, name, &s->temperature, errp);
+    if (DEVICE(&s->soc.thermal)->realized) {
+        t = MAX(s->soc.thermal.temperature, 0);
+    }
+    visit_type_uint32(v, name, &t, errp);
 }
 
-/* Settable at run time: the thermal sensor follows at once */
+/* Settable at run time: the thermal sensor stays there from then on */
 static void raspi5_set_temperature(Object *obj, Visitor *v,
                                    const char *name, void *opaque,
                                    Error **errp)
@@ -756,8 +786,35 @@ static void raspi5_set_temperature(Object *obj, Visitor *v,
         return;
     }
     s->temperature = t;
-    if (DEVICE(&s->soc.thermal)->realized) {
-        s->soc.thermal.temperature = t;
+    s->temperature_set = true;
+    if (DEVICE(&s->thermal)->realized) {
+        raspi5_thermal_pin(&s->thermal, t);
+    }
+}
+
+static void raspi5_get_ambient(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    visit_type_int32(v, name, &RASPI5B_MACHINE(obj)->ambient, errp);
+}
+
+/* Settable at run time: the board then warms or cools towards it */
+static void raspi5_set_ambient(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+    int32_t t;
+
+    if (!visit_type_int32(v, name, &t, errp)) {
+        return;
+    }
+    if (t < -40000 || t > 85000) {
+        error_setg(errp, "ambient must be -40000 to 85000 (-40 to 85 C)");
+        return;
+    }
+    s->ambient = t;
+    if (DEVICE(&s->thermal)->realized) {
+        s->thermal.ambient = t;
     }
 }
 
@@ -798,6 +855,7 @@ static void raspi5_instance_init(Object *obj)
     s->fb_height = 1080;
     s->fb_bpp = 16;      /* framebuffer_depth's default */
     s->temperature = 45000;
+    s->ambient = 25000;
     s->kms_fallback = false;
     s->boot_mode = 1;
     object_property_add_uint64_ptr(obj, "serial", &s->serial,
@@ -820,8 +878,16 @@ static void raspi5_instance_init(Object *obj)
                         raspi5_get_temperature, raspi5_set_temperature,
                         NULL, NULL);
     object_property_set_description(obj, "temperature",
-        "SoC temperature in millidegrees Celsius (default 45000); can be "
-        "changed at run time (qom-set /machine temperature 70000)");
+        "SoC temperature in millidegrees Celsius: reads what the sensor "
+        "reads; set, it pins the sensor there instead of the thermal "
+        "model's die temperature, also at run time (qom-set /machine "
+        "temperature 70000). The model starts at 45000 (-global "
+        "raspi5-thermal.initial=...).");
+    object_property_add(obj, "ambient", "int32", NULL, raspi5_get_ambient,
+                        raspi5_set_ambient, NULL, NULL);
+    object_property_set_description(obj, "ambient",
+        "Room temperature for the thermal model, millidegrees Celsius "
+        "(default 25000); can be changed at run time");
     object_property_add_bool(obj, "kms-fallback", raspi5_get_kms_fallback,
                              raspi5_set_kms_fallback);
     object_property_set_description(obj, "kms-fallback",
