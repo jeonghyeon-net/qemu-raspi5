@@ -179,6 +179,7 @@ struct RP1State {
     uint32_t fan_max_rpm;       /* property, 0 = no fan */
     uint32_t fan_rpm;           /* current speed of the rotor */
     uint32_t fan_measured_rpm;  /* what the firmware last measured */
+    uint32_t fan_drive_avg;     /* the drive, averaged over some 15 s */
     uint32_t fan_pulses;        /* tach pulses in this window */
     bool fan_tach;              /* tach line level */
     int64_t fan_window_start;

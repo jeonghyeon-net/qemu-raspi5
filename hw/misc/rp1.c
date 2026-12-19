@@ -1002,6 +1002,36 @@ static uint32_t rp1_fan_drive(RP1State *s)
 
 #define RP1_FAN_PERIOD_NS       (100 * SCALE_MS)
 
+/*
+ * The Active Cooler's speed against its drive, both in 1/65536 of full:
+ * as a Pi 5 measured it with rpi5-go's example/fan and pwm-fan (levels 75,
+ * 125, 175 and 250 of 255 settle at 3210, 5550, 7330 and 9640 rpm), and a
+ * guess below level 75. It stops under a tenth of full drive.
+ */
+static const struct {
+    uint32_t drive, speed;
+} rp1_fan_curve[] = {
+    { 6554, 6554 }, { 19275, 21822 }, { 32125, 37730 }, { 44975, 49830 },
+    { 64251, 65536 }, { 65536, 65536 },
+};
+
+static uint32_t rp1_fan_speed(uint32_t drive)
+{
+    int i;
+
+    if (drive < rp1_fan_curve[0].drive) {
+        return 0;
+    }
+    for (i = 1; i < ARRAY_SIZE(rp1_fan_curve) - 1 &&
+                drive > rp1_fan_curve[i].drive; i++) {
+        /* find the segment */
+    }
+    return rp1_fan_curve[i - 1].speed +
+           (int64_t)(rp1_fan_curve[i].speed - rp1_fan_curve[i - 1].speed) *
+           (int64_t)(MIN(drive, 65536) - rp1_fan_curve[i - 1].drive) /
+           (int64_t)(rp1_fan_curve[i].drive - rp1_fan_curve[i - 1].drive);
+}
+
 static void rp1_tach_tick(void *opaque)
 {
     RP1State *s = opaque;
@@ -1026,10 +1056,20 @@ static void rp1_fan_tick(void *opaque)
     RP1State *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t drive = rp1_fan_drive(s);
-    int64_t target = drive < 6554 ? 0 :
-                     (int64_t)s->fan_max_rpm * drive / 65536;
-    int64_t delta = target - s->fan_rpm;
+    int64_t avg = s->fan_drive_avg;
+    int64_t target = (int64_t)s->fan_max_rpm * rp1_fan_speed(drive) / 65536;
+    int64_t delta;
     bool was_stopped = !s->fan_rpm;
+
+    /*
+     * A step in the drive takes the rotor most of the way in about a
+     * second, the last 9 % of the change over the next 15 s or so (from
+     * stopped to full: 8790, 9000 after 6 s, 9550 rpm after 30 s; from
+     * level 250 to 175: 7590 rpm, then slowly down to 7300)
+     */
+    target += target * (avg - drive) * 9 / 100 / 65536;
+    s->fan_drive_avg = avg + (drive - avg) / 150;
+    delta = target - s->fan_rpm;
 
     /* spin up/down with a time constant of about 0.8 s */
     s->fan_rpm = (delta > -8 && delta < 8) ? target : s->fan_rpm + delta / 8;
@@ -1587,7 +1627,7 @@ static int rp1_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_rp1 = {
     .name = TYPE_RP1,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = rp1_post_load,
     .fields = (const VMStateField[]) {
@@ -1607,14 +1647,18 @@ static const VMStateDescription vmstate_rp1 = {
         VMSTATE_UINT32_2DARRAY(storage, RP1State, 4, 0x100 / 4),
         VMSTATE_UINT32_V(fan_rpm, RP1State, 2),
         VMSTATE_UINT32_V(fan_measured_rpm, RP1State, 2),
+        VMSTATE_UINT32_V(fan_drive_avg, RP1State, 3),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property rp1_properties[] = {
     DEFINE_PROP_STRING("audiodev", RP1State, audiodev),
-    /* the Raspberry Pi 5 Active Cooler; 0: nothing on the fan connector */
-    DEFINE_PROP_UINT32("fan-max-rpm", RP1State, fan_max_rpm, 8000),
+    /*
+     * the Raspberry Pi 5 Active Cooler's full speed (9640 rpm measured);
+     * 0: nothing on the fan connector
+     */
+    DEFINE_PROP_UINT32("fan-max-rpm", RP1State, fan_max_rpm, 9640),
 };
 
 static void rp1_class_init(ObjectClass *oc, const void *data)
