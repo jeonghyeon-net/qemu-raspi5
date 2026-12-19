@@ -209,7 +209,7 @@ static void dma40_run_chan(BCM2712DMA40State *s, int n)
 static void dma40_run(BCM2712DMA40State *s)
 {
     if (s->running) {
-        return;             /* re-entered from a DREQ change: the loop sees it */
+        return;     /* re-entered from a DREQ change: the loop sees it */
     }
     s->running = true;
     for (int n = 0; n < BCM2712_DMA40_NCHANS; n++) {
@@ -350,7 +350,8 @@ static void bcm2712_dma40_init(Object *obj)
     }
     qdev_init_gpio_in_named(DEVICE(obj), dma40_set_dreq, "dreq",
                             BCM2712_DMA40_NDREQ);
-    s->bh = qemu_bh_new_guarded(dma40_bh, s, &DEVICE(obj)->mem_reentrancy_guard);
+    s->bh = qemu_bh_new_guarded(dma40_bh, s,
+                                &DEVICE(obj)->mem_reentrancy_guard);
 }
 
 static const VMStateDescription vmstate_bcm2712_dma40_chan = {
