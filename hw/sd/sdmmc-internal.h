@@ -64,6 +64,7 @@ struct SDState {
 
     uint8_t spec_version;
     uint8_t uhs_mode;           /* sd_uhs_mode_t */
+    char *cid_prop;             /* CID bytes 0..14, as hex */
     uint64_t boot_part_size;
     uint64_t rpmb_part_size;
     BlockBackend *blk;

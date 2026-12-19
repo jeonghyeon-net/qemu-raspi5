@@ -398,6 +398,16 @@ static void sd_set_scr(SDState *sd)
 
 static void sd_set_cid(SDState *sd)
 {
+    if (sd->cid_prop) {
+        /* checked by sd_realize() */
+        for (int i = 0; i < 15; i++) {
+            sd->cid[i] = g_ascii_xdigit_value(sd->cid_prop[2 * i]) << 4 |
+                         g_ascii_xdigit_value(sd->cid_prop[2 * i + 1]);
+        }
+        sd->cid[15] = (sd_crc7(sd->cid, 15) << 1) | 1;
+        return;
+    }
+
     sd->cid[0] = MID;       /* Fake card manufacturer ID (MID) */
     sd->cid[1] = OID[0];    /* OEM/Application ID (OID) */
     sd->cid[2] = OID[1];
@@ -3135,6 +3145,17 @@ static void sd_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "UHS-I is the only UHS mode, and needs spec v3.01");
         return;
     }
+    if (sd->cid_prop) {
+        bool ok = strlen(sd->cid_prop) == 30;
+
+        for (int i = 0; ok && i < 30; i++) {
+            ok = g_ascii_isxdigit(sd->cid_prop[i]);
+        }
+        if (!ok) {
+            error_setg(errp, "cid must be 30 hex digits (CID bits 127:8)");
+            return;
+        }
+    }
 
     if (sd->blk) {
         if (!blk_supports_write_perm(sd->blk)) {
@@ -3237,6 +3258,8 @@ static const Property sd_properties[] = {
                       spec_version, SD_PHY_SPECv3_01_VERS),
     /* UHS-I: 1.8 V signalling (CMD11) and the SDR50/SDR104/DDR50 modes */
     DEFINE_PROP_UINT8("uhs", SDState, uhs_mode, UHS_NOT_SUPPORTED),
+    /* the CID without its CRC, e.g. "aa585951454d552101deadbeef0062" */
+    DEFINE_PROP_STRING("cid", SDState, cid_prop),
 };
 
 static const Property emmc_properties[] = {
