@@ -71,14 +71,17 @@ static const struct {
     int spi;
     bool edge;
     bool bcm2711;
+    uint32_t latch;             /* inputs that are pulses */
 } bcm2712_glue_l2[BCM2712_GLUE_NUM_L2] = {
     { "main-irq",     0x7d508400, 244, false, false },
     { "bsc-irq",      0x7d508380, 242, false, false },
     { "main-aon-irq", 0x7d517ac0, 245, false, false },
     { "aon-l2-irq",   0x7d517000, 247, false, false },
     { "cpu-l2-irq",   0x7d503000, 238, true,  false },
-    { "aon-intr",     0x7d510600, 239, false, true },
-    { "disp-intr",    0x7c502000, 97,  false, true },
+    /* HDMI CEC and hot-plug events */
+    { "aon-intr",     0x7d510600, 239, false, true, 0xffffffff },
+    /* HVS end of frame, MOP/MOPLET done */
+    { "disp-intr",    0x7c502000, 97,  false, true, 0xffffffff },
 };
 #define L2_MAIN_IRQ     0
 
@@ -504,6 +507,8 @@ static void bcm2712_glue_realize(DeviceState *dev, Error **errp)
                                  bcm2712_glue_l2[i].edge, &error_abort);
         object_property_set_bool(OBJECT(&s->l2[i]), "bcm2711",
                                  bcm2712_glue_l2[i].bcm2711, &error_abort);
+        object_property_set_uint(OBJECT(&s->l2[i]), "latch-mask",
+                                 bcm2712_glue_l2[i].latch, &error_abort);
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->l2[i]), errp)) {
             return;
         }

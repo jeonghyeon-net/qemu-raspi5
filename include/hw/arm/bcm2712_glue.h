@@ -28,6 +28,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712GlueState, BCM2712_GLUE)
 #define BCM2712_GLUE_SIZE           0x100000000ULL
 
 #define BCM2712_GLUE_NUM_L2         7
+/* Indices into l2[] of the controllers other SoC devices feed */
+#define BCM2712_GLUE_L2_BSC         1       /* bsc-irq: ddc0/ddc1 */
+#define BCM2712_GLUE_L2_AON_INTR    5       /* aon-intr: HDMI HPD/CEC */
+#define BCM2712_GLUE_L2_DISP_INTR   6       /* disp-intr: HVS, MOP(LET) */
 #define BCM2712_GLUE_IOMMU_SLOTS    32      /* 0x80-byte slots in 4 KiB */
 #define BCM2712_GLUE_IOMMU_REGS     32
 #define BCM2712_GLUE_PINCTRL_REGS   16
@@ -100,7 +104,8 @@ struct BCM2712GlueState {
 
 /*
  * The address space a bus master behind IOMMU @slot (2: iommu2 at
- * 0x1000005100, the ISP back end and HEVC decoder; 4: iommu4, V3D;
+ * 0x1000005100, the ISP back end and HEVC decoder; 4: iommu4, the HVS
+ * and V3D;
  * 5: iommu5, RP1's masters behind PCIe2) masters; NULL for other slots.
  */
 MemoryRegion *bcm2712_glue_iommu_dma_mr(BCM2712GlueState *s, unsigned slot);
