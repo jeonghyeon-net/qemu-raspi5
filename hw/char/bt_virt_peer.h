@@ -121,6 +121,27 @@ bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
 void bt_virt_peer_le_encrypted(BTVirtPeer *p);
 
 /*
+ * LE Secure Connections out of band data (Core Vol 3 Part H 2.3.5.6.4),
+ * in the byte order of SMP and the kernel's management interface.
+ *
+ * bt_virt_peer_le_oob_local() is the confirm value Cb = f4(PKb, PKb, rb, 0)
+ * and the random rb the device would hand over out of band (an NFC tag,
+ * say).  The first call makes the device's P-256 key pair, which its
+ * pairings use from then on, so that the host can check it against Cb.
+ *
+ * bt_virt_peer_set_le_oob_remote() gives the device the host's Ca and ra
+ * (NULL: forget them); it then says so in its Pairing Response and checks
+ * the host's public key against Ca.  A pairing is out of band if either
+ * side has the other's data.
+ */
+void bt_virt_peer_le_oob_local(BTVirtPeer *p, uint8_t confirm[16],
+                               uint8_t rand[16]);
+void bt_virt_peer_set_le_oob_remote(BTVirtPeer *p, const uint8_t confirm[16],
+                                    const uint8_t rand[16]);
+bool bt_virt_peer_le_oob_remote(BTVirtPeer *p, uint8_t confirm[16],
+                                uint8_t rand[16]);
+
+/*
  * HID keyboard (classic or LE): type @text (C-style escapes \n \t \b \e
  * \\ allowed).  If the classic keyboard is not connected it pages the host
  * first, as a bonded keyboard does when a key is pressed.

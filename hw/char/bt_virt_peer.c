@@ -17,7 +17,8 @@
  *     reports, LED output report, protocol mode, HID information)
  *   - SMP responder: LE Secure Connections (P-256 ECDH, f4/f5/f6) or
  *     legacy pairing (c1/s1), Just Works; distribution of LTK/EDIV/Rand
- *     (legacy) and IRK/identity address
+ *     (legacy) and IRK/identity address; LE Secure Connections out of
+ *     band pairing with OOB data read from and given to the device
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -208,6 +209,17 @@ struct BTVirtPeer {
     uint8_t ea[16];
     bool dhkey_pending;         /* waiting for the user's confirmation */
     uint8_t host_irk[16];
+    /*
+     * LE Secure Connections OOB data (Core Vol 3 Part H 2.3.5.6.4): ours,
+     * whose key pair the pairings then use, and the host's
+     */
+    bool oob_local;
+    uint8_t oob_r[16];
+    uint8_t oob_c[16];
+    bool oob_remote;
+    uint8_t oob_remote_r[16];
+    uint8_t oob_remote_c[16];
+    bool oob_host_has_ours;     /* this pairing: the host's OOB flag */
 
     BTIOCap io_cap;
     BTPairUI ui;
@@ -2778,6 +2790,7 @@ uint8_t bt_virt_peer_get_battery(BTVirtPeer *p)
 enum {
     SMP_JUST_WORKS,
     SMP_NUMERIC_COMP,
+    SMP_OOB,                    /* SC: either side has the other's OOB data */
     SMP_PASSKEY_DISPLAY,        /* we show the passkey, the host's user types */
     SMP_PASSKEY_ENTRY,          /* the host shows it, our user types */
     SMP_PASSKEY_BOTH,           /* both users type the same passkey */
@@ -2861,6 +2874,15 @@ static void smp_sc_addrs(BTVirtPeer *p, uint8_t a[7], uint8_t b[7])
     b[6] = 1;                           /* static random */
 }
 
+/* A new P-256 key pair for Secure Connections */
+static void smp_sc_new_key(BTVirtPeer *p)
+{
+    do {
+        qemu_guest_getrandom_nofail(p->sc_priv, 32);
+        p->sc_priv[31] &= 0x7f;     /* < n */
+    } while (!bt_p256_public_key(p->sc_priv, p->sc_pub));
+}
+
 /* SC passkey entry, round p->pk_round: our commitment Cbi */
 static void smp_sc_pk_confirm(BTVirtPeer *p)
 {
@@ -2876,14 +2898,24 @@ static void smp_sc_pk_confirm(BTVirtPeer *p)
 /* SC: check the host's DHKey check value p->ea and answer with ours */
 static void smp_sc_dhkey_check(BTVirtPeer *p)
 {
-    uint8_t r[17], a[7], b[7], mackey[16], rv[16] = { 0 };
+    uint8_t r[17], a[7], b[7], mackey[16], ra[16] = { 0 }, rb[16] = { 0 };
 
     if (smp_passkey_method(p)) {
-        stl_le_p(rv, p->passkey);
+        stl_le_p(ra, p->passkey);
+        stl_le_p(rb, p->passkey);
+    } else if (p->method == SMP_OOB) {
+        /* each side's r, if the other side has it, else 0 */
+        if (p->oob_host_has_ours) {
+            memcpy(rb, p->oob_r, 16);
+        }
+        if (p->pres[2]) {
+            memcpy(ra, p->oob_remote_r, 16);
+        }
     }
     smp_sc_addrs(p, a, b);
     bt_smp_f5(p->dhkey, p->na, p->nb, a, b, mackey, p->sc_ltk);
-    bt_smp_f6(mackey, p->na, p->nb, rv, p->preq + 1, a, b, &r[1]);
+    /* Ea = f6(MacKey, Na, Nb, rb, IOcapA, A, B) */
+    bt_smp_f6(mackey, p->na, p->nb, rb, p->preq + 1, a, b, &r[1]);
     if (memcmp(&r[1], p->ea, 16)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "bt-virt-peer: SMP DHKey check failed\n");
@@ -2891,7 +2923,8 @@ static void smp_sc_dhkey_check(BTVirtPeer *p)
         return;
     }
     r[0] = SMP_DHKEY_CHECK;
-    bt_smp_f6(mackey, p->nb, p->na, rv, p->pres + 1, b, a, &r[1]);
+    /* Eb = f6(MacKey, Nb, Na, ra, IOcapB, B, A) */
+    bt_smp_f6(mackey, p->nb, p->na, ra, p->pres + 1, b, a, &r[1]);
     smp_send(p, r, 17);
     p->sc_ltk_valid = true;
     bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
@@ -2908,10 +2941,20 @@ static void smp_sc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
             break;
         }
         memcpy(p->host_pub, d + 1, 64);
-        do {
-            qemu_guest_getrandom_nofail(p->sc_priv, 32);
-            p->sc_priv[31] &= 0x7f;     /* < n */
-        } while (!bt_p256_public_key(p->sc_priv, p->sc_pub));
+        if (p->method == SMP_OOB && p->pres[2]) {
+            /* the host's key has to be the one its OOB data commits to */
+            bt_smp_f4(p->host_pub, p->host_pub, p->oob_remote_r, 0, r);
+            if (memcmp(r, p->oob_remote_c, 16)) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "bt-virt-peer: SMP OOB confirm mismatch\n");
+                smp_fail(p, SMP_ERR_CONFIRM_FAILED);
+                return;
+            }
+        }
+        if (!p->oob_local) {
+            /* else the key pair of our OOB data */
+            smp_sc_new_key(p);
+        }
         if (!bt_p256_dhkey(p->sc_priv, p->host_pub, p->dhkey)) {
             smp_fail(p, SMP_ERR_INVALID_PARAMS);
             return;
@@ -2919,7 +2962,10 @@ static void smp_sc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         r[0] = SMP_PUBLIC_KEY;
         memcpy(&r[1], p->sc_pub, 64);
         smp_send(p, r, 65);
-        if (!smp_passkey_method(p)) {
+        if (p->method == SMP_OOB) {
+            /* no commitment: Nb follows the host's Na */
+            qemu_guest_getrandom_nofail(p->nb, 16);
+        } else if (!smp_passkey_method(p)) {
             /* Just Works / Numeric Comparison: commit to our nonce now */
             qemu_guest_getrandom_nofail(p->nb, 16);
             r[0] = SMP_PAIRING_CONFIRM;
@@ -3032,7 +3078,9 @@ static void smp_pairing_req(BTVirtPeer *p, const uint8_t *d)
     p->sc = d[3] & SMP_AUTH_SC;
     p->pres[0] = SMP_PAIRING_RSP;
     p->pres[1] = p->io_cap;
-    p->pres[2] = 0x00;                  /* no OOB */
+    /* OOB data: SC only, legacy OOB (a shared TK) is not supported */
+    p->pres[2] = p->sc && p->oob_remote;
+    p->oob_host_has_ours = p->sc && d[2] == 1;
     p->pres[3] = (d[3] & SMP_AUTH_BONDING) | (p->sc ? SMP_AUTH_SC : 0) |
                  (p->io_cap != BT_IOCAP_NONE ? SMP_AUTH_MITM : 0);
     p->pres[4] = 16;
@@ -3042,8 +3090,13 @@ static void smp_pairing_req(BTVirtPeer *p, const uint8_t *d)
         p->pres[5] &= ~SMP_DIST_ENC_KEY;
         p->pres[6] &= ~SMP_DIST_ENC_KEY;
     }
-    p->method = (d[3] | p->pres[3]) & SMP_AUTH_MITM ?
-                smp_method(d[1], p->io_cap, p->sc) : SMP_JUST_WORKS;
+    if (p->oob_host_has_ours || p->pres[2]) {
+        /* SC: OOB if either side has the other's data */
+        p->method = SMP_OOB;
+    } else {
+        p->method = (d[3] | p->pres[3]) & SMP_AUTH_MITM ?
+                    smp_method(d[1], p->io_cap, p->sc) : SMP_JUST_WORKS;
+    }
     p->auth = p->method != SMP_JUST_WORKS;
     p->smp_active = true;
     p->stk_valid = false;
@@ -3062,7 +3115,7 @@ static void smp_pairing_req(BTVirtPeer *p, const uint8_t *d)
     } else {
         bt_virt_peer_pair_show(p, BT_PAIR_UI_NONE, 0);
     }
-    trace_bt_virt_peer_smp_pairing(p->sc, d[3], d[1], p->method);
+    trace_bt_virt_peer_smp_pairing(p->sc, d[3], d[1], d[2], p->method);
     smp_send(p, p->pres, 7);
 }
 
@@ -3166,6 +3219,40 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         smp_fail(p, SMP_ERR_PAIRING_NOTSUPP);
         return;
     }
+}
+
+void bt_virt_peer_le_oob_local(BTVirtPeer *p, uint8_t confirm[16],
+                               uint8_t rand[16])
+{
+    if (!p->oob_local) {
+        smp_sc_new_key(p);
+        qemu_guest_getrandom_nofail(p->oob_r, 16);
+        /* Cb = f4(PKb, PKb, rb, 0) */
+        bt_smp_f4(p->sc_pub, p->sc_pub, p->oob_r, 0, p->oob_c);
+        p->oob_local = true;
+    }
+    memcpy(confirm, p->oob_c, 16);
+    memcpy(rand, p->oob_r, 16);
+}
+
+void bt_virt_peer_set_le_oob_remote(BTVirtPeer *p, const uint8_t confirm[16],
+                                    const uint8_t rand[16])
+{
+    p->oob_remote = confirm && rand;
+    if (p->oob_remote) {
+        memcpy(p->oob_remote_c, confirm, 16);
+        memcpy(p->oob_remote_r, rand, 16);
+    }
+}
+
+bool bt_virt_peer_le_oob_remote(BTVirtPeer *p, uint8_t confirm[16],
+                                uint8_t rand[16])
+{
+    if (p->oob_remote) {
+        memcpy(confirm, p->oob_remote_c, 16);
+        memcpy(rand, p->oob_remote_r, 16);
+    }
+    return p->oob_remote;
 }
 
 bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],

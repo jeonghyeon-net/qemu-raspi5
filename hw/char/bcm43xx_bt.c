@@ -2004,6 +2004,143 @@ static void bt_prop_set_pair_entry(Object *obj, const char *str, Error **errp)
     }
 }
 
+static bool bt_peer_is_le(int i)
+{
+    return bt_peers[i].le;
+}
+
+static void bt_hex(GString *out, const uint8_t *b, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        g_string_append_printf(out, "%02x", b[i]);
+    }
+}
+
+static bool bt_unhex(const char *str, uint8_t *b, size_t len)
+{
+    size_t i;
+
+    if (strlen(str) != 2 * len) {
+        return false;
+    }
+    for (i = 0; i < len; i++) {
+        int hi = g_ascii_xdigit_value(str[2 * i]);
+        int lo = g_ascii_xdigit_value(str[2 * i + 1]);
+
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        b[i] = hi << 4 | lo;
+    }
+    return true;
+}
+
+/*
+ * The LE devices' Secure Connections OOB data, one line each:
+ * "NAME ADDRESS random CONFIRM RANDOM", the values in hex in the byte
+ * order of the kernel's management interface (btmgmt add-remote-oob -t 2
+ * -h CONFIRM -r RANDOM ADDRESS).
+ */
+static char *bt_prop_get_le_oob_data(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    GString *out = g_string_new("");
+    uint8_t c[16], r[16];
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        const uint8_t *a = bt_peers[i].addr;
+
+        if (!bt_peer_is_le(i)) {
+            continue;
+        }
+        bt_virt_peer_le_oob_local(s->peers[i], c, r);
+        g_string_append_printf(out, "%s %02X:%02X:%02X:%02X:%02X:%02X random ",
+                               bt_peer_names[i], a[5], a[4], a[3], a[2],
+                               a[1], a[0]);
+        bt_hex(out, c, 16);
+        g_string_append_c(out, ' ');
+        bt_hex(out, r, 16);
+        g_string_append_c(out, '\n');
+    }
+    return g_string_free(out, false);
+}
+
+/* What le-oob-remote holds, "NAME CONFIRM RANDOM" per LE device */
+static char *bt_prop_get_le_oob_remote(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    GString *out = g_string_new("");
+    uint8_t c[16], r[16];
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        if (bt_peer_is_le(i) &&
+            bt_virt_peer_le_oob_remote(s->peers[i], c, r)) {
+            g_string_append_printf(out, "%s ", bt_peer_names[i]);
+            bt_hex(out, c, 16);
+            g_string_append_c(out, ' ');
+            bt_hex(out, r, 16);
+            g_string_append_c(out, '\n');
+        }
+    }
+    return g_string_free(out, false);
+}
+
+/*
+ * Give the LE devices (or the one NAME) the host's Secure Connections OOB
+ * data: "[NAME ]CONFIRM RANDOM" in the byte order of the management
+ * interface (the LE SC Confirmation and Random Values of Read Local OOB
+ * Extended Data), or "[NAME ]clear".
+ */
+static void bt_prop_set_le_oob_remote(Object *obj, const char *str,
+                                      Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    g_auto(GStrv) w = g_strsplit_set(str, " \t", -1);
+    char *v[3];
+    uint8_t c[16], r[16];
+    int i, n = 0, peer = -1;
+    bool clear;
+
+    for (i = 0; w[i]; i++) {
+        if (*w[i]) {
+            if (n == ARRAY_SIZE(v)) {
+                n++;
+                break;
+            }
+            v[n++] = w[i];
+        }
+    }
+    if (n >= 1 && !bt_unhex(v[0], c, 16) && strcmp(v[0], "clear")) {
+        for (i = 0; i < BT_NUM_PEERS; i++) {
+            if (bt_peer_is_le(i) && !strcmp(v[0], bt_peer_names[i])) {
+                peer = i;
+            }
+        }
+        if (peer < 0) {
+            error_setg(errp, "le-oob-remote: unknown LE device '%s'", v[0]);
+            return;
+        }
+        memmove(v, v + 1, sizeof(v[0]) * --n);
+    }
+    clear = n == 1 && !strcmp(v[0], "clear");
+    if (!clear && (n != 2 || !bt_unhex(v[0], c, 16) ||
+                   !bt_unhex(v[1], r, 16))) {
+        error_setg(errp, "le-oob-remote: expected [DEVICE] CONFIRM RANDOM "
+                   "(32 hex digits each) or [DEVICE] clear");
+        return;
+    }
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        if (bt_peer_is_le(i) && (peer < 0 || peer == i)) {
+            bt_virt_peer_set_le_oob_remote(s->peers[i], clear ? NULL : c,
+                                           clear ? NULL : r);
+        }
+    }
+}
+
 static char *bt_prop_get_bond_file(Object *obj, Error **errp)
 {
     return g_strdup(CHARDEV_BCM43XX_BT(obj)->bond_file);
@@ -2180,6 +2317,19 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
                                   bt_prop_set_pair_entry);
     object_class_property_set_description(oc, "pair-passkey-entry",
         "Type the passkey the host shows on the pairing device");
+    object_class_property_add_str(oc, "le-oob-data", bt_prop_get_le_oob_data,
+                                  NULL);
+    object_class_property_set_description(oc, "le-oob-data",
+        "LE Secure Connections OOB data of the virtual LE devices: "
+        "NAME ADDRESS random CONFIRM RANDOM per line (hex as for btmgmt "
+        "add-remote-oob -t 2 -h CONFIRM -r RANDOM ADDRESS)");
+    object_class_property_add_str(oc, "le-oob-remote",
+                                  bt_prop_get_le_oob_remote,
+                                  bt_prop_set_le_oob_remote);
+    object_class_property_set_description(oc, "le-oob-remote",
+        "The host's LE Secure Connections OOB data for the virtual LE "
+        "devices: [DEVICE] CONFIRM RANDOM (hex, management interface byte "
+        "order), or [DEVICE] clear");
     object_class_property_add_str(oc, "bond-file", bt_prop_get_bond_file,
                                   bt_prop_set_bond_file);
     object_class_property_set_description(oc, "bond-file",
