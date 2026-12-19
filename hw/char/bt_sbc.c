@@ -1,10 +1,13 @@
 /*
- * SBC (A2DP low complexity subband codec) decoder
+ * SBC (A2DP low complexity subband codec) decoder and encoder
  *
  * A direct floating point implementation of the decoder of the A2DP
  * specification (appendix B): bit allocation, reconstruction and the
  * polyphase synthesis filter bank.  Handles all modes, 4/8 subbands,
- * 4..16 blocks, loudness and SNR allocation.  The CRC is not checked.
+ * 4..16 blocks, loudness and SNR allocation, and mSBC (HFP wide band
+ * speech) frames.  The CRC is not checked.  The encoder (analysis filter
+ * bank, scale factors, the same bit allocation, CRC) is used for the
+ * microphone and return channels of the virtual headset.
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -16,6 +19,7 @@
 #include "bt_sbc.h"
 
 #define SBC_SYNCWORD    0x9c
+#define MSBC_SYNCWORD   0xad
 
 enum { SBC_MONO, SBC_DUAL, SBC_STEREO, SBC_JOINT };
 
@@ -146,6 +150,34 @@ static void sbc_distribute(const int *need, int *bits, int n, int max,
     }
 }
 
+/* Bits per channel and subband (A2DP spec 12.6.3) */
+static void sbc_allocate(int mode, int snr, int fs, int nsb, int bitpool,
+                         uint8_t sf[2][8], int b[2][8])
+{
+    int need[16], bits[16], max[2] = { 0, 0 }, ch, sb;
+
+    if (mode == SBC_STEREO || mode == SBC_JOINT) {
+        int n0[8], n1[8], m = 0;
+
+        sbc_bitneed(snr, fs, nsb, sf[0], n0, &m);
+        sbc_bitneed(snr, fs, nsb, sf[1], n1, &m);
+        for (sb = 0; sb < nsb; sb++) {
+            need[2 * sb] = n0[sb];
+            need[2 * sb + 1] = n1[sb];
+        }
+        sbc_distribute(need, bits, 2 * nsb, m, bitpool);
+        for (sb = 0; sb < nsb; sb++) {
+            b[0][sb] = bits[2 * sb];
+            b[1][sb] = bits[2 * sb + 1];
+        }
+    } else {
+        for (ch = 0; ch < (mode == SBC_MONO ? 1 : 2); ch++) {
+            sbc_bitneed(snr, fs, nsb, sf[ch], need, &max[ch]);
+            sbc_distribute(need, b[ch], nsb, max[ch], bitpool);
+        }
+    }
+}
+
 /* Matrixing coefficients N[k][i] = cos((i + 0.5) (k + M / 2) pi / M) */
 static float sbc_n4[8][4], sbc_n8[16][8];
 
@@ -200,20 +232,32 @@ int sbc_decode_frame(SbcDecoder *d, const uint8_t *buf, size_t len,
 {
     static const int rates[4] = { 16000, 32000, 44100, 48000 };
     uint8_t sf[2][8];
-    int need[16], bits[16], b[2][8], join = 0, max[2] = { 0, 0 };
+    int b[2][8], join = 0;
     int fs, blocks, mode, snr, nsb, bitpool, nch, flen, blk, ch, sb, i;
     float sample[2][8], out[8];
     SbcBits br;
 
-    if (len < 4 || buf[0] != SBC_SYNCWORD) {
+    if (len < 4) {
         return -1;
     }
-    fs = buf[1] >> 6;
-    blocks = 4 * (((buf[1] >> 4) & 3) + 1);
-    mode = (buf[1] >> 2) & 3;
-    snr = (buf[1] >> 1) & 1;
-    nsb = buf[1] & 1 ? 8 : 4;
-    bitpool = buf[2];
+    if (buf[0] == MSBC_SYNCWORD) {
+        /* mSBC (HFP wide band speech): fixed parameters */
+        fs = 0;
+        blocks = 15;
+        mode = SBC_MONO;
+        snr = 0;
+        nsb = 8;
+        bitpool = 26;
+    } else if (buf[0] == SBC_SYNCWORD) {
+        fs = buf[1] >> 6;
+        blocks = 4 * (((buf[1] >> 4) & 3) + 1);
+        mode = (buf[1] >> 2) & 3;
+        snr = (buf[1] >> 1) & 1;
+        nsb = buf[1] & 1 ? 8 : 4;
+        bitpool = buf[2];
+    } else {
+        return -1;
+    }
     nch = mode == SBC_MONO ? 1 : 2;
 
     flen = 4 + (4 * nsb * nch) / 8;
@@ -239,27 +283,7 @@ int sbc_decode_frame(SbcDecoder *d, const uint8_t *buf, size_t len,
         }
     }
 
-    /* bit allocation */
-    if (mode == SBC_STEREO || mode == SBC_JOINT) {
-        int n0[8], n1[8], m = 0;
-
-        sbc_bitneed(snr, fs, nsb, sf[0], n0, &m);
-        sbc_bitneed(snr, fs, nsb, sf[1], n1, &m);
-        for (sb = 0; sb < nsb; sb++) {
-            need[2 * sb] = n0[sb];
-            need[2 * sb + 1] = n1[sb];
-        }
-        sbc_distribute(need, bits, 2 * nsb, m, bitpool);
-        for (sb = 0; sb < nsb; sb++) {
-            b[0][sb] = bits[2 * sb];
-            b[1][sb] = bits[2 * sb + 1];
-        }
-    } else {
-        for (ch = 0; ch < nch; ch++) {
-            sbc_bitneed(snr, fs, nsb, sf[ch], need, &max[ch]);
-            sbc_distribute(need, b[ch], nsb, max[ch], bitpool);
-        }
-    }
+    sbc_allocate(mode, snr, fs, nsb, bitpool, sf, b);
 
     for (blk = 0; blk < blocks; blk++) {
         for (ch = 0; ch < nch; ch++) {
@@ -309,4 +333,156 @@ void sbc_decoder_reset(SbcDecoder *d)
     if (!sbc_n8[0][0]) {
         sbc_init_tables();
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Encoder                                                            */
+
+/* CRC-8 x^8 + x^4 + x^3 + x^2 + 1, initial value 0x0f, over @bits bits */
+static uint8_t sbc_crc8(const uint8_t *d, int bits)
+{
+    uint8_t crc = 0x0f;
+    int i;
+
+    for (i = 0; i < bits; i++) {
+        bool bit = (d[i >> 3] >> (7 - (i & 7))) & 1;
+
+        crc = (crc << 1) ^ (((crc >> 7) ^ bit) ? 0x1d : 0);
+    }
+    return crc;
+}
+
+static void sbc_put(uint8_t *buf, int *pos, unsigned v, int n)
+{
+    while (n--) {
+        if (v >> n & 1) {
+            buf[*pos >> 3] |= 0x80 >> (*pos & 7);
+        }
+        (*pos)++;
+    }
+}
+
+int sbc_frame_length(const SbcParams *p)
+{
+    int nch = p->mode == SBC_MODE_MONO ? 1 : 2;
+    int flen = 4 + (4 * p->subbands * nch) / 8;
+
+    if (p->mode == SBC_MODE_MONO || p->mode == SBC_MODE_DUAL) {
+        return flen + DIV_ROUND_UP(p->blocks * nch * p->bitpool, 8);
+    }
+    return flen + DIV_ROUND_UP((p->mode == SBC_MODE_JOINT ? p->subbands : 0) +
+                               p->blocks * p->bitpool, 8);
+}
+
+/* Analysis filter bank (A2DP spec 12.5.1): M new samples -> M subbands */
+static void sbc_analyze(SbcEncoder *e, int ch, int nsb, const int16_t *pcm,
+                        int stride, float *s)
+{
+    const float *proto = nsb == 4 ? sbc_proto_4 : sbc_proto_8;
+    float *x = e->x[ch], y[16];
+    int i, j, k;
+
+    memmove(x + nsb, x, (10 * nsb - nsb) * sizeof(float));
+    for (i = 0; i < nsb; i++) {
+        x[nsb - 1 - i] = pcm[i * stride];
+    }
+    for (i = 0; i < 2 * nsb; i++) {
+        float acc = 0;
+
+        for (j = 0; j < 5; j++) {
+            acc += proto[i + j * 2 * nsb] * x[i + j * 2 * nsb];
+        }
+        y[i] = acc;
+    }
+    for (k = 0; k < nsb; k++) {
+        float acc = 0;
+
+        for (i = 0; i < 2 * nsb; i++) {
+            acc += y[i] * cosf((k + 0.5f) * (i - nsb / 2) * (float)M_PI / nsb);
+        }
+        s[k] = acc;
+    }
+}
+
+int sbc_encode_frame(SbcEncoder *e, const SbcParams *p, const int16_t *pcm,
+                     uint8_t *out)
+{
+    int nch = p->mode == SBC_MODE_MONO ? 1 : 2, nsb = p->subbands;
+    int mode = p->mode, b[2][8], flen = sbc_frame_length(p);
+    float s[16][2][8];
+    uint8_t sf[2][8];
+    int blk, ch, sb, pos, fs;
+
+    for (blk = 0; blk < p->blocks; blk++) {
+        for (ch = 0; ch < nch; ch++) {
+            sbc_analyze(e, ch, nsb, pcm + blk * nsb * nch + ch, nch,
+                        s[blk][ch]);
+        }
+    }
+    for (ch = 0; ch < nch; ch++) {
+        for (sb = 0; sb < nsb; sb++) {
+            float max = 0;
+
+            for (blk = 0; blk < p->blocks; blk++) {
+                max = MAX(max, fabsf(s[blk][ch][sb]));
+            }
+            for (sf[ch][sb] = 0; sf[ch][sb] < 15 &&
+                 max >= (float)(1u << (sf[ch][sb] + 1)); sf[ch][sb]++) {
+                /* smallest scale 2^(sf + 1) above the peak */
+            }
+        }
+    }
+    fs = p->msbc ? 0 : p->rate;
+    sbc_allocate(mode, p->snr, fs, nsb, p->bitpool, sf, b);
+
+    memset(out, 0, flen);
+    if (p->msbc) {
+        out[0] = MSBC_SYNCWORD;
+    } else {
+        out[0] = SBC_SYNCWORD;
+        out[1] = p->rate << 6 | (p->blocks / 4 - 1) << 4 | mode << 2 |
+                 p->snr << 1 | (nsb == 8);
+        out[2] = p->bitpool;
+    }
+    pos = 32;
+    if (mode == SBC_JOINT) {
+        sbc_put(out, &pos, 0, nsb);         /* no subband joined */
+    }
+    for (ch = 0; ch < nch; ch++) {
+        for (sb = 0; sb < nsb; sb++) {
+            sbc_put(out, &pos, sf[ch][sb], 4);
+        }
+    }
+    /* CRC over header bytes 1 and 2, then the bits after the CRC byte */
+    {
+        uint8_t crcbuf[2 + 8 + 1];
+
+        crcbuf[0] = out[1];
+        crcbuf[1] = out[2];
+        memcpy(crcbuf + 2, out + 4, DIV_ROUND_UP(pos - 32, 8));
+        out[3] = sbc_crc8(crcbuf, 16 + pos - 32);
+    }
+    for (blk = 0; blk < p->blocks; blk++) {
+        for (ch = 0; ch < nch; ch++) {
+            for (sb = 0; sb < nsb; sb++) {
+                float levels, scale;
+                int q;
+
+                if (!b[ch][sb]) {
+                    continue;
+                }
+                levels = (1u << b[ch][sb]) - 1;
+                scale = 1u << (sf[ch][sb] + 1);
+                q = floorf((s[blk][ch][sb] / scale + 1.0f) * levels / 2.0f);
+                q = MAX(0, MIN(q, (int)levels - 1));
+                sbc_put(out, &pos, q, b[ch][sb]);
+            }
+        }
+    }
+    return flen;
+}
+
+void sbc_encoder_reset(SbcEncoder *e)
+{
+    memset(e, 0, sizeof(*e));
 }
