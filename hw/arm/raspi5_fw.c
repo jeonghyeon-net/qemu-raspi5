@@ -12,8 +12,8 @@
  * - reserved-memory "size"/"reg" written with one size cell where the
  *   tree says two (the fixup the kernel calls "firmware out-of-date");
  * - model, serial-number, /chosen properties (rpi-serial64, rpi-machine-id,
- *   rpi-sdram-size-gbit, kaslr-seed, rng-seed), /chosen/bootloader and
- *   /chosen/power;
+ *   rpi-duid, rpi-sdram-size-gbit, kaslr-seed, rng-seed),
+ *   /chosen/bootloader and /chosen/power;
  * - the Ethernet MAC (local-mac-address) and Bluetooth address of the
  *   board;
  * - with dtoverlay=vc4-kms-v3d, the KMS nodes left to vc4 (the HVS, pixel
@@ -182,6 +182,10 @@ static void raspi5_fw_chosen(void *fdt, const Raspi5FwDtInfo *fi)
     g_checksum_update(ck, fi->mac, 6);
     mid = g_strndup(g_checksum_get_string(ck), 32);
     fdt_setprop_string(fdt, chosen, "rpi-machine-id", mid);
+    /* the board's QR code (rpi-manufacture-info) */
+    if (fi->duid[0]) {
+        fdt_setprop_string(fdt, chosen, "rpi-duid", fi->duid);
+    }
     {
         fdt32_t log[2] = { cpu_to_fdt32(fi->vc_base),
                            cpu_to_fdt32(RASPI5_FW_LOG_SIZE) };

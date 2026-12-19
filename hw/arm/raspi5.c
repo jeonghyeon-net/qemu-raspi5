@@ -462,6 +462,7 @@ static void raspi5_init(MachineState *machine)
     s->fw.bootloader_update_time =
         s->soc.property.bootloader_update_time ?: s->fw.bootloader_timestamp;
     s->fw.boot_mode = s->boot_mode;
+    bcm2712_firmware_duid(&s->soc.property, s->fw.duid);
 
     /* microSD card on sdio1 */
     di = drive_get(IF_SD, 0, 0);

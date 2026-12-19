@@ -36,6 +36,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM2712FirmwareState, BCM2712_FIRMWARE)
 #define BCM2712_OTP_ROW_BOARDREV_EXT 33
 #define BCM2712_OTP_ROW_CUST    77      /* block 1: customer, 8 rows */
 #define BCM2712_OTP_ROW_MAC     50      /* eth, wifi, bt MAC: 2 rows each */
+#define BCM2712_OTP_ROW_DUID    109     /* factory QR code, C40, 6 rows */
+#define BCM2712_OTP_DUID_ROWS   6
+#define BCM2712_DUID_MAX        (BCM2712_OTP_DUID_ROWS * 6 + 1)
 #define BCM2712_OTP_CUST_ROWS   8
 #define BCM2712_OTP_MAC_ROWS    6       /* block 2: eth/wifi/bt MAC */
 #define BCM2712_OTP_PRIV_ROWS   16      /* block 3: device private key */
@@ -103,6 +106,10 @@ struct BCM2712FirmwareState {
     uint32_t otp_mac[BCM2712_OTP_MAC_ROWS];
     uint32_t otp_priv[BCM2712_OTP_PRIV_ROWS];
 };
+
+/* The QR code in OTP, as the firmware exports it in /chosen/rpi-duid */
+void bcm2712_firmware_duid(BCM2712FirmwareState *s,
+                           char buf[BCM2712_DUID_MAX]);
 
 /* Tryboot flag of the boot in progress (for /chosen/bootloader/tryboot) */
 uint32_t bcm2712_firmware_boot_flags(BCM2712FirmwareState *s);

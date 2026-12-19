@@ -486,6 +486,64 @@ static uint32_t bcm2712_fw_otp(TagCtx *t, bool write, int fixed_block)
     return hdr + 4 * count;
 }
 
+/*
+ * The QR code printed on the board, programmed in the factory into OTP rows
+ * 109-114 C40-encoded (Data Matrix: 3 = space, 4-13 = 0-9, 14-39 = A-Z;
+ * three characters per 16-bit word, 1600 * c1 + 40 * c2 + c3 + 1), two
+ * words per row, the first in the low half, left-padded with '0' to whole
+ * words.  A Pi 5's rows 19a519a6 19ab520e 26522da9 0 0 0 decode to
+ * "001000911006384215" (rpi-eeprom#797), and its QrCode prints as 16
+ * digits starting 10009110 (utils#230).  Here: 10009110 and the low 8
+ * decimal digits of the serial number.
+ */
+static void bcm2712_fw_init_duid(BCM2712FirmwareState *s)
+{
+    /* 16 digits, padded to 18 */
+    g_autofree char *qr = g_strdup_printf("0010009110%08u",
+                                          (uint32_t)(s->serial % 100000000));
+    size_t n = strlen(qr) / 3;
+
+    memset(&s->otp[BCM2712_OTP_ROW_DUID], 0,
+           BCM2712_OTP_DUID_ROWS * sizeof(uint32_t));
+    for (size_t w = 0; w < n && w < 2 * BCM2712_OTP_DUID_ROWS; w++) {
+        uint32_t v = 1;
+
+        for (int i = 0; i < 3; i++) {
+            char c = qr[3 * w + i];
+
+            v += (c == ' ' ? 3 : g_ascii_isdigit(c) ? c - '0' + 4 :
+                  c - 'A' + 14) * (i == 0 ? 1600 : i == 1 ? 40 : 1);
+        }
+        s->otp[BCM2712_OTP_ROW_DUID + w / 2] |= v << (w & 1 ? 16 : 0);
+    }
+}
+
+void bcm2712_firmware_duid(BCM2712FirmwareState *s,
+                           char buf[BCM2712_DUID_MAX])
+{
+    size_t len = 0, skip;
+
+    for (int w = 0; w < 2 * BCM2712_OTP_DUID_ROWS; w++) {
+        uint32_t v = extract32(s->otp[BCM2712_OTP_ROW_DUID + w / 2],
+                               w & 1 ? 16 : 0, 16);
+
+        if (!v) {
+            break;
+        }
+        v--;
+        for (int i = 0; i < 3; i++) {
+            uint32_t c = i == 0 ? v / 1600 : i == 1 ? v / 40 % 40 : v % 40;
+
+            buf[len++] = c == 3 ? ' ' : c >= 4 && c <= 13 ? '0' + c - 4 :
+                         c >= 14 && c <= 39 ? 'A' + c - 14 : '?';
+        }
+    }
+    buf[len] = 0;
+    /* without the padding */
+    skip = strspn(buf, "0");
+    memmove(buf, buf + skip, len - skip + 1);
+}
+
 static void bcm2712_fw_init_otp(BCM2712FirmwareState *s)
 {
     const uint8_t *m = s->macaddr.a;
@@ -509,6 +567,7 @@ static void bcm2712_fw_init_otp(BCM2712FirmwareState *s)
     s->otp_mac[4] = (m[4] << 24) | ((m[5] + 2) & 0xff) << 16;
     s->otp_mac[5] = ldl_be_p(m);
     memcpy(&s->otp[BCM2712_OTP_ROW_MAC], s->otp_mac, sizeof(s->otp_mac));
+    bcm2712_fw_init_duid(s);
     memset(s->otp_priv, 0, sizeof(s->otp_priv));
 }
 
@@ -1131,7 +1190,7 @@ static int32_t gencmd_readmr(BCM2712FirmwareState *s, GString *out,
 
 /*
  * The BCM2712 OTP rows the firmware dumps: 00-60, 77-92 (customer),
- * 109-114 (rpi-eeprom#797, utils#219).
+ * 109-114 (QR code) (rpi-eeprom#797, utils#219).
  */
 static int32_t gencmd_otp_dump(BCM2712FirmwareState *s, GString *out,
                                int argc, char **argv)
