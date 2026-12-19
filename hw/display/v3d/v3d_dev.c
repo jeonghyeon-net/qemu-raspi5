@@ -818,8 +818,7 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
          * One per host CPU: the vCPUs mostly wait while the GPU renders,
          * and the threads only run while a job is being rendered.
          */
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        s->render_threads = MIN(MAX(n, 1), 32);
+        s->render_threads = MIN(g_get_num_processors(), 32);
     }
     s->tile_pool = v3d_pool_new(s->render_threads - 1);
     s->worker_tile = g_new0(struct V3DTile *,

@@ -12,6 +12,11 @@
 #include <strings.h>
 #include <assert.h>
 
+#ifdef _WIN32
+#define ffs(x) __builtin_ffs(x)
+#define ffsll(x) __builtin_ffsll(x)
+#endif
+
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
