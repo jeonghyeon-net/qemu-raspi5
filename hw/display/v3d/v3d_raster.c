@@ -1043,19 +1043,21 @@ static void fs_ldvary(V3DQPU *q, uint32_t *vary, uint32_t *c)
         return;
     }
     float a[3], iw[3];
+    double dk[3];
     for (int k = 0; k < p->nv; k++) {
         a[k] = v3d_uif(va[p->v[k] * rd->nvary + i]);
         iw[k] = g_array_index(rd->verts, RVert, p->v[k]).invw;
     }
     bool noperspective = flag_bit(st->noperspective, i);
+    /* a0 term: lambda0 * (a0 - a0) / w0 = 0 */
+    for (int k = 1; k < p->nv; k++) {
+        double d = a[k] - a[0];
+        dk[k] = noperspective ? d : d * iw[k];
+    }
     for (int l = 0; l < V3D_LANES; l++) {
         double acc = 0.0;
         for (int k = 1; k < p->nv; k++) {
-            double d = a[k] - a[0];
-            acc += x->lam[k][l] * (noperspective ? d : d * iw[k]);
-        }
-        if (!noperspective && p->nv > 1) {
-            /* a0 term: lambda0 * (a0 - a0) / w0 = 0 */
+            acc += x->lam[k][l] * dk[k];
         }
         vary[l] = v3d_fui((float)acc);
         c[l] = v3d_fui(a[0]);
