@@ -41,6 +41,7 @@
  *   le-mouse       "dx dy [buttons [wheel]]": move/click the LE mouse
  *   le-type        text typed on the LE mouse's keyboard part
  *   le-hid-connected  whether the LE HID device reports are subscribed
+ *   le-appearance  GAP Appearance of the LE peripheral
  *   io-cap         IO capability of the devices for pairing (default none:
  *                  Just Works), e.g. "display-yesno" or "keyboard=keyboard"
  *   pair-state     what a pairing device asks its user, e.g.
@@ -153,7 +154,6 @@ typedef struct BTPeerDesc {
     const char *name;
     uint8_t addr[6];            /* LSB first; LE: static random */
     uint8_t cod[3];             /* BR/EDR class of device */
-    uint16_t appearance;        /* LE */
     uint8_t nuuids;
     uint16_t uuids[3];          /* advertised 16-bit service UUIDs */
 } BTPeerDesc;
@@ -162,22 +162,22 @@ static const BTPeerDesc bt_peers[BT_NUM_PEERS] = {
     [PEER_KBD] = {
         BT_PEER_HID_KEYBOARD, false, "QEMU Virtual Keyboard",
         { 0x01, 0xee, 0xff, 0x54, 0x00, 0x52 },     /* 52:00:54:FF:EE:01 */
-        { 0x40, 0x05, 0x00 }, 0, 2, { 0x1124, 0x1200 }
+        { 0x40, 0x05, 0x00 }, 2, { 0x1124, 0x1200 }
     },
     [PEER_LE] = {
         BT_PEER_LE_PERIPHERAL, true, "QEMU Virtual Beacon",
         { 0x02, 0xee, 0xff, 0x54, 0x00, 0xd2 },     /* D2:00:54:FF:EE:02 */
-        { 0 }, 0, 2, { 0x180f, 0x180a }
+        { 0 }, 2, { 0x180f, 0x180a }
     },
     [PEER_SPK] = {
         BT_PEER_A2DP_SINK, false, "QEMU Virtual Speaker",
         { 0x03, 0xee, 0xff, 0x54, 0x00, 0x52 },     /* 52:00:54:FF:EE:03 */
-        { 0x04, 0x04, 0x24 }, 0, 3, { 0x110b, 0x110c, 0x110e }
+        { 0x04, 0x04, 0x24 }, 3, { 0x110b, 0x110c, 0x110e }
     },
     [PEER_HOG] = {
         BT_PEER_LE_HID, true, "QEMU LE Mouse",
         { 0x04, 0xee, 0xff, 0x54, 0x00, 0xd2 },     /* D2:00:54:FF:EE:04 */
-        { 0 }, 0x03c2, 2, { 0x1812, 0x180f }
+        { 0 }, 2, { 0x1812, 0x180f }
     },
 };
 
@@ -421,8 +421,8 @@ static void bt_le_scan_tick(void *opaque)
         }
         adlen = ad_put(ad, 0x01, &flags, 1);
         adlen += ad_put(ad + adlen, 0x09, d->name, strlen(d->name));
-        if (d->appearance) {
-            stw_le_p(v, d->appearance);
+        if (bt_virt_peer_appearance(s->peers[i])) {
+            stw_le_p(v, bt_virt_peer_appearance(s->peers[i]));
             adlen += ad_put(ad + adlen, 0x19, v, 2);
         }
         bt_le_adv_report(s, d, 0x00, ad, adlen);        /* ADV_IND */
@@ -1757,6 +1757,26 @@ static char *bt_prop_get_a2dp_status(Object *obj, Error **errp)
     return bt_a2dp_status(bt_virt_peer_a2dp(s->peers[PEER_SPK]));
 }
 
+static void bt_prop_get_appearance(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    uint16_t a = bt_virt_peer_appearance(s->peers[PEER_LE]);
+
+    visit_type_uint16(v, name, &a, errp);
+}
+
+static void bt_prop_set_appearance(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    uint16_t a;
+
+    if (visit_type_uint16(v, name, &a, errp)) {
+        bt_virt_peer_set_appearance(s->peers[PEER_LE], a);
+    }
+}
+
 static void bt_prop_get_a2dp_volume(Object *obj, Visitor *v, const char *name,
                                     void *opaque, Error **errp)
 {
@@ -2102,6 +2122,13 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
                               NULL, NULL);
     object_class_property_set_description(oc, "battery-level",
         "Battery Level of the virtual LE peripheral (0..100)");
+    object_class_property_add(oc, "le-appearance", "uint16",
+                              &uint16_type_info, bt_prop_get_appearance,
+                              bt_prop_set_appearance, NULL, NULL);
+    object_class_property_set_description(oc, "le-appearance",
+        "GAP Appearance of the LE peripheral (default 0x0080, Generic "
+        "Computer; e.g. 0x0540 Generic Sensor is not offered by desktop "
+        "Bluetooth UIs)");
     object_class_property_add_str(oc, "a2dp-audiodev",
                                   bt_prop_get_a2dp_audiodev,
                                   bt_prop_set_a2dp_audiodev);

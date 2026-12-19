@@ -168,6 +168,8 @@ struct BTVirtPeer {
     uint16_t battery_handle;
     uint16_t battery_ccc_handle;
     uint8_t battery;
+    uint16_t appearance;
+    GattAttr *appearance_attr;
     bool encrypted;
     /* HID over GATT: report value handles (their CCC follows) */
     uint16_t hog_mouse_handle;
@@ -550,6 +552,19 @@ void bt_virt_peer_new_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
     memcpy(b->key, key, 16);
     b->key_type = key_type;
     peer_bonds_changed(p);
+}
+
+uint16_t bt_virt_peer_appearance(BTVirtPeer *p)
+{
+    return p->appearance;
+}
+
+void bt_virt_peer_set_appearance(BTVirtPeer *p, uint16_t appearance)
+{
+    p->appearance = appearance;
+    if (p->appearance_attr) {
+        stw_le_p(p->appearance_attr->val, appearance);
+    }
 }
 
 /* ---- pairing user interface ---- */
@@ -2288,8 +2303,8 @@ static void gatt_build(BTVirtPeer *p)
 
     gatt_service(p, 0x1800);            /* GAP */
     gatt_char(p, 0x2a00, 0x02, GATT_PERM_READ, p->name, strlen(p->name));
-    stw_le_p(v, hid ? 0x03c2 : 0x0540); /* HID Mouse / Generic Sensor */
-    gatt_char(p, 0x2a01, 0x02, GATT_PERM_READ, v, 2);
+    stw_le_p(v, p->appearance);
+    p->appearance_attr = gatt_char(p, 0x2a01, 0x02, GATT_PERM_READ, v, 2);
 
     gatt_service(p, 0x1801);            /* GATT */
     gatt_char(p, 0x2a05, 0x20, 0, svc_changed, 4);
@@ -3370,6 +3385,8 @@ BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
     p->hid_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, hid_timer_cb, p);
     p->battery = 87;
     p->io_cap = BT_IOCAP_NONE;
+    /* HID Mouse; the other peripheral: Generic Computer, see the header */
+    p->appearance = kind == BT_PEER_LE_HID ? 0x03c2 : 0x0080;
     p->att_mtu = 23;
     switch (kind) {
     case BT_PEER_HID_KEYBOARD:

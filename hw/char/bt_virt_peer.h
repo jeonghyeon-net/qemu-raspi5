@@ -138,6 +138,15 @@ bool bt_virt_peer_le_mouse(BTVirtPeer *p, int dx, int dy, int buttons,
 /* The speaker's A2DP sink */
 BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p);
 
+/*
+ * LE: GAP Appearance (advertised and in GATT).  Desktop Bluetooth UIs
+ * only offer devices BlueZ has an icon for, i.e. with a class of device
+ * or an appearance in the phone, computer, display, media player, scanner
+ * or HID categories; tags and sensors (like real ones) are not listed.
+ */
+uint16_t bt_virt_peer_appearance(BTVirtPeer *p);
+void bt_virt_peer_set_appearance(BTVirtPeer *p, uint16_t appearance);
+
 /* LE peripherals: battery level (notifies the host if subscribed) */
 void bt_virt_peer_set_battery(BTVirtPeer *p, uint8_t level);
 uint8_t bt_virt_peer_get_battery(BTVirtPeer *p);
