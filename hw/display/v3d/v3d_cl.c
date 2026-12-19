@@ -726,9 +726,6 @@ static void render_cfg(RenderCtx *c, const uint8_t *p)
         c->f.depth_type = v.internal_depth_type;
         c->f.early_ds_clear = v.early_depth_stencil_clear;
         c->f.msaa = v.multisample_mode_4x;
-        if (c->f.msaa) {
-            qemu_log_mask(LOG_UNIMP, "v3d: 4x MSAA rendered single-sampled\n");
-        }
         break;
     }
     case 1: {

@@ -278,23 +278,53 @@ float v3d_depth_quantize(uint32_t type, float z)
     return unorm(to_unorm(z, bits), bits);
 }
 
+const float v3d_sample_pos[V3D_MAX_SAMPLES][2] = {
+    { 0.375f, 0.125f }, { 0.875f, 0.375f },
+    { 0.125f, 0.625f }, { 0.625f, 0.875f },
+};
+
+/* Grid entries of the tile buffer in use: rows of gw entries, gh rows */
+static void tile_grid(const V3DFrame *f, int *gw, int *gh)
+{
+    int sc = f->msaa ? 2 : 1;
+
+    *gw = MIN((int)f->tile_w * sc, V3D_TILE_GRID);
+    *gh = MIN((int)f->tile_h * sc, V3D_TILE_GRID);
+}
+
+static void clear_rt(V3DTile *t, const V3DFrame *f, unsigned rt)
+{
+    V3DColor c;
+    int gw, gh;
+
+    memcpy(c.u, f->rt[rt].clear, sizeof(c.u));
+    tile_grid(f, &gw, &gh);
+    for (int y = 0; y < gh; y++) {
+        V3DColor *row = &t->color[rt][y * V3D_TILE_GRID];
+        for (int x = 0; x < gw; x++) {
+            row[x] = c;
+        }
+    }
+}
+
 void v3d_tlb_clear(V3DTile *t, const V3DFrame *f, bool color, bool zs)
 {
+    int gw, gh;
+
+    tile_grid(f, &gw, &gh);
     if (color) {
         for (unsigned rt = 0; rt < f->num_rts && rt < V3D_MAX_RT; rt++) {
-            V3DColor c;
-            memcpy(c.u, f->rt[rt].clear, sizeof(c.u));
-            for (int i = 0; i < V3D_TILE_PIXELS; i++) {
-                t->color[rt][i] = c;
-            }
+            clear_rt(t, f, rt);
         }
     }
     if (zs) {
         float z = v3d_depth_quantize(f->depth_type, f->z_clear);
-        for (int i = 0; i < V3D_TILE_PIXELS; i++) {
-            t->z[i] = z;
+        for (int y = 0; y < gh; y++) {
+            for (int x = 0; x < gw; x++) {
+                t->z[y * V3D_TILE_GRID + x] = z;
+            }
+            memset(&t->st[y * V3D_TILE_GRID], f->s_clear, gw);
         }
-        memset(t->st, f->s_clear, sizeof(t->st));
     }
 }
 
@@ -558,7 +588,8 @@ static void color_decode(uint32_t fmt, const uint8_t *in, V3DColor *c,
 /* Common walk over the pixels of the tile for a load or store */
 typedef struct TileXfer {
     uint32_t buffer, layout, fmt, addr, stride_or_ub, height;
-    bool rb_swap, reverse, flip_y, clear_after, force_a1, all_samples;
+    bool rb_swap, reverse, flip_y, clear_after, force_a1;
+    uint8_t decimate;           /* V3D_DECIMATE_MODE_* */
 } TileXfer;
 
 static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
@@ -577,7 +608,7 @@ static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
         x->flip_y = st.flip_y;
         x->clear_after = st.clear_buffer_being_stored;
         x->force_a1 = false;
-        x->all_samples = st.decimate_mode == V3D_DECIMATE_MODE_ALL_SAMPLES;
+        x->decimate = st.decimate_mode;
     } else {
         struct V3D71_LOAD_TILE_BUFFER_GENERAL ld;
         V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(p, &ld);
@@ -592,14 +623,17 @@ static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
         x->flip_y = ld.flip_y;
         x->clear_after = false;
         x->force_a1 = ld.force_alpha_1;
-        x->all_samples = ld.decimate_mode == V3D_DECIMATE_MODE_ALL_SAMPLES;
+        x->decimate = ld.decimate_mode;
     }
 }
 
-/* Move one pixel (tile buffer index idx) to or from memory at va */
+/*
+ * Move one pixel (tile buffer index idx) to or from memory at va.  A store
+ * may pass the colour to write in rc (a multisample resolve).
+ */
 static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                        const TileXfer *x0, bool store, int idx, uint32_t va,
-                       uint32_t cpp)
+                       uint32_t cpp, const V3DColor *rc)
 {
     const TileXfer *xp = x0;
     uint8_t buf[16];
@@ -609,7 +643,7 @@ static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         bool is_int = type_is_int(rt->type);
         V3DColor c;
         if (store) {
-            c = t->color[xp->buffer][idx];
+            c = rc ? *rc : t->color[xp->buffer][idx];
             if (xp->rb_swap) {
                 uint32_t tmp = c.u[0];
                 c.u[0] = c.u[2];
@@ -733,32 +767,59 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         mb_h = x.stride_or_ub;
     }
 
-    /*
-     * The tile buffer is single-sampled.  A 4x multisampled image in memory
-     * (decimate mode "all samples") keeps each pixel's samples as a 2x2
-     * block: stores replicate the pixel, loads take sample 0.
-     */
-    unsigned ns = x.all_samples ? 2 : 1;
-
     for (uint32_t py = 0; py < h; py++) {
         for (uint32_t px = 0; px < w; px++) {
-            int idx = py * V3D_MAX_TILE_DIM + px;
-            for (unsigned sy = 0; sy < ns; sy++) {
-                for (unsigned sx = 0; sx < ns; sx++) {
-                    uint32_t xx = (t->x0 + px) * ns + sx;
-                    uint32_t y = (t->y0 + py) * ns + sy;
-                    if (x.flip_y && x.height) {
-                        y = x.height - 1 - y;
-                    }
-                    xfer_pixel(mem, t, f, &x, store, idx,
-                               x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
-                                                         stride, mb_h), cpp);
-                    if (!store) {
-                        break;
+            uint32_t mx = t->x0 + px, my = t->y0 + py;
+            unsigned ns = 1, sc = 1;
+            V3DColor avg, *rc = NULL;
+
+            if (x.decimate == V3D_DECIMATE_MODE_ALL_SAMPLES) {
+                /* each pixel is a 2x2 block of samples in memory */
+                ns = V3D_MAX_SAMPLES;
+                sc = 2;
+            } else if (f->msaa && store && x.buffer < V3D_MAX_RT &&
+                       x.decimate == V3D_DECIMATE_MODE_4X &&
+                       !type_is_int(f->rt[x.buffer].type)) {
+                /* resolve: the average of the four samples */
+                memset(&avg, 0, sizeof(avg));
+                for (int s = 0; s < V3D_MAX_SAMPLES; s++) {
+                    const V3DColor *c =
+                        &t->color[x.buffer][v3d_tile_idx(f, px, py, s)];
+                    for (int i = 0; i < 4; i++) {
+                        avg.f[i] += c->f[i] * 0.25f;
                     }
                 }
-                if (!store) {
+                rc = &avg;
+            }
+            for (unsigned s = 0; s < ns; s++) {
+                /*
+                 * Without MSAA in the tile buffer a 4x image gets the pixel
+                 * in all its samples, and loads take sample 0.
+                 */
+                int idx = v3d_tile_idx(f, px, py, f->msaa ? s : 0);
+                uint32_t xx = mx * sc + (s & 1);
+                uint32_t y = my * sc + (s >> 1);
+                if (!store && !f->msaa && s) {
                     break;
+                }
+                if (x.flip_y && x.height) {
+                    y = x.height - 1 - y;
+                }
+                xfer_pixel(mem, t, f, &x, store, idx,
+                           x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
+                                                     stride, mb_h), cpp, rc);
+            }
+            if (!store && f->msaa && ns == 1) {
+                /* a single-sampled image fills all samples */
+                int i0 = v3d_tile_idx(f, px, py, 0);
+                for (int s = 1; s < V3D_MAX_SAMPLES; s++) {
+                    int i = v3d_tile_idx(f, px, py, s);
+                    if (x.buffer < V3D_MAX_RT) {
+                        t->color[x.buffer][i] = t->color[x.buffer][i0];
+                    } else {
+                        t->z[i] = t->z[i0];
+                        t->st[i] = t->st[i0];
+                    }
                 }
             }
         }
@@ -766,11 +827,7 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
 
     if (store && x.clear_after) {
         if (x.buffer < V3D_MAX_RT) {
-            V3DColor c;
-            memcpy(c.u, f->rt[x.buffer].clear, sizeof(c.u));
-            for (int i = 0; i < V3D_TILE_PIXELS; i++) {
-                t->color[x.buffer][i] = c;
-            }
+            clear_rt(t, f, x.buffer);
         } else {
             v3d_tlb_clear(t, f, false, true);
         }

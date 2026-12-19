@@ -43,11 +43,21 @@ typedef union V3DColor {
     uint32_t u[4];
 } V3DColor;
 
+/*
+ * The tile buffer is a grid of samples with a fixed row stride.  Without
+ * multisampling a grid entry is a pixel; in 4x MSAA mode (tiles are at most
+ * half as large) sample s of tile pixel (x, y) is at (2x + (s & 1),
+ * 2y + (s >> 1)), the same 2x2 arrangement as multisampled images in memory.
+ */
+#define V3D_TILE_GRID       (2 * V3D_MAX_TILE_DIM)
+#define V3D_TILE_SAMPLES    (V3D_TILE_GRID * V3D_TILE_GRID)
+#define V3D_MAX_SAMPLES     4
+
 typedef struct V3DTile {
     int x0, y0;                 /* pixel origin of the current tile */
-    V3DColor color[V3D_MAX_RT][V3D_TILE_PIXELS];
-    float z[V3D_TILE_PIXELS];
-    uint8_t st[V3D_TILE_PIXELS];
+    V3DColor color[V3D_MAX_RT][V3D_TILE_SAMPLES];
+    float z[V3D_TILE_SAMPLES];
+    uint8_t st[V3D_TILE_SAMPLES];
 } V3DTile;
 
 /* Per-frame (render job) configuration from the RCL */
@@ -62,6 +72,19 @@ typedef struct V3DFrame {
     uint8_t s_clear;
     V3DRTConfig rt[V3D_MAX_RT];
 } V3DFrame;
+
+/* Sample positions within a pixel in 4x MSAA mode */
+extern const float v3d_sample_pos[V3D_MAX_SAMPLES][2];
+
+/* Tile buffer index of sample s of tile pixel (x, y) */
+static inline int v3d_tile_idx(const V3DFrame *f, int x, int y, int s)
+{
+    if (f->msaa) {
+        x = 2 * x + (s & 1);
+        y = 2 * y + (s >> 1);
+    }
+    return y * V3D_TILE_GRID + x;
+}
 
 typedef struct V3DStencilCfg {
     uint8_t func, sfail, zfail, pass;

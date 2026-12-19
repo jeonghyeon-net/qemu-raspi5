@@ -868,8 +868,10 @@ typedef struct FSCtx {
     RPrim *p;
     double lam[3][V3D_LANES];
     float w[V3D_LANES];
-    float z[V3D_LANES];
-    int idx[V3D_LANES];         /* tile pixel index, -1 outside */
+    float z[V3D_LANES];         /* at the pixel centre */
+    float zs[V3D_MAX_SAMPLES][V3D_LANES];   /* at each sample (MSAA) */
+    uint8_t smask[V3D_LANES];   /* covered samples (bit 0 without MSAA) */
+    int tx[V3D_LANES], ty[V3D_LANES];   /* tile pixel, tx < 0 outside */
     float pc[2][V3D_LANES];     /* point / line coordinates */
     unsigned vary_idx;
     unsigned implicit;          /* implicit varyings still to deliver */
@@ -878,13 +880,33 @@ typedef struct FSCtx {
     /* TLB write state */
     uint32_t wcfg;
     uint8_t wspec;
-    unsigned wleft, wn;
+    unsigned wleft, wn, wsample;
     uint32_t wbuf[4][V3D_LANES];
     /* TLB read state */
     uint32_t rcfg;
     unsigned rleft, rn;
-    uint32_t rbuf[4][V3D_LANES];
+    uint32_t rbuf[4 * V3D_MAX_SAMPLES][V3D_LANES];
 } FSCtx;
+
+/* Number of samples per pixel in the tile buffer */
+static inline int frame_samples(const V3DFrame *f)
+{
+    return f->msaa ? V3D_MAX_SAMPLES : 1;
+}
+
+/* Samples of lane l the shader still covers (its MSF) */
+static inline unsigned lane_samples(V3DQPU *q, FSCtx *x, int l)
+{
+    if (x->tx[l] < 0 || !q->msf[l]) {
+        return 0;
+    }
+    return x->r->f->msaa ? q->msf[l] : 1;
+}
+
+static inline int lane_idx(FSCtx *x, int l, int s)
+{
+    return v3d_tile_idx(x->r->f, x->tx[l], x->ty[l], s);
+}
 
 static bool flag_bit(const uint32_t *bits, unsigned i)
 {
@@ -963,33 +985,48 @@ static unsigned spec_words(uint8_t spec)
     }
 }
 
+/* TLB specifier bit 2: one value for the pixel, else one per sample */
+#define SPEC_PER_PIXEL  (1u << 2)
+
 static void fs_apply_write(V3DQPU *q, FSCtx *x, uint16_t lanes)
 {
     V3DRender *r = x->r;
     RDraw *rd = x->rd;
     uint8_t spec = x->wspec;
     unsigned type = spec >> 6;
+    const V3DDrawState *st = &rd->d->st;
 
     if (type == 2) {
         if (((spec >> 4) & 3) != 0) {
             qemu_log_mask(LOG_UNIMP, "v3d: TLB stencil write\n");
             return;
         }
-        bool per_pixel = spec & 8;
+        bool qpu_z = spec & 8;      /* else the rasterised Z */
         for (int l = 0; l < V3D_LANES; l++) {
-            if (!(lanes & (1u << l)) || !q->msf[l] || x->idx[l] < 0) {
+            unsigned m = lane_samples(q, x, l);
+            if (!(lanes & (1u << l)) || !m) {
                 continue;
             }
-            float z = per_pixel ? v3d_uif(x->wbuf[0][l]) : x->z[l];
-            if (rd->d->st.cfg & (1u << 18)) {
-                z = MIN(MAX(z, rd->d->st.zmin), rd->d->st.zmax);
+            for (int smp = 0; smp < frame_samples(r->f); smp++) {
+                if (!(m & (1u << smp))) {
+                    continue;
+                }
+                float z = qpu_z ? v3d_uif(x->wbuf[0][l]) : x->zs[smp][l];
+                if (st->cfg & (1u << 18)) {
+                    z = MIN(MAX(z, st->zmin), st->zmax);
+                }
+                if (r->f->depth_type != V3D_DEPTH_32F) {
+                    z = MIN(MAX(z, 0.0f), 1.0f);
+                }
+                if (ds_test(r, rd, x->p->back, lane_idx(x, l, smp), z)) {
+                    rd->samples_passed++;
+                } else {
+                    m &= ~(1u << smp);
+                }
             }
-            if (r->f->depth_type != V3D_DEPTH_32F) {
-                z = MIN(MAX(z, 0.0f), 1.0f);
-            }
-            if (ds_test(r, rd, x->p->back, x->idx[l], z)) {
-                rd->samples_passed++;
-            } else {
+            if (r->f->msaa) {
+                q->msf[l] = m;
+            } else if (!m) {
                 q->msf[l] = 0;
             }
         }
@@ -1000,9 +1037,13 @@ static void fs_apply_write(V3DQPU *q, FSCtx *x, uint16_t lanes)
     if (rt >= (int)r->f->num_rts || !r->f->rt[rt].used) {
         return;
     }
+    /* per-sample writes go to sample wsample only */
+    unsigned only = (r->f->msaa && !(spec & SPEC_PER_PIXEL)) ?
+                    1u << x->wsample : 0xf;
     for (int l = 0; l < V3D_LANES; l++) {
         V3DColor c;
-        if (!(lanes & (1u << l)) || !q->msf[l] || x->idx[l] < 0) {
+        unsigned m = lane_samples(q, x, l) & only;
+        if (!(lanes & (1u << l)) || !m) {
             continue;
         }
         if (type == 3) {
@@ -1020,8 +1061,12 @@ static void fs_apply_write(V3DQPU *q, FSCtx *x, uint16_t lanes)
                 c.u[w] = x->wbuf[w][l];
             }
         }
-        v3d_tlb_color_write(r->t, r->f, &rd->d->st, rt, x->idx[l], &c,
-                            type == 0);
+        for (int smp = 0; smp < frame_samples(r->f); smp++) {
+            if (m & (1u << smp)) {
+                v3d_tlb_color_write(r->t, r->f, st, rt, lane_idx(x, l, smp),
+                                    &c, type == 0);
+            }
+        }
     }
 }
 
@@ -1034,8 +1079,16 @@ static void fs_tlb_write(V3DQPU *q, const uint32_t *val, uint16_t lanes,
         x->wcfg = cfg;
     }
     if (!x->wleft) {
-        x->wspec = x->wcfg & 0xff;
-        x->wcfg = (x->wcfg >> 8) | 0xff000000u;
+        uint8_t spec = x->wspec;
+        /* per-sample colour writes repeat the specifier for each sample */
+        if (x->r->f->msaa && x->wn && (spec >> 6) != 2 &&
+            !(spec & SPEC_PER_PIXEL) && x->wsample + 1 < V3D_MAX_SAMPLES) {
+            x->wsample++;
+        } else {
+            x->wspec = x->wcfg & 0xff;
+            x->wcfg = (x->wcfg >> 8) | 0xff000000u;
+            x->wsample = 0;
+        }
         x->wleft = spec_words(x->wspec);
         x->wn = 0;
     }
@@ -1056,34 +1109,43 @@ static void fs_tlb_read(V3DQPU *q, uint32_t *out, bool has_cfg, uint32_t cfg)
     if (!x->rleft) {
         uint8_t spec = x->rcfg & 0xff;
         unsigned type = spec >> 6;
+        unsigned words = spec_words(spec);
+        /* per-sample reads return each sample in turn */
+        unsigned ns = r->f->msaa && !(spec & SPEC_PER_PIXEL) ?
+                      V3D_MAX_SAMPLES : 1;
         x->rcfg = (x->rcfg >> 8) | 0xff000000u;
-        x->rleft = spec_words(spec);
+        x->rleft = words * ns;
         x->rn = 0;
-        for (int l = 0; l < V3D_LANES; l++) {
-            int idx = x->idx[l] < 0 ? 0 : x->idx[l];
-            if (type == 2) {
-                x->rbuf[0][l] = ((spec >> 4) & 3) ? r->t->st[idx]
-                                                  : v3d_fui(r->t->z[idx]);
-                continue;
-            }
-            int rt = 7 - ((spec >> 3) & 7);
-            V3DColor *c = &r->t->color[rt][idx];
-            if (type == 3) {
-                bool swap = spec & 2;
-                for (int w = 0; w < 2; w++) {
-                    uint16_t a = v3d_f32_to_f16(c->f[w * 2]);
-                    uint16_t b = v3d_f32_to_f16(c->f[w * 2 + 1]);
-                    x->rbuf[w][l] = swap ? (a | (uint32_t)b << 16)
-                                         : (b | (uint32_t)a << 16);
+        for (unsigned smp = 0; smp < ns; smp++) {
+            uint32_t (*rb)[V3D_LANES] = &x->rbuf[smp * words];
+            for (int l = 0; l < V3D_LANES; l++) {
+                int idx = x->tx[l] < 0 ? 0 : lane_idx(x, l, ns > 1 ? smp :
+                                                      q->sampid);
+                if (type == 2) {
+                    rb[0][l] = ((spec >> 4) & 3) ? r->t->st[idx]
+                                                 : v3d_fui(r->t->z[idx]);
+                    continue;
                 }
-            } else {
-                for (int w = 0; w < 4; w++) {
-                    x->rbuf[w][l] = c->u[w];
+                int rt = 7 - ((spec >> 3) & 7);
+                V3DColor *c = &r->t->color[rt][idx];
+                if (type == 3) {
+                    bool swap = spec & 2;
+                    for (unsigned w = 0; w < 2 && w < words; w++) {
+                        uint16_t a = v3d_f32_to_f16(c->f[w * 2]);
+                        uint16_t b = v3d_f32_to_f16(c->f[w * 2 + 1]);
+                        rb[w][l] = swap ? (a | (uint32_t)b << 16)
+                                        : (b | (uint32_t)a << 16);
+                    }
+                } else {
+                    for (unsigned w = 0; w < 4 && w < words; w++) {
+                        rb[w][l] = c->u[w];
+                    }
                 }
             }
         }
     }
-    memcpy(out, x->rbuf[x->rn++ & 3], sizeof(uint32_t) * V3D_LANES);
+    memcpy(out, x->rbuf[x->rn++ % (4 * V3D_MAX_SAMPLES)],
+           sizeof(uint32_t) * V3D_LANES);
     x->rleft--;
 }
 
@@ -1093,7 +1155,10 @@ static const V3DQPUEnv fs_env = {
     .tlb_read = fs_tlb_read,
 };
 
-/* Shade one 4x4 block; px/py are pixel coordinates per lane */
+/*
+ * Shade one 4x4 block; px/py are pixel coordinates per lane, x->smask the
+ * covered samples and x->zs their depth.
+ */
 static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
                         const int *px, const int *py, uint16_t cov)
 {
@@ -1101,13 +1166,29 @@ static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
     V3DTile *t = r->t;
     V3DQPU *q;
     bool late = rd->rec.fragment_shader_does_z_writes;
+    bool ms = r->f->msaa;
+    int ns = frame_samples(r->f);
+    /* sample rate shading: one invocation per covered sample */
+    int passes = ms && rd->rec.enable_sample_rate_shading ? ns : 1;
 
     for (int l = 0; l < V3D_LANES; l++) {
         int tx = px[l] - t->x0, ty = py[l] - t->y0;
-        x->idx[l] = (tx >= 0 && ty >= 0 && tx < V3D_MAX_TILE_DIM &&
-                     ty < V3D_MAX_TILE_DIM) ? ty * V3D_MAX_TILE_DIM + tx : -1;
-        if (x->idx[l] < 0) {
+        bool in = tx >= 0 && ty >= 0 && tx < (int)r->f->tile_w &&
+                  ty < (int)r->f->tile_h;
+        x->tx[l] = in ? tx : -1;
+        x->ty[l] = ty;
+        if (!in || !(cov & (1u << l))) {
             cov &= ~(1u << l);
+            x->smask[l] = 0;
+        }
+        for (int smp = 0; smp < ns; smp++) {
+            float *z = &x->zs[smp][l];
+            if (st->cfg & (1u << 18)) {
+                *z = MIN(MAX(*z, st->zmin), st->zmax);
+            }
+            if (r->f->depth_type != V3D_DEPTH_32F) {
+                *z = MIN(MAX(*z, 0.0f), 1.0f);
+            }
         }
         if (st->cfg & (1u << 18)) {
             x->z[l] = MIN(MAX(x->z[l], st->zmin), st->zmax);
@@ -1119,42 +1200,75 @@ static void shade_block(V3DRender *r, RDraw *rd, RPrim *p, FSCtx *x,
 
     if (!late) {
         for (int l = 0; l < V3D_LANES; l++) {
-            if ((cov & (1u << l)) &&
-                !ds_test(r, rd, p->back, x->idx[l], x->z[l])) {
+            if (!(cov & (1u << l))) {
+                continue;
+            }
+            for (int smp = 0; smp < ns; smp++) {
+                if ((x->smask[l] & (1u << smp)) &&
+                    !ds_test(r, rd, p->back, lane_idx(x, l, smp),
+                             x->zs[smp][l])) {
+                    x->smask[l] &= ~(1u << smp);
+                }
+            }
+            rd->samples_passed += ctpop8(x->smask[l]);
+            if (!x->smask[l]) {
                 cov &= ~(1u << l);
             }
         }
-        rd->samples_passed += ctpop16(cov);
     }
     if (!cov) {
         return;
     }
 
     q = g_new(V3DQPU, 1);
-    v3d_qpu_init(q, r->s, r->mem, V3D_STAGE_FS,
-                 rd->rec.fragment_shader_code_address,
-                 rd->rec.fragment_shader_uniforms_address,
-                 rd->rec.fragment_shader_start_in_final_thread_section);
-    q->env = &fs_env;
-    q->opaque = x;
-    q->revf = p->back;
-    for (int l = 0; l < V3D_LANES; l++) {
-        q->xc[l] = px[l];
-        q->yc[l] = py[l];
-        q->msf[l] = (cov & (1u << l)) ? 0xf : 0;
-        q->rf[1][l] = v3d_fui(x->w[l]);
-        q->rf[2][l] = v3d_fui(x->z[l]);
-        q->rf[3][l] = v3d_fui(x->w[l]);
-    }
-    x->vary_idx = 0;
-    x->implicit = x->implicit_total;
-    x->wcfg = x->rcfg = 0xffffffffu;
-    x->wleft = x->rleft = 0;
-    x->late_z = late;
-    if (!v3d_qpu_run(q, FS_BUDGET) || !q->ended) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "v3d: fragment shader at 0x%08x did not finish\n",
-                      rd->rec.fragment_shader_code_address);
+    for (int pass = 0; pass < passes; pass++) {
+        uint16_t pcov = 0;
+        for (int l = 0; l < V3D_LANES; l++) {
+            if ((cov & (1u << l)) &&
+                (passes == 1 || (x->smask[l] & (1u << pass)))) {
+                pcov |= 1u << l;
+            }
+        }
+        if (!pcov) {
+            continue;
+        }
+        v3d_qpu_init(q, r->s, r->mem, V3D_STAGE_FS,
+                     rd->rec.fragment_shader_code_address,
+                     rd->rec.fragment_shader_uniforms_address,
+                     rd->rec.fragment_shader_start_in_final_thread_section);
+        q->env = &fs_env;
+        q->opaque = x;
+        q->revf = p->back;
+        if (passes > 1) {
+            q->sampid = pass;
+            q->xoff = v3d_sample_pos[pass][0];
+            q->yoff = v3d_sample_pos[pass][1];
+        }
+        for (int l = 0; l < V3D_LANES; l++) {
+            q->xc[l] = px[l];
+            q->yc[l] = py[l];
+            if (!(pcov & (1u << l))) {
+                q->msf[l] = 0;
+            } else if (!ms) {
+                q->msf[l] = 0xf;
+            } else {
+                q->msf[l] = passes > 1 ? 1u << pass : x->smask[l];
+            }
+            q->rf[1][l] = v3d_fui(x->w[l]);
+            q->rf[2][l] = v3d_fui(passes > 1 ? x->zs[pass][l] : x->z[l]);
+            q->rf[3][l] = v3d_fui(x->w[l]);
+        }
+        x->vary_idx = 0;
+        x->implicit = x->implicit_total;
+        x->wcfg = x->rcfg = 0xffffffffu;
+        x->wleft = x->rleft = 0;
+        x->wn = x->wsample = 0;
+        x->late_z = late;
+        if (!v3d_qpu_run(q, FS_BUDGET) || !q->ended) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "v3d: fragment shader at 0x%08x did not finish\n",
+                          rd->rec.fragment_shader_code_address);
+        }
     }
     g_free(q);
     if ((++r->fs_batches & 0x3ff) == 0) {
@@ -1269,6 +1383,14 @@ static void raster_tri(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
         }
     }
 
+    /* multisampling: coverage and depth at each sample (1/256 pixel) */
+    bool ms = r->f->msaa, ovs = ms && ((st->cfg >> 14) & 3);
+    int sp[V3D_MAX_SAMPLES][2];
+    for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+        sp[smp][0] = (int)(v3d_sample_pos[smp][0] * 256.0f);
+        sp[smp][1] = (int)(v3d_sample_pos[smp][1] * 256.0f);
+    }
+
     x->implicit_total = implicit_count(rd, 3);
     int bx0 = x0 & ~3, by0 = y0 & ~3;
     for (int by = by0; by < y1; by += 4) {
@@ -1282,14 +1404,12 @@ static void raster_tri(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
                 int64_t e[3];
                 bool in = px[l] >= x0 && px[l] < x1 &&
                           py[l] >= y0 && py[l] < y1;
+                bool cin = in;
                 for (int k = 0; k < 3; k++) {
                     e[k] = ex[k] * sx + ey[k] * sy + ec[k];
                     if (e[k] < 0 || (e[k] == 0 && !tl[k])) {
-                        in = false;
+                        cin = false;
                     }
-                }
-                if (in) {
-                    cov |= 1u << l;
                 }
                 /* barycentrics: edge opposite to each vertex */
                 double lam[3];
@@ -1304,6 +1424,34 @@ static void raster_tri(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
                 }
                 x->w[l] = sw != 0.0 ? (float)(1.0 / sw) : 0.0f;
                 x->z[l] = (float)z + zoff;
+
+                x->smask[l] = cin;
+                x->zs[0][l] = x->z[l];
+                if (ms) {
+                    x->smask[l] = 0;
+                    for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+                        int64_t qx = (int64_t)px[l] * 256 +
+                                     (ovs ? sp[smp][0] : 128);
+                        int64_t qy = (int64_t)py[l] * 256 +
+                                     (ovs ? sp[smp][1] : 128);
+                        bool sin = in;
+                        for (int k = 0; k < 3; k++) {
+                            e[k] = ex[k] * qx + ey[k] * qy + ec[k];
+                            if (e[k] < 0 || (e[k] == 0 && !tl[k])) {
+                                sin = false;
+                            }
+                        }
+                        x->smask[l] |= sin << smp;
+                        x->zs[smp][l] = (float)((e[0] * (double)v[o[2]]->z +
+                                                 e[1] * (double)v[o[0]]->z +
+                                                 e[2] * (double)v[o[1]]->z) /
+                                                area) + zoff;
+                    }
+                    x->smask[l] &= st->sample_mask;
+                }
+                if (x->smask[l]) {
+                    cov |= 1u << l;
+                }
             }
             if (cov) {
                 shade_block(r, rd, p, x, px, py, cov);
@@ -1323,6 +1471,13 @@ static void raster_point(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
     int x1 = MIN(bd->x1, (int)ceilf(left + size - 0.5f));
     int y1 = MIN(bd->y1, (int)ceilf(top + size - 0.5f));
 
+    if (r->f->msaa) {
+        /* pixels with any sample inside */
+        x0 = MAX(bd->x0, (int)floorf(left - 0.125f));
+        y0 = MAX(bd->y0, (int)floorf(top - 0.125f));
+        x1 = MIN(bd->x1, (int)ceilf(left + size) + 1);
+        y1 = MIN(bd->y1, (int)ceilf(top + size) + 1);
+    }
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
@@ -1333,8 +1488,32 @@ static void raster_point(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
             uint16_t cov = 0;
             lane_xy(bx, by, px, py);
             for (int l = 0; l < V3D_LANES; l++) {
-                if (px[l] >= x0 && px[l] < x1 && py[l] >= y0 && py[l] < y1) {
+                bool in = px[l] >= x0 && px[l] < x1 &&
+                          py[l] >= y0 && py[l] < y1;
+                x->smask[l] = in;
+                if (r->f->msaa && (rd->d->st.cfg >> 14) & 3) {
+                    /* samples inside the point's square */
+                    x->smask[l] = 0;
+                    for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+                        float sx = px[l] + v3d_sample_pos[smp][0];
+                        float sy = py[l] + v3d_sample_pos[smp][1];
+                        bool sin = sx >= left && sx < left + size &&
+                                   sy >= top && sy < top + size &&
+                                   px[l] >= bd->x0 && px[l] < bd->x1 &&
+                                   py[l] >= bd->y0 && py[l] < bd->y1;
+                        x->smask[l] |= sin << smp;
+                    }
+                } else if (r->f->msaa && in) {
+                    x->smask[l] = 0xf;
+                }
+                if (r->f->msaa) {
+                    x->smask[l] &= rd->d->st.sample_mask;
+                }
+                if (x->smask[l]) {
                     cov |= 1u << l;
+                }
+                for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+                    x->zs[smp][l] = v->z;
                 }
                 x->lam[0][l] = 1.0;
                 x->lam[1][l] = x->lam[2][l] = 0.0;
@@ -1383,8 +1562,26 @@ static void raster_line(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
                 float t = (cx * dx + cy * dy) / len2;
                 /* perpendicular distance along the minor axis */
                 float d = xmajor ? fabsf(cy - t * dy) : fabsf(cx - t * dx);
-                if (px[l] >= x0 && px[l] < x1 && py[l] >= y0 && py[l] < y1 &&
-                    t >= 0.0f && t < 1.0f && d < hw) {
+                bool in = px[l] >= x0 && px[l] < x1 &&
+                          py[l] >= y0 && py[l] < y1;
+                x->smask[l] = in && t >= 0.0f && t < 1.0f && d < hw;
+                if (r->f->msaa) {
+                    bool ovs = (rd->d->st.cfg >> 14) & 3;
+                    x->smask[l] = 0;
+                    for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+                        float sx = (ovs ? v3d_sample_pos[smp][0] : 0.5f) +
+                                   px[l] - a->x;
+                        float sy = (ovs ? v3d_sample_pos[smp][1] : 0.5f) +
+                                   py[l] - a->y;
+                        /* multisampled lines cover a rectangle */
+                        float st = (sx * dx + sy * dy) / len2;
+                        float sd = fabsf(sx * dy - sy * dx) / len;
+                        x->smask[l] |= (in && st >= 0.0f && st < 1.0f &&
+                                        sd < hw) << smp;
+                    }
+                    x->smask[l] &= rd->d->st.sample_mask;
+                }
+                if (x->smask[l]) {
                     cov |= 1u << l;
                 }
                 double tl = MIN(MAX(t, 0.0f), 1.0f);
@@ -1394,6 +1591,9 @@ static void raster_line(V3DRender *r, RDraw *rd, RPrim *p, const Bounds *bd,
                 double sw = (1.0 - tl) * a->invw + tl * b->invw;
                 x->w[l] = sw != 0.0 ? (float)(1.0 / sw) : 1.0f;
                 x->z[l] = (float)((1.0 - tl) * a->z + tl * b->z);
+                for (int smp = 0; smp < V3D_MAX_SAMPLES; smp++) {
+                    x->zs[smp][l] = x->z[l];
+                }
                 x->pc[0][l] = t * len;
                 x->pc[1][l] = 0.0f;
             }

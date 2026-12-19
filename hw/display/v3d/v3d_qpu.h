@@ -68,6 +68,8 @@ struct V3DQPU {
     uint32_t rtop[V3D_LANES];
     uint32_t tidx;
     int32_t xc[V3D_LANES], yc[V3D_LANES];   /* FS pixel coordinates */
+    float xoff, yoff;           /* FXCD/FYCD offset: pixel centre or sample */
+    uint8_t sampid;             /* sample being shaded (sample rate shading) */
     uint32_t iid;               /* instance id */
     uint32_t nnmode;            /* v8dot signedness */
 

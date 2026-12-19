@@ -155,6 +155,8 @@ void v3d_qpu_init(V3DQPU *q, BCM2712V3DState *s, V3DMem *mem,
     q->tidx = 0;
     memset(q->xc, 0, sizeof(q->xc));
     memset(q->yc, 0, sizeof(q->yc));
+    q->xoff = q->yoff = 0.5f;
+    q->sampid = 0;
     q->iid = 0;
     q->vpm_in = q->vpm_out = NULL;
     q->vpm_in_rows = q->vpm_out_rows = 0;
@@ -873,11 +875,11 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
     }
     case V3D_QPU_A_FXCD:
         o->ftype = FL_FLOAT;
-        LANES o->v[l] = v3d_fui((float)q->xc[l] + 0.5f);
+        LANES o->v[l] = v3d_fui((float)q->xc[l] + q->xoff);
         break;
     case V3D_QPU_A_FYCD:
         o->ftype = FL_FLOAT;
-        LANES o->v[l] = v3d_fui((float)q->yc[l] + 0.5f);
+        LANES o->v[l] = v3d_fui((float)q->yc[l] + q->yoff);
         break;
     case V3D_QPU_A_XCD:
         LANES o->v[l] = q->xc[l];
@@ -895,6 +897,8 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
         LANES o->v[l] = q->iid;
         break;
     case V3D_QPU_A_SAMPID:
+        LANES o->v[l] = q->sampid;
+        break;
     case V3D_QPU_A_BARRIERID:
         LANES o->v[l] = 0;
         break;
