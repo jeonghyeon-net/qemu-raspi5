@@ -30,8 +30,15 @@
 
 #define VIRTUAL_PMU_IRQ         7
 
-/* SDHCI v3, 200 MHz base clock, SDMA + ADMA2, 3.3V/1.8V, high speed */
-#define BCM2712_SDHC_CAPAREG    0x0569c8b4
+/*
+ * SDHCI v3, 200 MHz base clock, SDMA + ADMA2, 64-bit system bus,
+ * 3.3V/1.8V, high speed
+ */
+#define BCM2712_SDHC_CAPAREG    0x1569c8b4
+/* The command queue engine (CQHCI 5.10) at host + 0x200 */
+#define BCM2712_SDHC_CQE_OFFSET 0x200
+#define BCM2712_SDHC_CQE_SIZE   0x60
+#define BCM2712_SDHC_CQE_VERSION 0x510
 
 #define PPI(cpu, irq) (BCM2712_GIC_NUM_SPIS + (cpu) * GIC_INTERNAL + \
                        GIC_NR_SGIS + (irq))
@@ -147,6 +154,28 @@ static const MemoryRegionOps bcm2712_stepping_ops = {
     .write = bcm2712_stepping_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+/*
+ * The CQHCI registers: Linux reads the version and capabilities; command
+ * queueing is only used with eMMC, which is not modelled.
+ */
+static uint64_t bcm2712_cqe_read(void *opaque, hwaddr addr, unsigned sz)
+{
+    return addr == 0 ? BCM2712_SDHC_CQE_VERSION : 0;
+}
+
+static void bcm2712_cqe_write(void *opaque, hwaddr addr, uint64_t v,
+                              unsigned sz)
+{
+}
+
+static const MemoryRegionOps bcm2712_cqe_ops = {
+    .read = bcm2712_cqe_read,
+    .write = bcm2712_cqe_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
     .valid.max_access_size = 4,
 };
 
@@ -674,6 +703,15 @@ static void bcm2712_realize(DeviceState *dev, Error **errp)
     if (!bcm2712_realize_sdhci(&s->sdio2, BCM2712_SDIO2_BASE,
                                BCM2712_SPI_SDIO2, gicdev, errp)) {
         return;
+    }
+    for (int i = 0; i < 2; i++) {
+        memory_region_init_io(&s->sdhci_cqe[i], OBJECT(s), &bcm2712_cqe_ops,
+                              s, "bcm2712-sdhci-cqe", BCM2712_SDHC_CQE_SIZE);
+        memory_region_add_subregion(get_system_memory(),
+                                    (i ? BCM2712_SDIO2_BASE :
+                                     BCM2712_SDIO1_BASE) +
+                                    BCM2712_SDHC_CQE_OFFSET,
+                                    &s->sdhci_cqe[i]);
     }
 
     /* fw: GPIO, pinctrl, L2 interrupt controllers, IOMMU stubs, DMA */
