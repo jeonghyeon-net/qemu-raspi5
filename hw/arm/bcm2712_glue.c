@@ -172,10 +172,10 @@ static const MemoryRegionOps bcm2712_glue_pinctrl_ops[2] = {
 #define MMMU_SHOOT_DOWN_BUSY    (BIT(30) | BIT(31))
 #define MMMU_DEBUG_INFO         0x38
 /*
- * Version 4, 36-bit VA/PA, 64 KiB big pages, 1 MiB super pages, bypass:
- * the value the BCM2712's IOMMUs report.
+ * Version 4, 37-bit VA/PA, 64 KiB big pages, 1 MiB super pages, bypass:
+ * the value the BCM2712's IOMMUs report ("DEBUG_INFO = 0x20804774").
  */
-#define MMMU_DEBUG_INFO_VALUE   0x20804664
+#define MMMU_DEBUG_INFO_VALUE   0x20804774
 #define IOMMUC_SLOT             (0xb00 / 0x80)
 #define IOMMUC_FLUSH            (BIT(1) | BIT(2))
 
