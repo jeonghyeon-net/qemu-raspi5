@@ -12,15 +12,17 @@
  *     download and launch -- the .hcd patch is accepted and discarded);
  *   - a BR/EDR + LE controller that answers the Linux/BlueZ init sequence,
  *     with event masks, names, class etc. stored but otherwise ignored;
- *   - discovery: an HCI Inquiry reports one emulated BR/EDR peer and LE
- *     scanning reports one emulated advertiser, both with a name, so that
- *     "bluetoothctl scan on" finds something;
- *   - ACL links to those two virtual peers (see bt_virt_peer.c for their
- *     host stacks): Create Connection / LE Create Connection, remote
- *     features/version, Secure Simple Pairing (the peer is NoInputNoOutput,
- *     so the host auto-accepts Just Works), link keys, authentication and
- *     encryption, LE encryption with the key the host got through SMP,
- *     ACL fragmentation/reassembly and host flow control.
+ *   - discovery: an HCI Inquiry reports the emulated BR/EDR peers (a
+ *     keyboard and a speaker) and LE scanning the emulated advertisers (a
+ *     beacon and a HID mouse), all with names, so that "bluetoothctl scan
+ *     on" finds something;
+ *   - ACL links to those virtual peers (see bt_virt_peer.c for their host
+ *     stacks): Create Connection / LE Create Connection (also through the
+ *     filter accept list), remote features/version, Secure Simple Pairing
+ *     (the peers are NoInputNoOutput, so the host auto-accepts Just Works),
+ *     link keys, authentication and encryption, LE encryption with the key
+ *     the host got through SMP, ACL fragmentation/reassembly and host flow
+ *     control.
  *
  * The air interface is not modelled: there is no real link-layer
  * encryption, the controller simply checks keys against what the virtual
@@ -32,6 +34,13 @@
  *   spp-send       text sent from the keyboard's serial port (RFCOMM
  *                  channel 1, which otherwise echoes what it receives)
  *   battery-level  the LE peripheral's Battery Level (notified if subscribed)
+ *   a2dp-audiodev  audiodev the speaker plays to (default: the default one)
+ *   a2dp-wav       file the speaker also writes the decoded stream to
+ *   a2dp-volume    the speaker's AVRCP absolute volume, 0..127
+ *   a2dp-status    the speaker's stream state, codec and frame count
+ *   le-mouse       "dx dy [buttons [wheel]]": move/click the LE mouse
+ *   le-type        text typed on the LE mouse's keyboard part
+ *   le-hid-connected  whether the LE HID device reports are subscribed
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -109,9 +118,7 @@
 #define HCI_ERR_CONN_FAIL_EST       0x3e
 
 /* ACL links to the virtual peers: one per peer, handle = base + index */
-#define PEER_KBD                    0
-#define PEER_LE                     1
-#define BT_NUM_PEERS                2
+enum { PEER_KBD, PEER_LE, PEER_SPK, PEER_HOG, BT_NUM_PEERS };
 #define CONN_HANDLE_BASE            0x0040
 
 #define ACL_MTU_BREDR               1021
@@ -125,8 +132,39 @@
 #define BCM4345C0_ROM_REV           0x0000
 #define BCM4345C0_PATCH_REV         0x0382  /* "build 0898" */
 
-#define PEER_NAME_BREDR             "QEMU Virtual Keyboard"
-#define PEER_NAME_LE                "QEMU Virtual Beacon"
+typedef struct BTPeerDesc {
+    BTVirtPeerKind kind;
+    bool le;
+    const char *name;
+    uint8_t addr[6];            /* LSB first; LE: static random */
+    uint8_t cod[3];             /* BR/EDR class of device */
+    uint16_t appearance;        /* LE */
+    uint8_t nuuids;
+    uint16_t uuids[3];          /* advertised 16-bit service UUIDs */
+} BTPeerDesc;
+
+static const BTPeerDesc bt_peers[BT_NUM_PEERS] = {
+    [PEER_KBD] = {
+        BT_PEER_HID_KEYBOARD, false, "QEMU Virtual Keyboard",
+        { 0x01, 0xee, 0xff, 0x54, 0x00, 0x52 },     /* 52:00:54:FF:EE:01 */
+        { 0x40, 0x05, 0x00 }, 0, 2, { 0x1124, 0x1200 }
+    },
+    [PEER_LE] = {
+        BT_PEER_LE_PERIPHERAL, true, "QEMU Virtual Beacon",
+        { 0x02, 0xee, 0xff, 0x54, 0x00, 0xd2 },     /* D2:00:54:FF:EE:02 */
+        { 0 }, 0, 2, { 0x180f, 0x180a }
+    },
+    [PEER_SPK] = {
+        BT_PEER_A2DP_SINK, false, "QEMU Virtual Speaker",
+        { 0x03, 0xee, 0xff, 0x54, 0x00, 0x52 },     /* 52:00:54:FF:EE:03 */
+        { 0x04, 0x04, 0x24 }, 0, 3, { 0x110b, 0x110c, 0x110e }
+    },
+    [PEER_HOG] = {
+        BT_PEER_LE_HID, true, "QEMU LE Mouse",
+        { 0x04, 0xee, 0xff, 0x54, 0x00, 0xd2 },     /* D2:00:54:FF:EE:04 */
+        { 0 }, 0x03c2, 2, { 0x1812, 0x180f }
+    },
+};
 
 typedef struct BCM43xxBTChardev BCM43xxBTChardev;
 
@@ -152,8 +190,6 @@ struct BCM43xxBTChardev {
     QEMUTimer *le_scan_timer;
 
     uint8_t bdaddr[6];
-    uint8_t peer_bdaddr[6];
-    uint8_t peer_le_addr[6];
     char local_name[248];
     uint8_t class_of_dev[3];
     uint8_t scan_enable;
@@ -167,6 +203,7 @@ struct BCM43xxBTChardev {
 
     uint8_t random_addr[6];
     bool le_create_pending;
+    uint8_t le_accept_list;     /* bitmap of LE peers in the list */
     BTVirtPeer *peers[BT_NUM_PEERS];
     BTConn conns[BT_NUM_PEERS];
 };
@@ -289,86 +326,92 @@ static void bt_inquiry_done(void *opaque)
     bt_send_event(s, EVT_INQUIRY_COMPLETE, &status, 1);
 }
 
-static void bt_report_inquiry_peer(BCM43xxBTChardev *s)
+/* 16-bit UUID list AD/EIR structure */
+static size_t ad_put_uuids(uint8_t *p, const BTPeerDesc *d)
 {
-    /* Class: Peripheral, Keyboard */
-    static const uint8_t cod[3] = { 0x40, 0x05, 0x00 };
-    static const uint8_t uuids[4] = { 0x24, 0x11, 0x00, 0x12 };
+    uint8_t u[6];
+    int i;
+
+    for (i = 0; i < d->nuuids; i++) {
+        stw_le_p(&u[2 * i], d->uuids[i]);
+    }
+    return ad_put(p, 0x03, u, 2 * d->nuuids);
+}
+
+static void bt_report_inquiry_peer(BCM43xxBTChardev *s, const BTPeerDesc *d)
+{
     uint8_t ev[255] = { 0 };
     uint8_t *p = ev;
 
+    *p++ = 1;                                   /* num responses */
+    memcpy(p, d->addr, 6); p += 6;
+    *p++ = 0x01;                                /* page scan rep mode R1 */
+    *p++ = 0x00;                                /* reserved */
+    memcpy(p, d->cod, 3); p += 3;
+    stw_le_p(p, 0x8000 | 0x1234); p += 2;       /* clock offset */
+    *p++ = (uint8_t)-52;                        /* RSSI */
     if (s->inquiry_mode == 2) {
         size_t n = 0;
-        uint8_t *eir = &ev[15];
 
-        *p++ = 1;                               /* num responses */
-        memcpy(p, s->peer_bdaddr, 6); p += 6;
-        *p++ = 0x01;                            /* page scan rep mode R1 */
-        *p++ = 0x00;                            /* reserved */
-        memcpy(p, cod, 3); p += 3;
-        stw_le_p(p, 0x8000 | 0x1234); p += 2;   /* clock offset */
-        *p++ = (uint8_t)-52;                    /* RSSI */
-        n += ad_put(eir + n, 0x09, PEER_NAME_BREDR, strlen(PEER_NAME_BREDR));
-        n += ad_put(eir + n, 0x03, uuids, sizeof(uuids));
+        n += ad_put(p + n, 0x09, d->name, strlen(d->name));
+        n += ad_put_uuids(p + n, d);
         bt_send_event(s, EVT_EXT_INQUIRY_RESULT, ev, 15 + 240);
     } else {
-        *p++ = 1;
-        memcpy(p, s->peer_bdaddr, 6); p += 6;
-        *p++ = 0x01;
-        *p++ = 0x00;
-        memcpy(p, cod, 3); p += 3;
-        stw_le_p(p, 0x8000 | 0x1234); p += 2;
-        *p++ = (uint8_t)-52;
         bt_send_event(s, EVT_INQUIRY_RESULT_RSSI, ev, p - ev);
     }
+}
+
+static void bt_le_adv_report(BCM43xxBTChardev *s, const BTPeerDesc *d,
+                             uint8_t type, const uint8_t *ad, size_t adlen)
+{
+    uint8_t ev[64];
+    uint8_t *p = ev;
+
+    *p++ = LE_ADV_REPORT;
+    *p++ = 1;                       /* num reports */
+    *p++ = type;
+    *p++ = 0x01;                    /* random address */
+    memcpy(p, d->addr, 6); p += 6;
+    *p++ = adlen;
+    memcpy(p, ad, adlen); p += adlen;
+    *p++ = (uint8_t)(-60 - (s->le_reports & 7));
+    bt_le_meta(s, ev, p - ev);
 }
 
 static void bt_le_scan_tick(void *opaque)
 {
     BCM43xxBTChardev *s = opaque;
-    uint8_t ev[64];
-    uint8_t ad[31];
-    size_t adlen = 0;
     uint8_t flags = 0x06;   /* LE General Discoverable, BR/EDR not supported */
-    uint8_t *p = ev;
+    int8_t txpower = 4;
+    uint8_t ad[31], v[2];
+    size_t adlen;
+    int i;
 
     if (!s->le_scan_enable) {
         return;
     }
-    adlen += ad_put(ad + adlen, 0x01, &flags, 1);
-    adlen += ad_put(ad + adlen, 0x09, PEER_NAME_LE, strlen(PEER_NAME_LE));
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        const BTPeerDesc *d = &bt_peers[i];
 
-    *p++ = LE_ADV_REPORT;
-    *p++ = 1;                       /* num reports */
-    *p++ = 0x00;                    /* ADV_IND */
-    *p++ = 0x01;                    /* random address */
-    memcpy(p, s->peer_le_addr, 6); p += 6;
-    *p++ = adlen;
-    memcpy(p, ad, adlen); p += adlen;
-    *p++ = (uint8_t)(-60 - (s->le_reports & 7));
-    bt_le_meta(s, ev, p - ev);
-
-    if (s->le_scan_active) {
-        /*
-         * Active scanning: the scan request gets a response.  Linux holds
-         * back a connectable report until the scan response arrives.
-         */
-        static const uint8_t svcs[4] = { 0x0f, 0x18, 0x0a, 0x18 };
-        int8_t txpower = 4;
-
-        adlen = 0;
-        adlen += ad_put(ad + adlen, 0x03, svcs, sizeof(svcs));
-        adlen += ad_put(ad + adlen, 0x0a, &txpower, 1);
-        p = ev;
-        *p++ = LE_ADV_REPORT;
-        *p++ = 1;
-        *p++ = 0x04;                /* SCAN_RSP */
-        *p++ = 0x01;
-        memcpy(p, s->peer_le_addr, 6); p += 6;
-        *p++ = adlen;
-        memcpy(p, ad, adlen); p += adlen;
-        *p++ = (uint8_t)(-60 - (s->le_reports & 7));
-        bt_le_meta(s, ev, p - ev);
+        if (!d->le || s->conns[i].up) {
+            continue;               /* a connected peripheral stops */
+        }
+        adlen = ad_put(ad, 0x01, &flags, 1);
+        adlen += ad_put(ad + adlen, 0x09, d->name, strlen(d->name));
+        if (d->appearance) {
+            stw_le_p(v, d->appearance);
+            adlen += ad_put(ad + adlen, 0x19, v, 2);
+        }
+        bt_le_adv_report(s, d, 0x00, ad, adlen);        /* ADV_IND */
+        if (s->le_scan_active) {
+            /*
+             * Active scanning: the scan request gets a response.  Linux
+             * holds back a connectable report until it arrives.
+             */
+            adlen = ad_put_uuids(ad, d);
+            adlen += ad_put(ad + adlen, 0x0a, &txpower, 1);
+            bt_le_adv_report(s, d, 0x04, ad, adlen);    /* SCAN_RSP */
+        }
     }
     s->le_reports++;
 
@@ -390,11 +433,24 @@ static BTConn *bt_conn_by_handle(BCM43xxBTChardev *s, uint16_t handle)
     return &s->conns[i];
 }
 
+/* Index of the BR/EDR or LE peer with this address, or -1 */
+static int bt_peer_find(const uint8_t *addr, bool le)
+{
+    int i;
+
+    for (i = 0; i < BT_NUM_PEERS; i++) {
+        if (bt_peers[i].le == le && !memcmp(addr, bt_peers[i].addr, 6)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static BTConn *bt_conn_by_bdaddr(BCM43xxBTChardev *s, const uint8_t *addr)
 {
-    BTConn *c = &s->conns[PEER_KBD];
+    int i = bt_peer_find(addr, false);
 
-    return c->up && !memcmp(addr, s->peer_bdaddr, 6) ? c : NULL;
+    return i >= 0 && s->conns[i].up ? &s->conns[i] : NULL;
 }
 
 static uint16_t bt_conn_handle(BTConn *c)
@@ -417,7 +473,7 @@ static void bt_peer_send(void *opaque, uint16_t cid, const uint8_t *data,
 {
     BTConn *c = opaque;
     BCM43xxBTChardev *s = c->s;
-    size_t mtu = c->idx == PEER_LE ? ACL_MTU_LE : ACL_MTU_BREDR;
+    size_t mtu = bt_peers[c->idx].le ? ACL_MTU_LE : ACL_MTU_BREDR;
     g_autofree uint8_t *frame = g_malloc(len + 4);
     size_t off = 0, total = len + 4;
     uint16_t pb = 0x2000;       /* first automatically flushable */
@@ -493,15 +549,13 @@ static bool bt_peer_page_host(void *opaque)
     if (c->up || c->paging) {
         return true;
     }
-    if (c->idx != PEER_KBD || !(s->scan_enable & 0x02)) {
+    if (bt_peers[c->idx].le || !(s->scan_enable & 0x02)) {
         return false;                   /* page scan disabled */
     }
     c->paging = true;
     timer_mod(c->page_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5000);
-    memcpy(ev, s->peer_bdaddr, 6);
-    ev[6] = 0x40;                       /* Peripheral, Keyboard */
-    ev[7] = 0x05;
-    ev[8] = 0x00;
+    memcpy(ev, bt_peers[c->idx].addr, 6);
+    memcpy(&ev[6], bt_peers[c->idx].cod, 3);
     ev[9] = 0x01;                       /* ACL */
     bt_send_event(s, EVT_CONN_REQUEST, ev, sizeof(ev));
     return true;
@@ -579,12 +633,12 @@ static void bt_conn_event(BCM43xxBTChardev *s, uint8_t evt, BTConn *c,
     bt_send_event(s, evt, ev, len + 3);
 }
 
-static void bt_conn_bdaddr_event(BCM43xxBTChardev *s, uint8_t evt,
+static void bt_conn_bdaddr_event(BCM43xxBTChardev *s, BTConn *c, uint8_t evt,
                                  const void *extra, size_t len)
 {
     uint8_t ev[32];
 
-    memcpy(ev, s->peer_bdaddr, 6);
+    memcpy(ev, bt_peers[c->idx].addr, 6);
     memcpy(&ev[6], extra, len);
     bt_send_event(s, evt, ev, len + 6);
 }
@@ -595,10 +649,10 @@ static void bt_ssp_done(BCM43xxBTChardev *s, BTConn *c, uint8_t status)
     uint8_t ev[23];
 
     ev[0] = status;
-    memcpy(&ev[1], s->peer_bdaddr, 6);
+    memcpy(&ev[1], bt_peers[c->idx].addr, 6);
     bt_send_event(s, EVT_SIMPLE_PAIR_COMPLETE, ev, 7);
     if (!status) {
-        memcpy(ev, s->peer_bdaddr, 6);
+        memcpy(ev, bt_peers[c->idx].addr, 6);
         bt_virt_peer_link_key(s->peers[c->idx], s->bdaddr, &ev[6]);
         ev[22] = 0x04;          /* unauthenticated combination key P-192 */
         bt_send_event(s, EVT_LINK_KEY_NOTIFY, ev, 23);
@@ -607,9 +661,10 @@ static void bt_ssp_done(BCM43xxBTChardev *s, BTConn *c, uint8_t status)
     bt_conn_event(s, EVT_AUTH_COMPLETE, c, status, NULL, 0);
 }
 
-static void bt_le_conn_complete(BCM43xxBTChardev *s, const uint8_t *cp)
+static void bt_le_conn_complete(BCM43xxBTChardev *s, int idx,
+                                const uint8_t *cp)
 {
-    BTConn *c = &s->conns[PEER_LE];
+    BTConn *c = &s->conns[idx];
     uint8_t ev[19] = { LE_CONN_COMPLETE };
     uint8_t own_type = cp[12] & 1;
 
@@ -619,7 +674,7 @@ static void bt_le_conn_complete(BCM43xxBTChardev *s, const uint8_t *cp)
     stw_le_p(&ev[2], bt_conn_handle(c));
     ev[4] = 0x00;                       /* central */
     ev[5] = 0x01;                       /* random (static) */
-    memcpy(&ev[6], s->peer_le_addr, 6);
+    memcpy(&ev[6], bt_peers[idx].addr, 6);
     stw_le_p(&ev[12], MAX(lduw_le_p(cp + 13), 6));  /* interval */
     stw_le_p(&ev[14], lduw_le_p(cp + 17));          /* latency */
     stw_le_p(&ev[16], lduw_le_p(cp + 19));          /* timeout */
@@ -634,10 +689,12 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
     uint8_t r[32] = { 0 };
     BTConn *c = NULL;
     uint16_t handle = plen >= 2 ? lduw_le_p(p) & 0x0fff : 0xffff;
+    int idx;
 
     switch (op) {
     case 0x0405: /* Create Connection */
-        if (memcmp(p, s->peer_bdaddr, 6)) {
+        idx = bt_peer_find(p, false);
+        if (idx < 0) {
             bt_cmd_status(s, op, 0);
             r[0] = HCI_ERR_PAGE_TIMEOUT;
             memcpy(&r[3], p, 6);
@@ -645,7 +702,7 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
             bt_send_event(s, EVT_CONN_COMPLETE, r, 11);
             return true;
         }
-        c = &s->conns[PEER_KBD];
+        c = &s->conns[idx];
         if (c->up) {
             bt_cmd_status(s, op, HCI_ERR_ACL_EXISTS);
             return true;
@@ -662,8 +719,9 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
 
     case 0x0409: /* Accept Connection Request */
     case 0x040a: /* Reject Connection Request */
-        c = &s->conns[PEER_KBD];
-        if (plen < 7 || memcmp(p, s->peer_bdaddr, 6) || !c->paging) {
+        idx = plen >= 7 ? bt_peer_find(p, false) : -1;
+        c = idx >= 0 ? &s->conns[idx] : NULL;
+        if (!c || !c->paging) {
             bt_cmd_status(s, op, HCI_ERR_UNKNOWN_CONN);
             return true;
         }
@@ -675,7 +733,7 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
             memcpy(&r[3], p, 6);
             r[9] = 0x01;
             bt_send_event(s, EVT_CONN_COMPLETE, r, 11);
-            bt_virt_peer_disconnected(s->peers[PEER_KBD]);
+            bt_virt_peer_disconnected(s->peers[idx]);
             return true;
         }
         if (p[6] == 0x00) {             /* host becomes central */
@@ -697,7 +755,7 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
          */
         c->auth_pending = true;
         c->peer_auth = true;
-        bt_send_event(s, EVT_LINK_KEY_REQ, s->peer_bdaddr, 6);
+        bt_send_event(s, EVT_LINK_KEY_REQ, bt_peers[idx].addr, 6);
         return true;
 
     case 0x0406: /* Disconnect */
@@ -710,13 +768,13 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
 
     case 0x0411: /* Authentication Requested */
         c = bt_conn_by_handle(s, handle);
-        if (!c || c->idx != PEER_KBD) {
+        if (!c || bt_peers[c->idx].le) {
             bt_cmd_status(s, op, HCI_ERR_UNKNOWN_CONN);
             return true;
         }
         bt_cmd_status(s, op, 0);
         c->auth_pending = true;
-        bt_send_event(s, EVT_LINK_KEY_REQ, s->peer_bdaddr, 6);
+        bt_send_event(s, EVT_LINK_KEY_REQ, bt_peers[c->idx].addr, 6);
         return true;
 
     case 0x040b: /* Link Key Request Reply */
@@ -760,15 +818,15 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
                           memcmp(key, p + 6, 16) ? HCI_ERR_KEY_MISSING : 0,
                           NULL, 0);
         } else if (op == 0x040c) {
-            bt_send_event(s, EVT_IO_CAPA_REQUEST, s->peer_bdaddr, 6);
+            bt_send_event(s, EVT_IO_CAPA_REQUEST, bt_peers[c->idx].addr, 6);
         } else if (op == 0x042b) {
-            /* the keyboard: NoInputNoOutput, no OOB, general bonding */
+            /* the device: NoInputNoOutput, no OOB, general bonding */
             static const uint8_t capa[3] = { 0x03, 0x00, 0x04 };
             uint8_t pk[4];
 
-            bt_conn_bdaddr_event(s, EVT_IO_CAPA_REPLY, capa, 3);
+            bt_conn_bdaddr_event(s, c, EVT_IO_CAPA_REPLY, capa, 3);
             stl_le_p(pk, g_random_int_range(0, 1000000));
-            bt_conn_bdaddr_event(s, EVT_USER_CONFIRM_REQ, pk, 4);
+            bt_conn_bdaddr_event(s, c, EVT_USER_CONFIRM_REQ, pk, 4);
         } else if (op == 0x042c) {
             bt_ssp_done(s, c, 0);
         } else {
@@ -778,7 +836,7 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
 
     case 0x0413: /* Set Connection Encryption */
         c = bt_conn_by_handle(s, handle);
-        if (!c || c->idx != PEER_KBD) {
+        if (!c || bt_peers[c->idx].le) {
             bt_cmd_status(s, op, HCI_ERR_UNKNOWN_CONN);
             return true;
         }
@@ -870,6 +928,8 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
     case 0x080d: /* Write Link Policy Settings */
     case 0x0c36: /* Read Link Supervision Timeout */
     case 0x0c37: /* Write Link Supervision Timeout */
+    case 0x0c7b: /* Read Authenticated Payload Timeout */
+    case 0x0c7c: /* Write Authenticated Payload Timeout */
     case 0x1403: /* Read Link Quality */
     case 0x1405: /* Read RSSI */
     case 0x1408: /* Read Encryption Key Size */
@@ -887,6 +947,10 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
             break;
         case 0x0c36:
             stw_le_p(&r[3], 0x7d00);
+            bt_cmd_complete(s, op, r, 5);
+            break;
+        case 0x0c7b:
+            stw_le_p(&r[3], 3000);      /* 30 s, the default */
             bt_cmd_complete(s, op, r, 5);
             break;
         case 0x1403:
@@ -908,17 +972,43 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
         return true;
 
     case 0x200d: /* LE Create Connection */
-        if (s->conns[PEER_LE].up) {
-            bt_cmd_status(s, op, HCI_ERR_ACL_EXISTS);
-            return true;
+        idx = -1;
+        if (plen >= 25 && (p[4] & 1)) {
+            /* accept list: the first listed peer that is not connected */
+            uint8_t list = s->le_accept_list ?: 1 << PEER_LE;
+
+            for (idx = BT_NUM_PEERS - 1; idx >= 0; idx--) {
+                if ((list >> idx & 1) && !s->conns[idx].up) {
+                    break;
+                }
+            }
+        } else if (plen >= 25 && (p[5] & 1)) {
+            idx = bt_peer_find(p + 6, true);
+            if (idx >= 0 && s->conns[idx].up) {
+                bt_cmd_status(s, op, HCI_ERR_ACL_EXISTS);
+                return true;
+            }
         }
         bt_cmd_status(s, op, 0);
         s->le_create_pending = true;
-        if (plen >= 25 && (p[4] & 1 ||        /* accept list: it's in it */
-                           (p[5] & 1 && !memcmp(p + 6, s->peer_le_addr, 6)))) {
-            bt_le_conn_complete(s, p);
+        if (idx >= 0) {
+            bt_le_conn_complete(s, idx, p);
         }
         /* otherwise never completes; the host cancels with 0x200e */
+        return true;
+
+    case 0x2010: /* LE Clear Filter Accept List */
+    case 0x2011: /* LE Add Device To Filter Accept List */
+    case 0x2012: /* LE Remove Device From Filter Accept List */
+        idx = plen >= 7 && (p[0] & 1) ? bt_peer_find(p + 1, true) : -1;
+        if (op == 0x2010) {
+            s->le_accept_list = 0;
+        } else if (idx >= 0 && op == 0x2011) {
+            s->le_accept_list |= 1 << idx;
+        } else if (idx >= 0) {
+            s->le_accept_list &= ~(1 << idx);
+        }
+        bt_cmd_complete(s, op, r, 1);
         return true;
 
     case 0x200e: /* LE Create Connection Cancel */
@@ -938,12 +1028,12 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
         bool ok, was;
 
         c = bt_conn_by_handle(s, handle);
-        if (!c || c->idx != PEER_LE || plen < 28) {
+        if (!c || !bt_peers[c->idx].le || plen < 28) {
             bt_cmd_status(s, op, HCI_ERR_UNKNOWN_CONN);
             return true;
         }
         bt_cmd_status(s, op, 0);
-        ok = bt_virt_peer_le_check_key(s->peers[PEER_LE], p + 2,
+        ok = bt_virt_peer_le_check_key(s->peers[c->idx], p + 2,
                                        lduw_le_p(p + 10), p + 12);
         was = c->encrypted;
         if (ok && was) {
@@ -955,7 +1045,7 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
         }
         if (ok) {
             c->encrypted = true;
-            bt_virt_peer_le_encrypted(s->peers[PEER_LE]);
+            bt_virt_peer_le_encrypted(s->peers[c->idx]);
         }
         return true;
     }
@@ -977,6 +1067,7 @@ static void bt_reset(BCM43xxBTChardev *s)
         }
     }
     s->le_create_pending = false;
+    s->le_accept_list = 0;
     timer_del(s->inquiry_timer);
     timer_del(s->le_scan_timer);
     s->scan_enable = 0;
@@ -1004,7 +1095,11 @@ static void bt_handle_cmd(BCM43xxBTChardev *s, const uint8_t *cmd)
     /* ---- Link control ---- */
     case 0x0401: /* Inquiry */
         bt_cmd_status(s, op, 0);
-        bt_report_inquiry_peer(s);
+        for (i = 0; i < BT_NUM_PEERS; i++) {
+            if (!bt_peers[i].le) {
+                bt_report_inquiry_peer(s, &bt_peers[i]);
+            }
+        }
         /* Inquiry_Length is in 1.28 s units; finish early for comfort */
         timer_mod(s->inquiry_timer,
                   qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
@@ -1016,8 +1111,9 @@ static void bt_handle_cmd(BCM43xxBTChardev *s, const uint8_t *cmd)
     case 0x0419: /* Remote Name Request */
         bt_cmd_status(s, op, 0);
         memcpy(&r[1], p, 6);
-        if (!memcmp(p, s->peer_bdaddr, 6)) {
-            pstrcpy((char *)&r[7], 248, PEER_NAME_BREDR);
+        i = bt_peer_find(p, false);
+        if (i >= 0) {
+            pstrcpy((char *)&r[7], 248, bt_peers[i].name);
         } else {
             r[0] = HCI_ERR_PAGE_TIMEOUT;
         }
@@ -1304,9 +1400,6 @@ static void bt_handle_cmd(BCM43xxBTChardev *s, const uint8_t *cmd)
     case 0x2008: /* LE Set Advertising Data */
     case 0x2009: /* LE Set Scan Response Data */
     case 0x200a: /* LE Set Advertising Enable */
-    case 0x2010: /* LE Clear Filter Accept List */
-    case 0x2011: /* LE Add Device To Filter Accept List */
-    case 0x2012: /* LE Remove Device From Filter Accept List */
     case 0x2014: /* LE Set Host Channel Classification */
         break;
 
@@ -1423,29 +1516,18 @@ static bool bt_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
 
 static void bt_peers_init(BCM43xxBTChardev *s)
 {
-    static const uint8_t peer[6] = {
-        0x01, 0xee, 0xff, 0x54, 0x00, 0x52      /* 52:00:54:FF:EE:01 */
-    };
-    static const uint8_t peer_le[6] = {
-        0x02, 0xee, 0xff, 0x54, 0x00, 0xd2      /* D2:00:54:FF:EE:02 */
-    };
     int i;
 
-    memcpy(s->peer_bdaddr, peer, 6);
-    memcpy(s->peer_le_addr, peer_le, 6);
     for (i = 0; i < BT_NUM_PEERS; i++) {
         s->conns[i].s = s;
         s->conns[i].idx = i;
         s->conns[i].rx = g_byte_array_new();
         s->conns[i].page_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                               bt_page_timeout, &s->conns[i]);
+        s->peers[i] = bt_virt_peer_new(bt_peers[i].kind, bt_peers[i].addr,
+                                       bt_peers[i].name, &bt_peer_ops,
+                                       &s->conns[i]);
     }
-    s->peers[PEER_KBD] = bt_virt_peer_new(BT_PEER_HID_KEYBOARD, peer,
-                                          PEER_NAME_BREDR, &bt_peer_ops,
-                                          &s->conns[PEER_KBD]);
-    s->peers[PEER_LE] = bt_virt_peer_new(BT_PEER_LE_PERIPHERAL, peer_le,
-                                         PEER_NAME_LE, &bt_peer_ops,
-                                         &s->conns[PEER_LE]);
 }
 
 static char *bt_prop_get_hid_type(Object *obj, Error **errp)
@@ -1497,6 +1579,106 @@ static void bt_prop_set_battery(Object *obj, Visitor *v, const char *name,
         return;
     }
     bt_virt_peer_set_battery(s->peers[PEER_LE], level);
+}
+
+static char *bt_prop_get_a2dp_audiodev(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    BTA2dpSink *a = bt_virt_peer_a2dp(s->peers[PEER_SPK]);
+
+    return g_strdup(bt_a2dp_get_audiodev(a));
+}
+
+static void bt_prop_set_a2dp_audiodev(Object *obj, const char *id,
+                                      Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_a2dp_set_audiodev(bt_virt_peer_a2dp(s->peers[PEER_SPK]), id, errp);
+}
+
+static char *bt_prop_get_a2dp_wav(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return g_strdup(bt_a2dp_get_wav(bt_virt_peer_a2dp(s->peers[PEER_SPK])));
+}
+
+static void bt_prop_set_a2dp_wav(Object *obj, const char *path, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_a2dp_set_wav(bt_virt_peer_a2dp(s->peers[PEER_SPK]), path);
+}
+
+static char *bt_prop_get_a2dp_status(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return bt_a2dp_status(bt_virt_peer_a2dp(s->peers[PEER_SPK]));
+}
+
+static void bt_prop_get_a2dp_volume(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    uint8_t vol = bt_a2dp_get_volume(bt_virt_peer_a2dp(s->peers[PEER_SPK]));
+
+    visit_type_uint8(v, name, &vol, errp);
+}
+
+static void bt_prop_set_a2dp_volume(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    uint8_t vol;
+
+    if (!visit_type_uint8(v, name, &vol, errp)) {
+        return;
+    }
+    if (vol > 127) {
+        error_setg(errp, "a2dp-volume must be 0..127");
+        return;
+    }
+    bt_a2dp_set_volume(bt_virt_peer_a2dp(s->peers[PEER_SPK]), vol);
+}
+
+/* "dx dy [buttons [wheel]]", separated by spaces or commas */
+static void bt_prop_set_le_mouse(Object *obj, const char *str, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    int v[4] = { 0, 0, 0, 0 }, n = 0;
+    const char *p = str;
+
+    while (n < 4) {
+        while (*p == ' ' || *p == ',') {
+            p++;
+        }
+        if (!*p || qemu_strtoi(p, &p, 0, &v[n])) {
+            break;
+        }
+        n++;
+    }
+    if (n < 2 || *p) {
+        error_setg(errp, "le-mouse: expected \"dx dy [buttons [wheel]]\"");
+        return;
+    }
+    bt_virt_peer_le_mouse(s->peers[PEER_HOG], v[0], v[1], v[2], v[3], errp);
+}
+
+static void bt_prop_set_le_type(Object *obj, const char *text, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_virt_peer_hid_type(s->peers[PEER_HOG], text, errp);
+}
+
+static bool bt_prop_get_le_hid_connected(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return bt_virt_peer_hid_connected(s->peers[PEER_HOG]);
 }
 
 static void bt_chr_init(Object *obj)
@@ -1553,6 +1735,33 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
                               NULL, NULL);
     object_class_property_set_description(oc, "battery-level",
         "Battery Level of the virtual LE peripheral (0..100)");
+    object_class_property_add_str(oc, "a2dp-audiodev",
+                                  bt_prop_get_a2dp_audiodev,
+                                  bt_prop_set_a2dp_audiodev);
+    object_class_property_set_description(oc, "a2dp-audiodev",
+        "Audiodev the virtual Bluetooth speaker plays to");
+    object_class_property_add_str(oc, "a2dp-wav", bt_prop_get_a2dp_wav,
+                                  bt_prop_set_a2dp_wav);
+    object_class_property_set_description(oc, "a2dp-wav",
+        "WAV file the virtual speaker writes the decoded stream to");
+    object_class_property_add(oc, "a2dp-volume", "uint8", &uint8_type_info,
+                              bt_prop_get_a2dp_volume,
+                              bt_prop_set_a2dp_volume, NULL, NULL);
+    object_class_property_set_description(oc, "a2dp-volume",
+        "AVRCP absolute volume of the virtual speaker (0..127)");
+    object_class_property_add_str(oc, "a2dp-status", bt_prop_get_a2dp_status,
+                                  NULL);
+    object_class_property_add_str(oc, "le-mouse", bt_prop_get_hid_type,
+                                  bt_prop_set_le_mouse);
+    object_class_property_set_description(oc, "le-mouse",
+        "Move/click the virtual LE mouse: \"dx dy [buttons [wheel]]\" "
+        "(buttons: 1 left, 2 right, 4 middle)");
+    object_class_property_add_str(oc, "le-type", bt_prop_get_hid_type,
+                                  bt_prop_set_le_type);
+    object_class_property_set_description(oc, "le-type",
+        "Type this text on the virtual LE mouse's keyboard (like hid-type)");
+    object_class_property_add_bool(oc, "le-hid-connected",
+                                   bt_prop_get_le_hid_connected, NULL);
 }
 
 static const TypeInfo bcm43xx_bt_type_info = {

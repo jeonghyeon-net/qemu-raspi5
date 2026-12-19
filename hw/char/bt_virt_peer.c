@@ -7,9 +7,14 @@
  *     continuation) with SDP server, HID and Device ID (PnP) records
  *   - HIDP control + interrupt channels, boot/report protocol, LED output
  *     reports, typing injected text as input reports
- * LE peripheral:
+ * BR/EDR speaker:
+ *   - SDP records for an A2DP sink and AVRCP target/controller; AVDTP and
+ *     AVCTP channels are handed to bt_a2dp.c
+ * LE peripheral and LE HID mouse/keyboard:
  *   - ATT/GATT server: GAP, GATT (Service Changed), Device Information and
- *     Battery Service (notifiable Battery Level)
+ *     Battery Service (notifiable Battery Level); the HID device adds a
+ *     HID Service (HID over GATT: report map, mouse and keyboard input
+ *     reports, LED output report, protocol mode, HID information)
  *   - SMP responder: LE Secure Connections (P-256 ECDH, f4/f5/f6) or
  *     legacy pairing (c1/s1), Just Works; distribution of LTK/EDIV/Rand
  *     (legacy) and IRK/identity address
@@ -81,14 +86,14 @@ typedef struct L2CAPChan {
 #define GATT_PERM_WRITE         0x02
 #define GATT_PERM_ENC           0x04    /* read/write need an encrypted link */
 
-#define GATT_MAX_ATTRS          40
-#define GATT_MAX_VAL            32
+#define GATT_MAX_ATTRS          48
+#define GATT_MAX_VAL            128
 
 typedef struct GattAttr {
     uint16_t handle;
     uint16_t type;
     uint8_t perm;
-    uint8_t len;
+    uint16_t len;
     uint8_t val[GATT_MAX_VAL];
 } GattAttr;
 
@@ -141,6 +146,9 @@ struct BTVirtPeer {
     GByteArray *hid_queue;      /* pending 8-byte keyboard reports */
     QEMUTimer *hid_timer;
 
+    /* speaker */
+    BTA2dpSink *a2dp;
+
     /* LE */
     GattAttr gatt[GATT_MAX_ATTRS];
     int ngatt;
@@ -149,6 +157,10 @@ struct BTVirtPeer {
     uint16_t battery_ccc_handle;
     uint8_t battery;
     bool encrypted;
+    /* HID over GATT: report value handles (their CCC follows) */
+    uint16_t hog_mouse_handle;
+    uint16_t hog_kbd_handle;
+    uint16_t hog_leds_handle;
     /* SMP */
     bool smp_active;
     uint8_t preq[7];
@@ -482,10 +494,13 @@ static void sdp_add_attr(SdpRecord *r, uint16_t id, DEBuf *d)
     d->b = NULL;
 }
 
-/* Common attributes: handle, class, protocol list, browse group, profile */
-static SdpRecord *sdp_new_record(BTVirtPeer *p, uint16_t svclass,
-                                 uint16_t psm, uint16_t proto2,
-                                 uint16_t profile_version)
+/*
+ * Common attributes: handle, classes (one or two), protocol list (L2CAP
+ * with @psm, then @proto2 with an optional version), browse group, profile
+ */
+static SdpRecord *sdp_record(BTVirtPeer *p, uint16_t svclass, uint16_t svclass2,
+                             uint16_t psm, uint16_t proto2, uint16_t proto2_ver,
+                             uint16_t profile, uint16_t profile_version)
 {
     SdpRecord *r = &p->sdp[p->nsdp];
     DEBuf d;
@@ -501,6 +516,9 @@ static SdpRecord *sdp_new_record(BTVirtPeer *p, uint16_t svclass,
     sdp_attr_begin(&d);
     de_seq(&d);
     de_uuid16(&d, svclass);
+    if (svclass2) {
+        de_uuid16(&d, svclass2);
+    }
     de_end(&d);
     sdp_add_attr(r, 0x0001, &d);
 
@@ -512,6 +530,9 @@ static SdpRecord *sdp_new_record(BTVirtPeer *p, uint16_t svclass,
     de_end(&d);
     de_seq(&d);
     de_uuid16(&d, proto2);
+    if (proto2_ver) {
+        de_u16(&d, proto2_ver);
+    }
     de_end(&d);
     de_end(&d);
     sdp_add_attr(r, 0x0004, &d);
@@ -526,13 +547,90 @@ static SdpRecord *sdp_new_record(BTVirtPeer *p, uint16_t svclass,
         sdp_attr_begin(&d);
         de_seq(&d);
         de_seq(&d);
-        de_uuid16(&d, svclass);
+        de_uuid16(&d, profile);
         de_u16(&d, profile_version);
         de_end(&d);
         de_end(&d);
         sdp_add_attr(r, 0x0009, &d);
     }
     return r;
+}
+
+static SdpRecord *sdp_new_record(BTVirtPeer *p, uint16_t svclass,
+                                 uint16_t psm, uint16_t proto2,
+                                 uint16_t profile_version)
+{
+    return sdp_record(p, svclass, 0, psm, proto2, 0, svclass,
+                      profile_version);
+}
+
+static void sdp_add_u16(SdpRecord *r, uint16_t id, uint16_t v)
+{
+    DEBuf d;
+
+    sdp_attr_begin(&d);
+    de_u16(&d, v);
+    sdp_add_attr(r, id, &d);
+}
+
+static void sdp_add_str(SdpRecord *r, uint16_t id, const char *v)
+{
+    DEBuf d;
+
+    sdp_attr_begin(&d);
+    de_str(&d, v);
+    sdp_add_attr(r, id, &d);
+}
+
+/* The SDP server's own record (handle 0) */
+static void sdp_build_server(BTVirtPeer *p)
+{
+    SdpRecord *r = sdp_new_record(p, 0x1000, PSM_SDP, 0x0001, 0);
+    DEBuf d;
+
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_u16(&d, 0x0100);
+    de_end(&d);
+    sdp_add_attr(r, 0x0200, &d);
+}
+
+/* Device ID record (Linux Foundation vendor ID) */
+static void sdp_build_device_id(BTVirtPeer *p, uint16_t product)
+{
+    SdpRecord *r = sdp_new_record(p, 0x1200, PSM_SDP, 0x0001, 0x0103);
+    DEBuf d;
+
+    sdp_add_u16(r, 0x0200, 0x0103);     /* SpecificationID */
+    sdp_add_u16(r, 0x0201, 0x1d6b);     /* VendorID: Linux Foundation */
+    sdp_add_u16(r, 0x0202, product);    /* ProductID */
+    sdp_add_u16(r, 0x0203, 0x0100);     /* Version */
+    sdp_attr_begin(&d);
+    de_bool(&d, true);                  /* PrimaryRecord */
+    sdp_add_attr(r, 0x0204, &d);
+    sdp_add_u16(r, 0x0205, 0x0002);     /* VendorIDSource: USB IF */
+}
+
+/* Speaker: A2DP sink (AVDTP 1.3) and AVRCP 1.6 target and controller */
+static void sdp_build_speaker(BTVirtPeer *p)
+{
+    SdpRecord *r;
+
+    sdp_build_server(p);
+    r = sdp_record(p, 0x110b, 0, PSM_AVDTP, 0x0019, 0x0103, 0x110d, 0x0103);
+    sdp_add_u16(r, 0x0311, 0x0002);     /* SupportedFeatures: speaker */
+    sdp_add_str(r, 0x0100, "Audio Sink");
+
+    r = sdp_record(p, 0x110c, 0, PSM_AVCTP, 0x0017, 0x0104, 0x110e, 0x0106);
+    sdp_add_u16(r, 0x0311, 0x0002);     /* category 2: amplifier */
+    sdp_add_str(r, 0x0100, "AVRCP TG");
+
+    r = sdp_record(p, 0x110e, 0x110f, PSM_AVCTP, 0x0017, 0x0104, 0x110e,
+                   0x0106);
+    sdp_add_u16(r, 0x0311, 0x0001);     /* category 1: player/recorder */
+    sdp_add_str(r, 0x0100, "AVRCP CT");
+
+    sdp_build_device_id(p, 0x0248);
 }
 
 /* US keyboard with report ID 1: 8 modifier bits, 5 LEDs, 6 keys */
@@ -553,13 +651,7 @@ static void sdp_build_keyboard(BTVirtPeer *p)
     SdpRecord *r;
     DEBuf d;
 
-    /* SDP server */
-    r = sdp_new_record(p, 0x1000, PSM_SDP, 0x0001, 0);
-    sdp_attr_begin(&d);
-    de_seq(&d);
-    de_u16(&d, 0x0100);
-    de_end(&d);
-    sdp_add_attr(r, 0x0200, &d);
+    sdp_build_server(p);
 
     /* HID */
     r = sdp_new_record(p, 0x1124, PSM_HID_CTRL, 0x0011, 0x0101);
@@ -682,26 +774,7 @@ static void sdp_build_keyboard(BTVirtPeer *p)
     de_str(&d, "QEMU Serial Port");
     sdp_add_attr(r, 0x0100, &d);
 
-    /* Device ID */
-    r = sdp_new_record(p, 0x1200, PSM_SDP, 0x0001, 0x0103);
-    sdp_attr_begin(&d);
-    de_u16(&d, 0x0103);         /* SpecificationID */
-    sdp_add_attr(r, 0x0200, &d);
-    sdp_attr_begin(&d);
-    de_u16(&d, 0x1d6b);         /* VendorID: Linux Foundation */
-    sdp_add_attr(r, 0x0201, &d);
-    sdp_attr_begin(&d);
-    de_u16(&d, 0x0246);         /* ProductID */
-    sdp_add_attr(r, 0x0202, &d);
-    sdp_attr_begin(&d);
-    de_u16(&d, 0x0100);         /* Version */
-    sdp_add_attr(r, 0x0203, &d);
-    sdp_attr_begin(&d);
-    de_bool(&d, true);          /* PrimaryRecord */
-    sdp_add_attr(r, 0x0204, &d);
-    sdp_attr_begin(&d);
-    de_u16(&d, 0x0002);         /* VendorIDSource: USB IF */
-    sdp_add_attr(r, 0x0205, &d);
+    sdp_build_device_id(p, 0x0246);
 }
 
 /* Parse a DES of UUIDs */
@@ -1007,8 +1080,16 @@ static void sdp_recv(BTVirtPeer *p, L2CAPChan *c, const uint8_t *d,
 
 #define HID_KEY_DELAY_MS        12
 
+static bool gatt_notify(BTVirtPeer *p, uint16_t handle, const void *val,
+                        size_t len);
+static bool gatt_subscribed(BTVirtPeer *p, uint16_t handle);
+
 static bool hid_ready(BTVirtPeer *p)
 {
+    if (p->kind == BT_PEER_LE_HID) {
+        return p->connected && p->encrypted &&
+               gatt_subscribed(p, p->hog_kbd_handle);
+    }
     return p->hid_ctrl && p->hid_ctrl->open && p->hid_intr &&
            p->hid_intr->open;
 }
@@ -1122,7 +1203,9 @@ static void hid_timer_cb(void *opaque)
         return;
     }
     r[0] = HIDP_DATA | HID_REPORT_INPUT;
-    if (p->hid_protocol) {
+    if (p->kind == BT_PEER_LE_HID) {
+        gatt_notify(p, p->hog_kbd_handle, p->hid_queue->data, 8);
+    } else if (p->hid_protocol) {
         r[1] = 1;
         memcpy(&r[2], p->hid_queue->data, 8);
         peer_send(p, p->hid_intr->rcid, r, 10);
@@ -1187,7 +1270,8 @@ static bool hid_ascii_to_usage(char ch, uint8_t *mod, uint8_t *key)
 
 bool bt_virt_peer_hid_connected(BTVirtPeer *p)
 {
-    return p->kind == BT_PEER_HID_KEYBOARD && hid_ready(p);
+    return (p->kind == BT_PEER_HID_KEYBOARD || p->kind == BT_PEER_LE_HID) &&
+           hid_ready(p);
 }
 
 bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp)
@@ -1195,8 +1279,13 @@ bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp)
     uint8_t rep[8];
     bool was_idle;
 
-    if (p->kind != BT_PEER_HID_KEYBOARD) {
+    if (p->kind != BT_PEER_HID_KEYBOARD && p->kind != BT_PEER_LE_HID) {
         error_setg(errp, "not a keyboard");
+        return false;
+    }
+    if (p->kind == BT_PEER_LE_HID && !hid_ready(p)) {
+        error_setg(errp, "virtual LE keyboard is not connected (pair and "
+                   "connect it in the guest first)");
         return false;
     }
     if (!p->connected && !p->ops->page_host(p->opaque)) {
@@ -1562,6 +1651,8 @@ static void chan_opened(BTVirtPeer *p, L2CAPChan *c)
     } else if (c->psm == PSM_RFCOMM) {
         p->rfcomm = c;
         rfcomm_reset(p);
+    } else if (c->psm == PSM_AVDTP || c->psm == PSM_AVCTP) {
+        bt_a2dp_chan_opened(p->a2dp, c->psm, c->lcid, c->rcid);
     }
     if (hid_ready(p) && p->hid_queue->len) {
         /* give the host a moment to create its input device */
@@ -1582,6 +1673,9 @@ static void chan_close(BTVirtPeer *p, L2CAPChan *c)
         p->rfcomm = NULL;
         rfcomm_reset(p);
     }
+    if (p->a2dp && c->open && (c->psm == PSM_AVDTP || c->psm == PSM_AVCTP)) {
+        bt_a2dp_chan_closed(p->a2dp, c->lcid);
+    }
     memset(c, 0, sizeof(*c));
 }
 
@@ -1596,6 +1690,19 @@ static void l2cap_sig_send(BTVirtPeer *p, uint16_t cid, uint8_t code,
     stw_le_p(&buf[2], len);
     memcpy(&buf[4], data, len);
     peer_send(p, cid, buf, len + 4);
+}
+
+/* Services the device accepts connections for */
+static bool peer_psm_ok(BTVirtPeer *p, uint16_t psm)
+{
+    if (psm == PSM_SDP) {
+        return true;
+    }
+    if (p->kind == BT_PEER_A2DP_SINK) {
+        return psm == PSM_AVDTP || psm == PSM_AVCTP;
+    }
+    return psm == PSM_HID_CTRL || psm == PSM_HID_INTR ||
+           (psm == PSM_RFCOMM && !p->rfcomm);
 }
 
 static void l2cap_sig_cmd(BTVirtPeer *p, uint8_t code, uint8_t ident,
@@ -1614,8 +1721,7 @@ static void l2cap_sig_cmd(BTVirtPeer *p, uint8_t code, uint8_t ident,
         psm = lduw_le_p(d);
         scid = lduw_le_p(d + 2);
         c = NULL;
-        if (psm == PSM_SDP || psm == PSM_HID_CTRL || psm == PSM_HID_INTR ||
-            (psm == PSM_RFCOMM && !p->rfcomm)) {
+        if (peer_psm_ok(p, psm)) {
             c = chan_alloc(p, psm, scid);
             if (!c) {
                 result = 0x0004;        /* no resources */
@@ -1832,17 +1938,58 @@ static GattAttr *gatt_char(BTVirtPeer *p, uint16_t uuid, uint8_t props,
     return gatt_add(p, uuid, perm, val, len);
 }
 
+/* Mouse (report ID 1) and keyboard with LEDs (report ID 2) */
+static const uint8_t hog_report_map[] = {
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x01,
+    0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01,
+    0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
+    0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
+    0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08,
+    0x95, 0x03, 0x81, 0x06, 0xc0, 0xc0,
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x02,
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01,
+    0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+    0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xc0
+};
+
+/* Report characteristic, its CCC (if notifiable) and Report Reference */
+static uint16_t gatt_hid_report(BTVirtPeer *p, uint8_t id, uint8_t type,
+                                size_t len)
+{
+    static const uint8_t zero[8];
+    uint8_t rw = GATT_PERM_READ | GATT_PERM_WRITE | GATT_PERM_ENC;
+    uint8_t ref[2] = { id, type };
+    uint16_t h;
+
+    h = gatt_char(p, 0x2a4d, type == 1 ? 0x12 : 0x0e,
+                  type == 1 ? GATT_PERM_READ | GATT_PERM_ENC : rw,
+                  zero, len)->handle;
+    if (type == 1) {
+        gatt_add(p, 0x2902, rw, zero, 2);
+    }
+    gatt_add(p, 0x2908, GATT_PERM_READ | GATT_PERM_ENC, ref, 2);
+    return h;
+}
+
 static void gatt_build(BTVirtPeer *p)
 {
     static const uint8_t zero2[2];
     static const uint8_t svc_changed[4] = { 0x01, 0x00, 0xff, 0xff };
+    bool hid = p->kind == BT_PEER_LE_HID;
+    const char *model = hid ? "Virtual LE Mouse" : "Virtual LE Peripheral";
     uint8_t pnp[7] = { 0x02 };          /* USB IF vendor ID source */
-    uint8_t appearance[2];
+    uint8_t v[4];
 
     gatt_service(p, 0x1800);            /* GAP */
     gatt_char(p, 0x2a00, 0x02, GATT_PERM_READ, p->name, strlen(p->name));
-    stw_le_p(appearance, 0x0540);       /* Generic Sensor */
-    gatt_char(p, 0x2a01, 0x02, GATT_PERM_READ, appearance, 2);
+    stw_le_p(v, hid ? 0x03c2 : 0x0540); /* HID Mouse / Generic Sensor */
+    gatt_char(p, 0x2a01, 0x02, GATT_PERM_READ, v, 2);
 
     gatt_service(p, 0x1801);            /* GATT */
     gatt_char(p, 0x2a05, 0x20, 0, svc_changed, 4);
@@ -1850,11 +1997,11 @@ static void gatt_build(BTVirtPeer *p)
 
     gatt_service(p, 0x180a);            /* Device Information */
     gatt_char(p, 0x2a29, 0x02, GATT_PERM_READ, "QEMU", 4);
-    gatt_char(p, 0x2a24, 0x02, GATT_PERM_READ, "Virtual LE Peripheral", 21);
+    gatt_char(p, 0x2a24, 0x02, GATT_PERM_READ, model, strlen(model));
     gatt_char(p, 0x2a25, 0x02, GATT_PERM_READ, "0002", 4);
     gatt_char(p, 0x2a26, 0x02, GATT_PERM_READ, "1.0", 3);
     stw_le_p(&pnp[1], 0x1d6b);
-    stw_le_p(&pnp[3], 0x0247);
+    stw_le_p(&pnp[3], hid ? 0x0249 : 0x0247);
     stw_le_p(&pnp[5], 0x0100);
     gatt_char(p, 0x2a50, 0x02, GATT_PERM_READ, pnp, 7);
 
@@ -1864,6 +2011,25 @@ static void gatt_build(BTVirtPeer *p)
     p->battery_ccc_handle =
         gatt_add(p, 0x2902, GATT_PERM_READ | GATT_PERM_WRITE, zero2,
                  2)->handle;
+
+    if (!hid) {
+        return;
+    }
+    gatt_service(p, 0x1812);            /* HID */
+    v[0] = 1;                           /* report protocol */
+    gatt_char(p, 0x2a4e, 0x06, GATT_PERM_READ | GATT_PERM_WRITE |
+              GATT_PERM_ENC, v, 1);
+    gatt_char(p, 0x2a4b, 0x02, GATT_PERM_READ | GATT_PERM_ENC,
+              hog_report_map, sizeof(hog_report_map));
+    p->hog_mouse_handle = gatt_hid_report(p, 1, 1, 4);
+    p->hog_kbd_handle = gatt_hid_report(p, 2, 1, 8);
+    p->hog_leds_handle = gatt_hid_report(p, 2, 2, 1);
+    stw_le_p(v, 0x0111);                /* HID Information: bcdHID */
+    v[2] = 0;                           /* country */
+    v[3] = 0x02;                        /* normally connectable */
+    gatt_char(p, 0x2a4a, 0x02, GATT_PERM_READ | GATT_PERM_ENC, v, 4);
+    v[0] = 0;
+    gatt_char(p, 0x2a4c, 0x04, GATT_PERM_WRITE | GATT_PERM_ENC, v, 1);
 }
 
 static GattAttr *gatt_find(BTVirtPeer *p, uint16_t handle)
@@ -2161,6 +2327,9 @@ static void att_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         }
         a->len = len - 3;
         memcpy(a->val, d + 3, a->len);
+        if (h == p->hog_leds_handle && a->len) {
+            trace_bt_virt_peer_hid_leds(a->val[0]);
+        }
         if (op == 0x12) {
             r[0] = 0x13;
             att_send(p, r, 1);
@@ -2181,17 +2350,59 @@ invalid_pdu:
     att_error(p, op, 0, 0x04);
 }
 
+/* The value attribute at @handle is followed by its CCC */
+static bool gatt_subscribed(BTVirtPeer *p, uint16_t handle)
+{
+    GattAttr *ccc = gatt_find(p, handle + 1);
+
+    return handle && ccc && ccc->type == 0x2902 && (ccc->val[0] & 1);
+}
+
+static bool gatt_notify(BTVirtPeer *p, uint16_t handle, const void *val,
+                        size_t len)
+{
+    uint8_t r[3 + GATT_MAX_VAL] = { 0x1b };
+
+    if (!p->connected || !gatt_subscribed(p, handle)) {
+        return false;
+    }
+    stw_le_p(&r[1], handle);
+    memcpy(&r[3], val, MIN(len, GATT_MAX_VAL));
+    att_send(p, r, 3 + MIN(len, GATT_MAX_VAL));
+    return true;
+}
+
 static void gatt_notify_battery(BTVirtPeer *p)
 {
-    GattAttr *ccc = gatt_find(p, p->battery_ccc_handle);
-    uint8_t r[4] = { 0x1b };
+    gatt_notify(p, p->battery_handle, &p->battery, 1);
+}
 
-    if (!p->connected || !ccc || !(ccc->val[0] & 1)) {
-        return;
+bool bt_virt_peer_le_mouse(BTVirtPeer *p, int dx, int dy, int buttons,
+                           int wheel, Error **errp)
+{
+    int8_t r[4];
+
+    if (p->kind != BT_PEER_LE_HID) {
+        error_setg(errp, "not a mouse");
+        return false;
     }
-    stw_le_p(&r[1], p->battery_handle);
-    r[3] = p->battery;
-    att_send(p, r, 4);
+    if (!p->connected || !p->encrypted ||
+        !gatt_subscribed(p, p->hog_mouse_handle)) {
+        error_setg(errp, "virtual LE mouse is not connected (pair and "
+                   "connect it in the guest first)");
+        return false;
+    }
+    do {
+        r[0] = buttons & 7;
+        r[1] = MIN(MAX(dx, -127), 127);
+        r[2] = MIN(MAX(dy, -127), 127);
+        r[3] = MIN(MAX(wheel, -127), 127);
+        gatt_notify(p, p->hog_mouse_handle, r, 4);
+        dx -= r[1];
+        dy -= r[2];
+        wheel -= r[3];
+    } while (dx || dy || wheel);
+    return true;
 }
 
 void bt_virt_peer_set_battery(BTVirtPeer *p, uint8_t level)
@@ -2199,7 +2410,7 @@ void bt_virt_peer_set_battery(BTVirtPeer *p, uint8_t level)
     GattAttr *a;
 
     p->battery = MIN(level, 100);
-    if (p->kind != BT_PEER_LE_PERIPHERAL) {
+    if (p->kind != BT_PEER_LE_PERIPHERAL && p->kind != BT_PEER_LE_HID) {
         return;
     }
     a = gatt_find(p, p->battery_handle);
@@ -2215,7 +2426,7 @@ uint8_t bt_virt_peer_get_battery(BTVirtPeer *p)
 }
 
 /* ------------------------------------------------------------------ */
-/* SMP responder (LE legacy pairing, Just Works)                      */
+/* SMP responder (Secure Connections or legacy pairing, Just Works)   */
 
 #define SMP_PAIRING_REQ         0x01
 #define SMP_PAIRING_RSP         0x02
@@ -2557,6 +2768,9 @@ void bt_virt_peer_connected(BTVirtPeer *p, const uint8_t host_addr[6],
     }
     p->hid_ctrl = p->hid_intr = NULL;
     p->initiator = initiator;
+    if (p->a2dp) {
+        bt_a2dp_disconnected(p->a2dp);
+    }
 }
 
 void bt_virt_peer_link_ready(BTVirtPeer *p)
@@ -2582,6 +2796,9 @@ void bt_virt_peer_disconnected(BTVirtPeer *p)
     p->smp_active = false;
     p->sc_ltk_valid = false;
     p->initiator = false;
+    if (p->a2dp) {
+        bt_a2dp_disconnected(p->a2dp);
+    }
 }
 
 void bt_virt_peer_recv(BTVirtPeer *p, uint16_t cid, const uint8_t *d,
@@ -2590,7 +2807,7 @@ void bt_virt_peer_recv(BTVirtPeer *p, uint16_t cid, const uint8_t *d,
     L2CAPChan *c;
 
     trace_bt_virt_peer_rx(p->kind, cid, len);
-    if (p->kind == BT_PEER_LE_PERIPHERAL) {
+    if (p->kind == BT_PEER_LE_PERIPHERAL || p->kind == BT_PEER_LE_HID) {
         switch (cid) {
         case L2CAP_CID_ATT:
             att_recv(p, d, len);
@@ -2626,7 +2843,22 @@ void bt_virt_peer_recv(BTVirtPeer *p, uint16_t cid, const uint8_t *d,
     case PSM_RFCOMM:
         rfcomm_recv(p, d, len);
         break;
+    case PSM_AVDTP:
+    case PSM_AVCTP:
+        bt_a2dp_recv(p->a2dp, c->lcid, d, len);
+        break;
     }
+}
+
+static void a2dp_send(void *opaque, uint16_t rcid, const uint8_t *d,
+                      size_t len)
+{
+    peer_send(opaque, rcid, d, len);
+}
+
+BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p)
+{
+    return p->a2dp;
 }
 
 BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
@@ -2645,10 +2877,17 @@ BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
     p->hid_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, hid_timer_cb, p);
     p->battery = 87;
     p->att_mtu = 23;
-    if (kind == BT_PEER_HID_KEYBOARD) {
+    switch (kind) {
+    case BT_PEER_HID_KEYBOARD:
         sdp_build_keyboard(p);
-    } else {
+        break;
+    case BT_PEER_A2DP_SINK:
+        sdp_build_speaker(p);
+        p->a2dp = bt_a2dp_sink_new(a2dp_send, p);
+        break;
+    default:
         gatt_build(p);
+        break;
     }
     return p;
 }
@@ -2664,6 +2903,9 @@ void bt_virt_peer_free(BTVirtPeer *p)
         for (j = 0; j < p->sdp[i].nattrs; j++) {
             g_byte_array_free(p->sdp[i].attrs[j].val, true);
         }
+    }
+    if (p->a2dp) {
+        bt_a2dp_sink_free(p->a2dp);
     }
     timer_free(p->hid_timer);
     g_byte_array_free(p->hid_queue, true);

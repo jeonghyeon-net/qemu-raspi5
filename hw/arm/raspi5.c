@@ -59,6 +59,8 @@ struct Raspi5bMachineState {
     uint32_t boot_mode;         /* device the boot loader booted from */
     char *hat;                  /* HAT on the 40-pin header */
     char *midi;                 /* chardev id for the HAT's MIDI port */
+    char *bt_audiodev;          /* what the virtual BT speaker plays to */
+    char *bt_wav;               /* ...and the WAV file it writes */
     char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
     char *cam_image;            /* PPM scene for the camera(s) */
     char *dsi_panel[2];         /* what is on the DISP0/DISP1 connectors */
@@ -348,6 +350,7 @@ static void raspi5_init(MachineState *machine)
     BlockBackend *blk;
     BusState *bus;
     DeviceState *carddev;
+    Chardev *bt;
 
     if (s->stepping) {
         if (!strcasecmp(s->stepping, "c1")) {
@@ -428,9 +431,20 @@ static void raspi5_init(MachineState *machine)
      * CYW43455 Bluetooth behind uarta: emulated, unless an 8th -serial is
      * given (0 is UART10, 1..6 are RP1 UART0..5)
      */
-    qdev_prop_set_chr(DEVICE(&s->soc.uarta), "chardev",
-                      serial_hd(1 + RP1_NUM_UARTS) ?:
-                      bcm43xx_bt_chardev_new("bcm43455-bt", &error_fatal));
+    bt = serial_hd(1 + RP1_NUM_UARTS);
+    if (!bt) {
+        bt = bcm43xx_bt_chardev_new("bcm43455-bt", &error_fatal);
+        if (s->bt_audiodev || machine->audiodev) {
+            object_property_set_str(OBJECT(bt), "a2dp-audiodev",
+                                    s->bt_audiodev ?: machine->audiodev,
+                                    &error_fatal);
+        }
+        if (s->bt_wav) {
+            object_property_set_str(OBJECT(bt), "a2dp-wav", s->bt_wav,
+                                    &error_fatal);
+        }
+    }
+    qdev_prop_set_chr(DEVICE(&s->soc.uarta), "chardev", bt);
 
     if (machine->audiodev) {
         object_property_set_str(OBJECT(&s->soc), "audiodev",
@@ -556,6 +570,32 @@ static void raspi5_set_midi(Object *obj, const char *v, Error **errp)
 
     g_free(s->midi);
     s->midi = g_strdup(v);
+}
+
+static char *raspi5_get_bt_audiodev(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->bt_audiodev);
+}
+
+static void raspi5_set_bt_audiodev(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->bt_audiodev);
+    s->bt_audiodev = g_strdup(v);
+}
+
+static char *raspi5_get_bt_wav(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->bt_wav);
+}
+
+static void raspi5_set_bt_wav(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->bt_wav);
+    s->bt_wav = g_strdup(v);
 }
 
 static char *raspi5_get_cam(Raspi5bMachineState *s, int i)
@@ -740,6 +780,16 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
                                   raspi5_set_midi);
     object_class_property_set_description(oc, "midi",
         "Chardev id for the HAT's MIDI port (raw MIDI bytes)");
+    object_class_property_add_str(oc, "bt-audiodev", raspi5_get_bt_audiodev,
+                                  raspi5_set_bt_audiodev);
+    object_class_property_set_description(oc, "bt-audiodev",
+        "Audiodev the virtual Bluetooth speaker (A2DP sink) plays to "
+        "(default: the machine's audiodev)");
+    object_class_property_add_str(oc, "bt-wav", raspi5_get_bt_wav,
+                                  raspi5_set_bt_wav);
+    object_class_property_set_description(oc, "bt-wav",
+        "Also write what the virtual Bluetooth speaker receives to this WAV "
+        "file (decoded, not paced by an audio clock)");
     object_class_property_add_str(oc, "cam0", raspi5_get_cam0,
                                   raspi5_set_cam0);
     object_class_property_set_description(oc, "cam0",

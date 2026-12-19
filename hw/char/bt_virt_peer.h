@@ -3,9 +3,10 @@
  *
  * These are the "far side" host stacks of the remote devices that the
  * emulated controller pretends to be connected to: a BR/EDR HID keyboard
- * (L2CAP signalling, SDP server, HIDP) and an LE peripheral (ATT/GATT
- * server, SMP responder).  The controller model owns the links and hands
- * complete L2CAP frames to and from these peers.
+ * (L2CAP signalling, SDP server, HIDP, RFCOMM), a BR/EDR speaker (A2DP
+ * sink, AVRCP target), an LE peripheral and an LE HID mouse/keyboard (ATT/
+ * GATT server, SMP responder).  The controller model owns the links and
+ * hands complete L2CAP frames to and from these peers.
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -17,9 +18,13 @@
 
 typedef struct BTVirtPeer BTVirtPeer;
 
+#include "bt_a2dp.h"
+
 typedef enum BTVirtPeerKind {
     BT_PEER_HID_KEYBOARD,       /* BR/EDR */
-    BT_PEER_LE_PERIPHERAL,      /* LE */
+    BT_PEER_LE_PERIPHERAL,      /* LE: battery/device information */
+    BT_PEER_A2DP_SINK,          /* BR/EDR speaker */
+    BT_PEER_LE_HID,             /* LE: HID over GATT mouse + keyboard */
 } BTVirtPeerKind;
 
 typedef struct BTVirtPeerOps {
@@ -74,9 +79,9 @@ bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
 void bt_virt_peer_le_encrypted(BTVirtPeer *p);
 
 /*
- * HID keyboard: type @text (C-style escapes \n \t \b \e \\ allowed).
- * If the keyboard is not connected it pages the host first, as a bonded
- * keyboard does when a key is pressed.
+ * HID keyboard (classic or LE): type @text (C-style escapes \n \t \b \e
+ * \\ allowed).  If the classic keyboard is not connected it pages the host
+ * first, as a bonded keyboard does when a key is pressed.
  */
 bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp);
 bool bt_virt_peer_hid_connected(BTVirtPeer *p);
@@ -84,7 +89,14 @@ bool bt_virt_peer_hid_connected(BTVirtPeer *p);
 /* Serial port (RFCOMM channel 1 of the keyboard): send @text to the host */
 bool bt_virt_peer_spp_send(BTVirtPeer *p, const char *text, Error **errp);
 
-/* LE peripheral: battery level (notifies the host if subscribed) */
+/* LE HID: mouse movement/buttons (bit 0 left, 1 right, 2 middle) */
+bool bt_virt_peer_le_mouse(BTVirtPeer *p, int dx, int dy, int buttons,
+                           int wheel, Error **errp);
+
+/* The speaker's A2DP sink */
+BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p);
+
+/* LE peripherals: battery level (notifies the host if subscribed) */
 void bt_virt_peer_set_battery(BTVirtPeer *p, uint8_t level);
 uint8_t bt_virt_peer_get_battery(BTVirtPeer *p);
 
