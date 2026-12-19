@@ -238,3 +238,9 @@ rp1_dsi_long(unsigned index, unsigned dt, unsigned wc, uint32_t w0, uint32_t w1)
 # rpi_touch_display.c
 rpi_ts_mcu_write(unsigned reg, unsigned value) "reg 0x%02x <- 0x%02x"
 ft5406_touch(int down, int x, int y) "down %d at %d,%d"
+
+# rpi_touch_display2.c
+rpi_panel_v2_mcu_write(unsigned reg, unsigned value) "reg 0x%02x <- 0x%02x"
+ili9881c_cmd(unsigned page, unsigned cmd, unsigned p0, size_t n) "page %u cmd 0x%02x 0x%02x (%zu parameters)"
+ili9881c_read(unsigned page, unsigned cmd, unsigned v) "page %u read 0x%02x -> 0x%02x"
+gt911_touch(unsigned id, unsigned x, unsigned y) "point %u at %u,%u"
