@@ -89,9 +89,11 @@ struct BCM2712GlueState {
 
     qemu_irq rp1_run;
     qemu_irq act_led_out;
+    qemu_irq pwr_led_out;
     QEMUTimer *pwr_button_timer;
     Notifier powerdown;
     bool act_led;
+    bool pwr_led;
     bool sd_power;
     bool sd_1v8;
 

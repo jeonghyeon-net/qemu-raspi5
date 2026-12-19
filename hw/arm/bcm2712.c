@@ -437,6 +437,10 @@ static bool bcm2712_realize_rp1(BCM2712State *s, Error **errp)
     if (!pci_realize_and_unref(pdev, bus, errp)) {
         return false;
     }
+    /* GPIO44: RP1_STAT_LED, the red PWR LED */
+    rp1_gpio_connect_out(s->rp1, 44,
+                         qdev_get_gpio_in_named(DEVICE(&s->glue),
+                                                "pwr-led-in", 0));
 
     /* csi@110000, csi@128000: the camera receivers */
     for (i = 0; i < 2; i++) {

@@ -36,6 +36,9 @@
  *  gio_aon 9    2712_STAT_LED: the green ACT LED, active low; traced
  *               (bcm2712_glue_led) and readable as QOM property "act-led",
  *               exported as GPIO output "act-led" (1 = lit)
+ *  RP1 GPIO44   RP1_STAT_LED: the red PWR LED, active low (input
+ *               "pwr-led-in", wired by the SoC); likewise traced, QOM
+ *               property and GPIO output "pwr-led"
  * Every other input floats high, as the pads' pull-ups make them.
  */
 
@@ -362,6 +365,18 @@ static void bcm2712_glue_act_led(void *opaque, int n, int level)
     }
 }
 
+static void bcm2712_glue_pwr_led(void *opaque, int n, int level)
+{
+    BCM2712GlueState *s = opaque;
+    bool on = !level;           /* active low */
+
+    if (on != s->pwr_led) {
+        s->pwr_led = on;
+        trace_bcm2712_glue_led("PWR", on);
+        qemu_set_irq(s->pwr_led_out, on);
+    }
+}
+
 static void bcm2712_glue_rp1_run(void *opaque, int n, int level)
 {
     BCM2712GlueState *s = opaque;
@@ -403,12 +418,10 @@ static void bcm2712_glue_powerdown(Notifier *n, void *opaque)
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200);
 }
 
-static void bcm2712_glue_get_act_led(Object *obj, Visitor *v,
-                                     const char *name, void *opaque,
-                                     Error **errp)
+static void bcm2712_glue_get_led(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
 {
-    BCM2712GlueState *s = BCM2712_GLUE(obj);
-    bool on = s->act_led;
+    bool on = *(bool *)opaque;
 
     visit_type_bool(v, name, &on, errp);
 }
@@ -457,16 +470,24 @@ static void bcm2712_glue_init(Object *obj)
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->rp1_run, "rp1-run", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->act_led_out, "act-led", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->pwr_led_out, "pwr-led", 1);
     qdev_init_gpio_in_named(DEVICE(obj), bcm2712_glue_act_led,
                             "stat-led-in", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), bcm2712_glue_pwr_led,
+                            "pwr-led-in", 1);
     qdev_init_gpio_in_named(DEVICE(obj), bcm2712_glue_rp1_run,
                             "rp1-run-in", 1);
     qdev_init_gpio_in_named(DEVICE(obj), bcm2712_glue_sd_power,
                             "sd-power-in", 2);
 
-    object_property_add(obj, "act-led", "bool", NULL,
-                        bcm2712_glue_get_act_led,
-                        NULL, NULL, NULL);
+    object_property_add(obj, "act-led", "bool", NULL, bcm2712_glue_get_led,
+                        NULL, NULL, &s->act_led);
+    object_property_set_description(obj, "act-led",
+                                    "The green ACT LED is lit");
+    object_property_add(obj, "pwr-led", "bool", NULL, bcm2712_glue_get_led,
+                        NULL, NULL, &s->pwr_led);
+    object_property_set_description(obj, "pwr-led",
+                                    "The red PWR LED is lit");
     s->pwr_button_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                        bcm2712_glue_release_button, s);
 }
@@ -615,8 +636,8 @@ static void bcm2712_glue_reset_hold(Object *obj, ResetType type)
 
 static const VMStateDescription vmstate_bcm2712_glue = {
     .name = TYPE_BCM2712_GLUE,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_2DARRAY(pinctrl_regs, BCM2712GlueState, 2,
                                BCM2712_GLUE_PINCTRL_REGS),
@@ -625,6 +646,7 @@ static const VMStateDescription vmstate_bcm2712_glue = {
                                BCM2712_GLUE_IOMMU_REGS),
         VMSTATE_TIMER_PTR(pwr_button_timer, BCM2712GlueState),
         VMSTATE_BOOL(act_led, BCM2712GlueState),
+        VMSTATE_BOOL(pwr_led, BCM2712GlueState),
         VMSTATE_BOOL(sd_power, BCM2712GlueState),
         VMSTATE_BOOL(sd_1v8, BCM2712GlueState),
         VMSTATE_END_OF_LIST()
