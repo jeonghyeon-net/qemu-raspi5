@@ -161,3 +161,8 @@ bt_virt_peer_smp(uint8_t code, size_t len) "SMP code 0x%02x len %zu"
 bt_virt_peer_spp(size_t len) "serial port: %zu bytes from the host"
 bt_virt_peer_smp_pairing(int sc, uint8_t authreq) "SMP pairing, secure connections %d (host auth req 0x%02x)"
 bt_virt_peer_smp_adopt_ltk(void) "SMP: adopting the host's Secure Connections LTK"
+
+# bt_a2dp.c
+bt_a2dp_state(const char *from, const char *to) "stream %s -> %s"
+bt_a2dp_avdtp(uint8_t sig, uint8_t label, const char *state) "AVDTP signal 0x%02x label %u (stream %s)"
+bt_a2dp_avrcp(uint8_t pdu, uint8_t ctype) "AVRCP pdu 0x%02x ctype %u"
