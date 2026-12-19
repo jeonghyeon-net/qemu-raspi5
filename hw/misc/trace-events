@@ -511,5 +511,9 @@ rp1_pwm_out(unsigned ch, int64_t ns, int level) "ch%u t %" PRId64 " ns level %d"
 rp1_pwm_channel(unsigned ch, int en, uint32_t ctrl, uint64_t range, uint32_t duty, uint32_t frac) "ch%u en %d ctrl 0x%x range %" PRIu64 " duty %u high %u/65536"
 rp1_fan(uint32_t drive, uint32_t rpm, uint32_t measured) "drive %u/65536 rpm %u measured %u"
 
+# rpi_poe_hat.c
+rpi_poe_hat_write(uint16_t reg, uint8_t val) "reg 0x%04x = 0x%02x"
+rpi_poe_hat_fan(uint8_t duty, uint32_t rpm) "fan duty %u/255, %u rpm"
+
 # rp2040_gpio_bridge.c
 rp2040_bridge_gpio(uint32_t level, uint32_t oe) "levels 0x%06x output enable 0x%06x"

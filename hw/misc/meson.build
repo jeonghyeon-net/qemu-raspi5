@@ -188,3 +188,4 @@ system_ss.add(when: 'CONFIG_BCM2712_HEVC', if_true: files('bcm2712_hevc.c',
 system_ss.add(when: 'CONFIG_BRCMSTB_RESET', if_true: files('brcmstb_reset.c'))
 system_ss.add(when: 'CONFIG_RP1', if_true: files('rp1.c', 'rp1_pio.c', 'rp1_pwm.c'))
 system_ss.add(when: 'CONFIG_RP2040_GPIO_BRIDGE', if_true: files('rp2040_gpio_bridge.c'))
+system_ss.add(when: 'CONFIG_RPI_POE_HAT', if_true: files('rpi_poe_hat.c'))
