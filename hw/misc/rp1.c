@@ -1101,11 +1101,14 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
 
     /*
      * Ethernet: GEM revision 0x00070109, with a BCM54213PE at MDIO
-     * address 1 on the real board
+     * address 1 on the real board, and a 1588 time stamp unit clocked by
+     * clk_eth_tsu, which Linux leaves at the 50 MHz crystal frequency
      */
     qdev_prop_set_uint32(gem, "revision", 0x00070109);
     qdev_prop_set_uint8(gem, "phy-addr", 1);
     qdev_prop_set_uint32(gem, "phy-id", 0x600d84a2);
+    qdev_prop_set_bit(gem, "tsu", true);
+    qdev_prop_set_uint32(gem, "tsu-clock-frequency", RP1_XOSC_HZ);
     object_property_set_link(OBJECT(gem), "dma", OBJECT(&s->dma_root),
                              &error_abort);
     sbd = SYS_BUS_DEVICE(gem);
