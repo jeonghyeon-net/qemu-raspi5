@@ -249,7 +249,7 @@ static void raspi5_attach_displays(Raspi5bMachineState *s)
                 exit(1);
             }
             mcu = DEVICE(i2c_slave_create_simple(bus, TYPE_RPI_TS_MCU, 0x45));
-            object_property_set_link(OBJECT(dev), "panel-mcu", OBJECT(mcu),
+            object_property_set_link(OBJECT(dev), "panel", OBJECT(mcu),
                                      &error_abort);
         } else if (strcmp(panel, "none")) {
             error_report("raspi5b: unknown dsi%d-panel '%s' (supported: "

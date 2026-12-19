@@ -159,9 +159,13 @@ config MAC_PVG_PCI
     depends on MAC_PVG && PCI
     default y if PCI_DEVICES
 
+config MIPI_DSI
+    bool
+
 config RP1_DISPLAY
     bool
     select I2C
+    select MIPI_DSI
 
 config BCM2712_DISPLAY
     bool

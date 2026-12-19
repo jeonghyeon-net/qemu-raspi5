@@ -10,8 +10,11 @@
  *  - rp1-dsi (x2, "raspberrypi,rp1dsi"): the "DPI DMA" scan-out engine
  *    that feeds the DSI host and a Synopsys DesignWare MIPI DSI host
  *    controller (command FIFOs, D-PHY test interface and status).  DSI
- *    command packets (DCS/generic) are accepted; read requests are
- *    answered with zeros.  The MIPI block's MIPICFG registers, which
+ *    command packets (DCS/generic) go to the panel or bridge on the
+ *    "panel" link (a TYPE_MIPI_DSI_PERIPHERAL), which also says whether
+ *    and how the video stream shows (power, backlight, mirroring, lane
+ *    count); without one, writes are accepted and reads answered with
+ *    zeros.  The MIPI block's MIPICFG registers, which
  *    turn the DSI DMA interrupt into RP1's MIPIn interrupt, are shared
  *    with the CSI-2 receiver and modelled by rp1-cfe: the device's
  *    interrupt output is the DSI DMA's level, for MIPICFG INTR bit 1.
@@ -42,6 +45,7 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "hw/display/rp1_display.h"
+#include "hw/display/mipi_dsi.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -323,12 +327,13 @@ static void rp1_scanout_render_rows(RP1Scanout *s, const RP1PixFmt *f,
     unsigned x, y;
 
     for (y = 0; y < h; y++) {
+        unsigned row = s->vflip ? h - 1 - y : y;
         uint32_t *dst = (uint32_t *)((uint8_t *)surface_data(ds) +
-                                     (first + y * step) * surface_stride(ds));
+                                     (first + row * step) * surface_stride(ds));
         const uint8_t *p = line;
 
-        if (first + y * step >= surface_height(ds)) {
-            break;
+        if (first + row * step >= surface_height(ds)) {
+            continue;
         }
         if (address_space_read(s->dma_as, addr + (uint64_t)y * stride,
                                MEMTXATTRS_UNSPECIFIED, line,
@@ -354,7 +359,7 @@ static void rp1_scanout_render_rows(RP1Scanout *s, const RP1PixFmt *f,
                                      ((pix >> 8) & 0xff) * s->brightness / 255,
                                      (pix & 0xff) * s->brightness / 255);
             }
-            dst[x] = pix;
+            dst[s->hflip ? w - 1 - x : x] = pix;
         }
     }
 }
@@ -437,6 +442,7 @@ static void rp1_scanout_reset(RP1Scanout *s)
     s->field_odd = false;
     s->blanked = false;
     s->brightness = 255;
+    s->hflip = s->vflip = false;
     if (s->frame_timer) {
         timer_del(s->frame_timer);
     }
@@ -470,6 +476,7 @@ static const VMStateDescription vmstate_rp1_scanout = {
 #define DSI_GEN_PLD_DATA        0x070
 #define DSI_CMD_PKT_STATUS      0x074
 #define DSI_PHYRSTZ             0x0a0
+#define DSI_PHY_IF_CFG          0x0a4   /* bits 1:0: data lanes - 1 */
 #define DSI_PHY_STATUS          0x0b0
 #define DSI_INT_ST0             0x0bc
 #define DSI_INT_ST1             0x0c0
@@ -485,9 +492,9 @@ static const VMStateDescription vmstate_rp1_scanout = {
                                  BIT(9) | BIT(11))
 
 /*
- * A command packet from GEN_HDR (+ GEN_PLD_DATA for long ones).  The
- * peripheral (a TC358762 bridge or a DSI panel) needs no answer to its
- * writes; reads get "max return size" zero bytes.
+ * A command packet from GEN_HDR (+ GEN_PLD_DATA for long ones), passed on
+ * to the peripheral.  Without one, writes need no answer and reads get
+ * "max return size" zero bytes.
  */
 static void rp1_dsi_packet(RP1DSIState *s, uint32_t hdr)
 {
@@ -495,29 +502,60 @@ static void rp1_dsi_packet(RP1DSIState *s, uint32_t hdr)
     uint16_t wc = hdr >> 8;
     bool is_long = (dt & 0x0f) == 0x09 || (dt & 0x0f) == 0x0e ||
                    (dt & 0x0f) == 0x0c || (dt & 0x0f) == 0x0d;
+    uint8_t tx[RP1_DSI_FIFO_WORDS * 4];
+    size_t len;
+    int n;
 
     if (is_long) {
-        unsigned n = MIN(wc, s->tx_len * 4);
-
+        len = MIN(wc, s->tx_len * 4);
+        for (unsigned i = 0; i < len; i++) {
+            tx[i] = s->tx_fifo[i / 4] >> (8 * (i % 4));
+        }
         trace_rp1_dsi_long(s->index, dt, wc,
-                           n > 0 ? s->tx_fifo[0] : 0,
-                           n > 4 ? s->tx_fifo[1] : 0);
+                           len > 0 ? s->tx_fifo[0] : 0,
+                           len > 4 ? s->tx_fifo[1] : 0);
     } else {
+        /* Short packets: up to two parameter bytes in the word count */
+        tx[0] = wc;
+        tx[1] = wc >> 8;
+        switch (dt) {
+        case MIPI_DSI_GENERIC_SHORT_WRITE_0:
+        case MIPI_DSI_GENERIC_READ_0:
+            len = 0;
+            break;
+        case MIPI_DSI_GENERIC_SHORT_WRITE_1:
+        case MIPI_DSI_GENERIC_READ_1:
+        case MIPI_DSI_DCS_SHORT_WRITE:
+        case MIPI_DSI_DCS_READ:
+            len = 1;
+            break;
+        default:
+            len = 2;
+            break;
+        }
         trace_rp1_dsi_short(s->index, dt, wc);
     }
     s->tx_len = 0;
 
-    switch (dt) {
-    case 0x37:  /* set maximum return packet size */
+    if (dt == MIPI_DSI_SET_MAX_RETURN_SIZE) {
         s->max_return = MAX(1, wc);
-        break;
-    case 0x04:  /* generic read, 0/1/2 parameters */
-    case 0x14:
-    case 0x24:
-    case 0x06:  /* DCS read */
-        s->rx_len = MIN(s->max_return, sizeof(s->rx_fifo));
+    }
+    n = s->panel ? mipi_dsi_transfer(s->panel, dt, tx, len, s->rx_fifo,
+                                     MIN(s->max_return, sizeof(s->rx_fifo)))
+                 : 0;
+    switch (dt) {
+    case MIPI_DSI_GENERIC_READ_0:
+    case MIPI_DSI_GENERIC_READ_1:
+    case MIPI_DSI_GENERIC_READ_2:
+    case MIPI_DSI_DCS_READ:
         s->rx_pos = 0;
-        memset(s->rx_fifo, 0, s->rx_len);
+        if (!s->panel) {
+            s->rx_len = MIN(s->max_return, sizeof(s->rx_fifo));
+            memset(s->rx_fifo, 0, s->rx_len);
+        } else {
+            /* No answer: the read FIFO stays empty, the driver times out */
+            s->rx_len = MAX(n, 0);
+        }
         break;
     }
 }
@@ -597,9 +635,25 @@ static bool rp1_dsi_gfx_update(void *opaque)
     /* Video only flows with the host powered up and in video mode */
     bool lit = (s->dsi[DSI_PWR_UP / 4] & 1) &&
                !(s->dsi[DSI_MODE_CFG / 4] & 1);
+    MIPIDSIVideoState vs = { .brightness = 255 };
+    unsigned lanes = (s->dsi[DSI_PHY_IF_CFG / 4] & 3) + 1;
 
-    s->scanout.brightness = s->panel_mcu ?
-                            rpi_ts_mcu_brightness(s->panel_mcu) : 255;
+    if (s->panel) {
+        mipi_dsi_video_state(s->panel, &vs);
+    }
+    if (lit && vs.lanes && vs.lanes != lanes) {
+        /* The panel cannot decode the stream: it shows nothing */
+        if (!s->lanes_warned) {
+            qemu_log_mask(LOG_GUEST_ERROR, "rp1-dsi%u: %u data lanes "
+                          "configured, the panel uses %u\n", s->index, lanes,
+                          vs.lanes);
+            s->lanes_warned = true;
+        }
+        lit = false;
+    }
+    s->scanout.hflip = vs.hflip;
+    s->scanout.vflip = vs.vflip;
+    s->scanout.brightness = vs.brightness;
     rp1_scanout_render(&s->scanout, lit && s->scanout.brightness);
     return true;
 }
@@ -665,6 +719,7 @@ static void rp1_dsi_reset_hold(Object *obj, ResetType type)
     s->dsi[DSI_MODE_CFG / 4] = 1;
     s->tx_len = s->rx_len = s->rx_pos = 0;
     s->max_return = 1;
+    s->lanes_warned = false;
     qemu_set_irq(s->scanout.irq, 0);
 }
 
@@ -690,7 +745,7 @@ static const Property rp1_dsi_props[] = {
     DEFINE_PROP_UINT32("index", RP1DSIState, index, 0),
     DEFINE_PROP_LINK("dma", RP1DSIState, dma_mr, TYPE_MEMORY_REGION,
                      MemoryRegion *),
-    DEFINE_PROP_LINK("panel-mcu", RP1DSIState, panel_mcu, TYPE_RPI_TS_MCU,
+    DEFINE_PROP_LINK("panel", RP1DSIState, panel, TYPE_MIPI_DSI_PERIPHERAL,
                      Object *),
 };
 

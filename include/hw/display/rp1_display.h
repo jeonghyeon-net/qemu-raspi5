@@ -61,6 +61,7 @@ typedef struct RP1Scanout {
     bool field_odd;
     bool blanked;               /* surface shows black */
     uint32_t brightness;        /* 0..255, the panel's backlight */
+    bool hflip, vflip;          /* the panel mirrors the image */
 } RP1Scanout;
 
 /*
@@ -86,7 +87,8 @@ struct RP1DSIState {
     /* properties */
     uint32_t index;
     MemoryRegion *dma_mr;
-    Object *panel_mcu;          /* TYPE_RPI_TS_MCU or NULL */
+    Object *panel;              /* TYPE_MIPI_DSI_PERIPHERAL or NULL */
+    bool lanes_warned;
 };
 
 /* DPI + the VIDEO_OUT_CFG block it shares with the VEC */
@@ -113,10 +115,12 @@ struct RP1VECState {
 /* Named GPIO inputs */
 #define RP1_DPI_VEC_IRQ         "vec-irq"       /* RP1DPIState, 1 line */
 
-/* Raspberry Pi 7" Touch Display ATTINY88 MCU (regulator/backlight) */
+/*
+ * Raspberry Pi 7" Touch Display ATTINY88 MCU (regulator/backlight).  It
+ * stands for the display on the DSI link (TYPE_MIPI_DSI_PERIPHERAL): the
+ * TC358762 bridge it powers only needs its writes accepted.
+ */
 #define TYPE_RPI_TS_MCU "rpi-ts-mcu"
-/* 0..255: what the backlight shows (0 while the panel is off) */
-uint32_t rpi_ts_mcu_brightness(Object *mcu);
 
 /* FocalTech FT5406 touch controller of the same display */
 #define TYPE_FT5406 "ft5406"

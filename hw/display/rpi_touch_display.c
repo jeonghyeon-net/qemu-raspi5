@@ -31,6 +31,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/display/rp1_display.h"
+#include "hw/display/mipi_dsi.h"
 #include "migration/vmstate.h"
 #include "ui/input.h"
 #include "trace.h"
@@ -60,17 +61,35 @@ struct RPiTSMCUState {
     bool have_ptr;
 };
 
-uint32_t rpi_ts_mcu_brightness(Object *mcu)
+/* What the display shows: dark unless powered, lit and out of reset */
+static void rpi_ts_mcu_video_state(MIPIDSIPeripheral *p, MIPIDSIVideoState *vs)
 {
-    RPiTSMCUState *s = RPI_TS_MCU(mcu);
+    RPiTSMCUState *s = RPI_TS_MCU(p);
     uint8_t pb = s->regs[MCU_REG_PORTB - 0x80];
     uint8_t pc = s->regs[MCU_REG_PORTC - 0x80];
 
     /* Panel supply on, LED enabled, LCD out of reset */
     if (!(pb & PB_LCD_MAIN) || !(pc & PC_LED_EN) || !(pc & PC_RST_LCD_N)) {
-        return 0;
+        vs->brightness = 0;
+    } else {
+        vs->brightness = s->regs[MCU_REG_PWM - 0x80];
     }
-    return s->regs[MCU_REG_PWM - 0x80];
+}
+
+/* The TC358762 bridge takes its configuration writes; reads give zeros */
+static int rpi_ts_mcu_dsi_transfer(MIPIDSIPeripheral *p, uint8_t dt,
+                                   const uint8_t *tx, size_t len,
+                                   uint8_t *rx, size_t rx_max)
+{
+    switch (dt) {
+    case MIPI_DSI_GENERIC_READ_0:
+    case MIPI_DSI_GENERIC_READ_1:
+    case MIPI_DSI_GENERIC_READ_2:
+    case MIPI_DSI_DCS_READ:
+        memset(rx, 0, rx_max);
+        return rx_max;
+    }
+    return 0;
 }
 
 static int rpi_ts_mcu_event(I2CSlave *i2c, enum i2c_event event)
@@ -141,6 +160,7 @@ static void rpi_ts_mcu_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
+    MIPIDSIPeripheralClass *pc = MIPI_DSI_PERIPHERAL_CLASS(oc);
 
     k->event = rpi_ts_mcu_event;
     k->send = rpi_ts_mcu_send;
@@ -148,6 +168,8 @@ static void rpi_ts_mcu_class_init(ObjectClass *oc, const void *data)
     device_class_set_legacy_reset(dc, rpi_ts_mcu_reset);
     dc->vmsd = &vmstate_rpi_ts_mcu;
     dc->desc = "Raspberry Pi 7\" Touch Display power/backlight MCU";
+    pc->transfer = rpi_ts_mcu_dsi_transfer;
+    pc->video_state = rpi_ts_mcu_video_state;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -375,6 +397,10 @@ static const TypeInfo rpi_touch_display_types[] = {
         .parent = TYPE_I2C_SLAVE,
         .instance_size = sizeof(RPiTSMCUState),
         .class_init = rpi_ts_mcu_class_init,
+        .interfaces = (const InterfaceInfo[]) {
+            { TYPE_MIPI_DSI_PERIPHERAL },
+            { }
+        },
     },
     {
         .name = TYPE_FT5406,

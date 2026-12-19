@@ -28,6 +28,7 @@ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c'))
 system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))
 
 system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_fb.c'))
+system_ss.add(when: 'CONFIG_MIPI_DSI', if_true: files('mipi_dsi.c'))
 system_ss.add(when: 'CONFIG_RP1_DISPLAY', if_true: files('rp1_display.c', 'rpi_touch_display.c'))
 system_ss.add(when: 'CONFIG_BCM2712_DISPLAY', if_true: files('bcm2712_hvs.c',
                                                             'bcm2712_hdmi.c'))
