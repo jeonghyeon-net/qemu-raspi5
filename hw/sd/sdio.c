@@ -42,6 +42,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SDIOCardState, SDIO_CARD)
 #define CCCR_FN0_BLKSIZE    0x10    /* 2 bytes */
 #define CCCR_POWER          0x12
 #define CCCR_SPEED          0x13
+#define CCCR_UHS            0x14
 #define CCCR_VENDOR         0xf0
 
 #define ABORT_RES           0x08
@@ -49,6 +50,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SDIOCardState, SDIO_CARD)
 #define CAPS_S4MI           0x10    /* interrupt between blocks, 4-bit */
 #define SPEED_SHS           0x01
 #define SPEED_EHS           0x02
+#define SPEED_BSS_MASK      0x0e    /* bus speed select, UHS-I */
+#define SPEED_BSS_DDR50     0x08
+#define UHS_SDR50           0x01
+#define UHS_SDR104          0x02
+#define UHS_DDR50           0x04
 
 /* FBR registers (at 0x100 * fn) */
 #define FBR_STD_IF          0x00
@@ -67,6 +73,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SDIOCardState, SDIO_CARD)
 #define CIS_SIZE            0x100   /* per function, at CIS_BASE + 0x100*fn */
 
 #define SDIO_OCR            0x00ff8000  /* 2.7 .. 3.6 V */
+#define SDIO_OCR_S18A       (1u << 24)  /* switching to 1.8 V accepted */
 
 enum SDIOState {
     SDIO_STATE_IDLE,
@@ -84,6 +91,7 @@ struct SDIOCardState {
     uint16_t device_id;
     uint8_t num_funcs;
     uint16_t max_blksize[SDIO_MAX_FUNCS + 1];
+    bool uhs;
 
     const SDIOCardBackend *ops;
     void *opaque;
@@ -106,6 +114,9 @@ struct SDIOCardState {
     bool xfer_incr;
     uint32_t xfer_addr;
     uint32_t xfer_len;
+
+    bool signal_1v8;            /* UHS-I: signalling at 1.8 V */
+    bool voltage_switching;     /* UHS-I: CMD11 done, waiting for 1.8 V */
 };
 
 static void sdio_update_irq(SDIOCardState *s)
@@ -178,9 +189,10 @@ static uint8_t sdio_fn0_read(SDIOCardState *s, uint32_t addr)
     if (addr < 0x100) {
         switch (addr) {
         case CCCR_SDIO_REV:
-            return 0x32;            /* SDIO 2.00, CCCR 1.20 */
+            /* SDIO 3.00, CCCR 3.00 with UHS-I, else SDIO 2.00, CCCR 1.20 */
+            return s->uhs ? 0x43 : 0x32;
         case CCCR_SD_REV:
-            return 0x02;            /* SD physical spec 2.00 */
+            return s->uhs ? 0x03 : 0x02;    /* SD physical spec 3.0x/2.00 */
         case CCCR_IOEX:
             return s->io_enable;
         case CCCR_IORX: {
@@ -211,6 +223,8 @@ static uint8_t sdio_fn0_read(SDIOCardState *s, uint32_t addr)
             return s->blksize[0] >> 8;
         case CCCR_SPEED:
             return s->speed;
+        case CCCR_UHS:
+            return s->uhs ? UHS_SDR50 | UHS_SDR104 | UHS_DDR50 : 0;
         default:
             if (addr >= CCCR_VENDOR && s->ops && s->ops->read) {
                 return s->ops->read(s->opaque, 0, addr);
@@ -292,7 +306,12 @@ static void sdio_fn0_write(SDIOCardState *s, uint32_t addr, uint8_t val)
             s->blksize[0] = (s->blksize[0] & 0xff) | (val << 8);
             break;
         case CCCR_SPEED:
-            s->speed = SPEED_SHS | (val & SPEED_EHS);
+            if (s->uhs && s->signal_1v8 &&
+                (val & SPEED_BSS_MASK) <= SPEED_BSS_DDR50) {
+                s->speed = SPEED_SHS | (val & SPEED_BSS_MASK);
+            } else {
+                s->speed = SPEED_SHS | (val & SPEED_EHS);
+            }
             break;
         default:
             if (addr >= CCCR_VENDOR && s->ops && s->ops->write) {
@@ -384,6 +403,10 @@ static size_t sdio_do_command(SDState *sd, SDRequest *req, uint8_t *resp,
             }
             s->state = SDIO_STATE_READY;
             r |= 1u << 31;
+            /* switch to 1.8 V if the host asks to and we're not there yet */
+            if (s->uhs && (arg & SDIO_OCR_S18A) && !s->signal_1v8) {
+                r |= SDIO_OCR_S18A;
+            }
         }
         stl_be_p(resp, r);
         return 4;
@@ -397,6 +420,14 @@ static size_t sdio_do_command(SDState *sd, SDRequest *req, uint8_t *resp,
             return 0;
         }
         stl_be_p(resp, 0x00000700);
+        return 4;
+    case 11:    /* VOLTAGE_SWITCH */
+        if (!s->uhs || s->state != SDIO_STATE_READY) {
+            break;
+        }
+        /* CMD and DAT[3:0] stay low until the host switches to 1.8 V */
+        s->voltage_switching = true;
+        stl_be_p(resp, 1 << 9);     /* R1: ready state */
         return 4;
     case 15:    /* GO_INACTIVE_STATE */
         s->state = SDIO_STATE_IDLE;
@@ -451,10 +482,11 @@ static size_t sdio_do_command(SDState *sd, SDRequest *req, uint8_t *resp,
         return 4;
     }
     default:
-        qemu_log_mask(LOG_GUEST_ERROR, "sdio: unsupported command CMD%d\n",
-                      req->cmd);
-        return 0;
+        break;
     }
+    qemu_log_mask(LOG_GUEST_ERROR, "sdio: unsupported command CMD%d\n",
+                  req->cmd);
+    return 0;
 }
 
 static void sdio_xfer_advance(SDIOCardState *s, size_t n)
@@ -548,16 +580,22 @@ static bool sdio_get_readonly(SDState *sd)
 
 static void sdio_set_voltage(SDState *sd, uint16_t millivolts)
 {
+    SDIOCardState *s = SDIO_CARD(sd);
+
+    if (s->uhs) {
+        s->signal_1v8 = millivolts <= 1950;
+        s->voltage_switching = false;
+    }
 }
 
 static uint8_t sdio_get_dat_lines(SDState *sd)
 {
-    return 0xf;
+    return SDIO_CARD(sd)->voltage_switching ? 0 : 0xf;
 }
 
 static bool sdio_get_cmd_line(SDState *sd)
 {
-    return true;
+    return !SDIO_CARD(sd)->voltage_switching;
 }
 
 /* Build the CIS tuple chains (SDIO spec 16.5) */
@@ -614,8 +652,29 @@ static void sdio_reset(DeviceState *dev)
 
     s->irq_level = false;
     s->int_pending = 0;
+    s->signal_1v8 = false;
+    s->voltage_switching = false;
     sdio_io_reset(s);
 }
+
+static bool sdio_uhs_vmstate_needed(void *opaque)
+{
+    SDIOCardState *s = opaque;
+
+    return s->uhs;
+}
+
+static const VMStateDescription sdio_uhs_vmstate = {
+    .name = "sdio-card/uhs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sdio_uhs_vmstate_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(signal_1v8, SDIOCardState),
+        VMSTATE_BOOL(voltage_switching, SDIOCardState),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription sdio_vmstate = {
     .name = "sdio-card",
@@ -638,6 +697,10 @@ static const VMStateDescription sdio_vmstate = {
         VMSTATE_UINT32(xfer_len, SDIOCardState),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &sdio_uhs_vmstate,
+        NULL
+    },
 };
 
 static const Property sdio_properties[] = {
@@ -652,6 +715,8 @@ static const Property sdio_properties[] = {
     DEFINE_PROP_UINT16("max-blksize5", SDIOCardState, max_blksize[5], 512),
     DEFINE_PROP_UINT16("max-blksize6", SDIOCardState, max_blksize[6], 512),
     DEFINE_PROP_UINT16("max-blksize7", SDIOCardState, max_blksize[7], 512),
+    /* UHS-I: 1.8 V signalling (CMD11) and the SDR50/SDR104/DDR50 modes */
+    DEFINE_PROP_BOOL("uhs", SDIOCardState, uhs, false),
 };
 
 static void sdio_class_init(ObjectClass *klass, const void *data)
