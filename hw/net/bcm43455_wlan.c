@@ -40,6 +40,7 @@
 /* Chip identity */
 #define CHIP_ID             0x4345
 #define CHIP_REV            6
+#define CHIP_PKG            2
 #define SDIO_VENDOR_BROADCOM 0x02d0
 #define SDIO_DEVICE_4345    0x4345
 
@@ -403,7 +404,9 @@ static uint32_t bcm_bp_read32(BCM43455WlanState *s, uint32_t addr)
     case CC_BASE:
         switch (reg) {
         case CC_CHIPID:
-            return (1 << 28) | (NUM_CORES << 24) | (CHIP_REV << 16) | CHIP_ID;
+            /* AXI, 5 cores, package 2: "0x15264345" on a Pi 5 */
+            return (1 << 28) | (5 << 24) | (CHIP_PKG << 20) |
+                   (CHIP_REV << 16) | CHIP_ID;
         case CC_CAPABILITIES:
             return CC_CAP_PMU;
         case CC_CAPABILITIES_EXT:

@@ -120,9 +120,10 @@
 #define CHSPEC_2G_20(ch)            (0x1000 | (ch))
 #define WSEC_PASSPHRASE             1
 
+/* What the firmware Raspberry Pi OS ships (cypress 7.45.265) reports */
 #define FW_VERSION_STR \
-    "wl0: Dec 19 2026 00:00:00 version 7.45.265 (QEMU emulated) " \
-    "FWID 01-00000000"
+    "wl0: Aug 29 2023 01:47:08 version 7.45.265 (28bca26 CY) " \
+    "FWID 01-b677b91b"
 #define FW_CLMVER_STR \
     "API: 12.2\nData: QEMU.EMU.0\nCompiler: qemu\nClmImport: 1.0\n" \
     "Creation: 2026-12-19\n"
@@ -1169,14 +1170,14 @@ static int fw_dcmd(BCM43455WlanState *s, uint32_t cmd, bool set,
             0x6e4,      /* boardid */
             0x14e4,     /* boardvendor */
             0x1101,     /* boardrev */
-            0x072d0109, /* driverrev 7.45.265 */
+            0x072d1090, /* driverrev 7.45.16.144 */
             0x3c1,      /* ucoderev */
             0,          /* bus: SDIO */
             0x4345,     /* chipnum */
             11,         /* phytype: AC */
             0x13,       /* phyrev */
             0,          /* anarev */
-            0,          /* chippkg */
+            2,          /* chippkg */
             0,          /* nvramrev */
         };
         size_t i;
