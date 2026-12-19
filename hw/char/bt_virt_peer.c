@@ -10,8 +10,9 @@
  * LE peripheral:
  *   - ATT/GATT server: GAP, GATT (Service Changed), Device Information and
  *     Battery Service (notifiable Battery Level)
- *   - SMP responder: LE legacy pairing, Just Works (c1/s1 with AES-128),
- *     distribution of LTK/EDIV/Rand and IRK/identity address
+ *   - SMP responder: LE Secure Connections (P-256 ECDH, f4/f5/f6) or
+ *     legacy pairing (c1/s1), Just Works; distribution of LTK/EDIV/Rand
+ *     (legacy) and IRK/identity address
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -27,6 +28,7 @@
 #include "qapi/error.h"
 #include "crypto/aes.h"
 #include "bt_virt_peer.h"
+#include "bt_crypto.h"
 #include "trace.h"
 
 /* ---- L2CAP ---- */
@@ -156,6 +158,22 @@ struct BTVirtPeer {
     uint8_t stk[16];
     bool stk_valid;
     bool keys_pending;          /* distribute keys once encrypted */
+    /* LE Secure Connections */
+    bool sc;
+    uint8_t sc_priv[32];
+    uint8_t sc_pub[64];
+    uint8_t host_pub[64];
+    uint8_t dhkey[32];
+    uint8_t na[16];
+    uint8_t nb[16];
+    uint8_t sc_ltk[16];
+    bool sc_ltk_valid;          /* the pairing produced sc_ltk */
+    /* bonds: Secure Connections LTKs by host address */
+    struct {
+        uint8_t host[6];
+        uint8_t ltk[16];
+    } bonds[8];
+    int nbonds;
 };
 
 /* ------------------------------------------------------------------ */
@@ -2210,6 +2228,12 @@ uint8_t bt_virt_peer_get_battery(BTVirtPeer *p)
 #define SMP_IDENT_ADDR_INFO     0x09
 #define SMP_SIGN_INFO           0x0a
 #define SMP_SECURITY_REQ        0x0b
+#define SMP_PUBLIC_KEY          0x0c
+#define SMP_DHKEY_CHECK         0x0d
+#define SMP_KEYPRESS            0x0e
+
+#define SMP_AUTH_BONDING        0x01
+#define SMP_AUTH_SC             0x08
 
 #define SMP_DIST_ENC_KEY        0x01
 #define SMP_DIST_ID_KEY         0x02
@@ -2218,6 +2242,8 @@ uint8_t bt_virt_peer_get_battery(BTVirtPeer *p)
 #define SMP_ERR_CONFIRM_FAILED  0x04
 #define SMP_ERR_PAIRING_NOTSUPP 0x05
 #define SMP_ERR_UNSPECIFIED     0x08
+#define SMP_ERR_INVALID_PARAMS  0x0a
+#define SMP_ERR_DHKEY_CHECK     0x0b
 
 static void smp_send(BTVirtPeer *p, const uint8_t *d, size_t len)
 {
@@ -2231,6 +2257,98 @@ static void smp_fail(BTVirtPeer *p, uint8_t reason)
     smp_send(p, r, 2);
     p->smp_active = false;
     p->stk_valid = false;
+    p->sc_ltk_valid = false;
+}
+
+/* Remember the Secure Connections LTK for the host on this link */
+static void smp_bond(BTVirtPeer *p, const uint8_t ltk[16])
+{
+    int i;
+
+    for (i = 0; i < p->nbonds; i++) {
+        if (!memcmp(p->bonds[i].host, p->host_addr, 6)) {
+            break;
+        }
+    }
+    if (i == ARRAY_SIZE(p->bonds)) {   /* full: forget the oldest */
+        memmove(&p->bonds[0], &p->bonds[1], sizeof(p->bonds[0]) * (i - 1));
+        i--;
+    } else if (i == p->nbonds) {
+        p->nbonds++;
+    }
+    memcpy(p->bonds[i].host, p->host_addr, 6);
+    memcpy(p->bonds[i].ltk, ltk, 16);
+}
+
+/* A1/A2 of f5/f6: address and type */
+static void smp_sc_addrs(BTVirtPeer *p, uint8_t a[7], uint8_t b[7])
+{
+    memcpy(a, p->host_addr, 6);
+    a[6] = p->host_addr_type;
+    memcpy(b, p->addr, 6);
+    b[6] = 1;                           /* static random */
+}
+
+/* Secure Connections steps after the pairing feature exchange */
+static void smp_sc_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    static const uint8_t zero16[16];
+    uint8_t r[65], a[7], b[7], mackey[16];
+
+    switch (d[0]) {
+    case SMP_PUBLIC_KEY:
+        if (len != 65) {
+            break;
+        }
+        memcpy(p->host_pub, d + 1, 64);
+        do {
+            qemu_guest_getrandom_nofail(p->sc_priv, 32);
+            p->sc_priv[31] &= 0x7f;     /* < n */
+        } while (!bt_p256_public_key(p->sc_priv, p->sc_pub));
+        if (!bt_p256_dhkey(p->sc_priv, p->host_pub, p->dhkey)) {
+            smp_fail(p, SMP_ERR_INVALID_PARAMS);
+            return;
+        }
+        r[0] = SMP_PUBLIC_KEY;
+        memcpy(&r[1], p->sc_pub, 64);
+        smp_send(p, r, 65);
+        /* Just Works: the responder commits to its nonce right away */
+        qemu_guest_getrandom_nofail(p->nb, 16);
+        r[0] = SMP_PAIRING_CONFIRM;
+        bt_smp_f4(p->sc_pub, p->host_pub, p->nb, 0, &r[1]);
+        smp_send(p, r, 17);
+        return;
+    case SMP_PAIRING_RANDOM:
+        if (len != 17) {
+            break;
+        }
+        memcpy(p->na, d + 1, 16);
+        r[0] = SMP_PAIRING_RANDOM;
+        memcpy(&r[1], p->nb, 16);
+        smp_send(p, r, 17);
+        return;
+    case SMP_DHKEY_CHECK:
+        if (len != 17) {
+            break;
+        }
+        smp_sc_addrs(p, a, b);
+        bt_smp_f5(p->dhkey, p->na, p->nb, a, b, mackey, p->sc_ltk);
+        bt_smp_f6(mackey, p->na, p->nb, zero16, p->preq + 1, a, b, &r[1]);
+        if (memcmp(&r[1], d + 1, 16)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "bt-virt-peer: SMP DHKey check failed\n");
+            smp_fail(p, SMP_ERR_DHKEY_CHECK);
+            return;
+        }
+        r[0] = SMP_DHKEY_CHECK;
+        bt_smp_f6(mackey, p->nb, p->na, zero16, p->pres + 1, b, a, &r[1]);
+        smp_send(p, r, 17);
+        p->sc_ltk_valid = true;
+        return;
+    case SMP_KEYPRESS:
+        return;
+    }
+    smp_fail(p, SMP_ERR_UNSPECIFIED);
 }
 
 static void smp_confirm_value(BTVirtPeer *p, const uint8_t rnd[16],
@@ -2251,6 +2369,11 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         return;
     }
     trace_bt_virt_peer_smp(d[0], len);
+    if (p->smp_active && p->sc && d[0] != SMP_PAIRING_REQ &&
+        d[0] != SMP_PAIRING_FAILED && d[0] < SMP_ENCRYPT_INFO) {
+        smp_sc_recv(p, d, len);
+        return;
+    }
     switch (d[0]) {
     case SMP_PAIRING_REQ:
         if (len != 7) {
@@ -2258,17 +2381,25 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
             return;
         }
         memcpy(p->preq, d, 7);
+        /* Secure Connections if the host can; LTKs aren't distributed */
+        p->sc = d[3] & SMP_AUTH_SC;
         p->pres[0] = SMP_PAIRING_RSP;
         p->pres[1] = 0x03;              /* NoInputNoOutput */
         p->pres[2] = 0x00;              /* no OOB */
-        p->pres[3] = d[3] & 0x01;       /* bonding if asked; no MITM/SC */
+        p->pres[3] = (d[3] & SMP_AUTH_BONDING) | (p->sc ? SMP_AUTH_SC : 0);
         p->pres[4] = 16;
         p->pres[5] = d[5] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY |
                              SMP_DIST_SIGN);
         p->pres[6] = d[6] & (SMP_DIST_ENC_KEY | SMP_DIST_ID_KEY);
+        if (p->sc) {
+            p->pres[5] &= ~SMP_DIST_ENC_KEY;
+            p->pres[6] &= ~SMP_DIST_ENC_KEY;
+        }
         p->smp_active = true;
         p->stk_valid = false;
+        p->sc_ltk_valid = false;
         p->keys_pending = false;
+        trace_bt_virt_peer_smp_pairing(p->sc, d[3]);
         smp_send(p, p->pres, 7);
         return;
     case SMP_PAIRING_CONFIRM:
@@ -2303,6 +2434,17 @@ static void smp_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
     case SMP_PAIRING_FAILED:
         p->smp_active = false;
         p->stk_valid = false;
+        p->sc_ltk_valid = false;
+        return;
+    case SMP_PUBLIC_KEY:
+    case SMP_DHKEY_CHECK:
+        if (p->smp_active && p->sc) {
+            smp_sc_recv(p, d, len);
+        } else {
+            smp_fail(p, SMP_ERR_UNSPECIFIED);
+        }
+        return;
+    case SMP_KEYPRESS:
         return;
     case SMP_ENCRYPT_INFO:
     case SMP_CENTRAL_IDENT:
@@ -2325,11 +2467,32 @@ bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
     uint16_t e;
 
     if (!ediv && !memcmp(rand, zero8, 8)) {
-        /* STK from the pairing in progress */
-        if (!p->stk_valid || memcmp(ltk, p->stk, 16)) {
-            return false;
+        int i;
+
+        if (p->sc_ltk_valid) {          /* end of an SC pairing */
+            if (memcmp(ltk, p->sc_ltk, 16)) {
+                return false;
+            }
+            p->sc_ltk_valid = false;
+            smp_bond(p, ltk);
+            p->keys_pending = true;
+            return true;
         }
-        p->keys_pending = true;
+        if (p->stk_valid) {             /* legacy pairing in progress */
+            if (memcmp(ltk, p->stk, 16)) {
+                return false;
+            }
+            p->keys_pending = true;
+            return true;
+        }
+        /* a Secure Connections LTK from an earlier pairing */
+        for (i = 0; i < p->nbonds; i++) {
+            if (!memcmp(p->bonds[i].host, p->host_addr, 6)) {
+                return !memcmp(p->bonds[i].ltk, ltk, 16);
+            }
+        }
+        trace_bt_virt_peer_smp_adopt_ltk();
+        smp_bond(p, ltk);
         return true;
     }
     peer_ltk(p, key, &e, r);
@@ -2417,6 +2580,7 @@ void bt_virt_peer_disconnected(BTVirtPeer *p)
     timer_del(p->hid_timer);
     p->encrypted = false;
     p->smp_active = false;
+    p->sc_ltk_valid = false;
     p->initiator = false;
 }
 

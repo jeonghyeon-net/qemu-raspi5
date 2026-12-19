@@ -62,6 +62,12 @@ void bt_virt_peer_link_key(BTVirtPeer *p, const uint8_t host_addr[6],
  * device does not know the key (the controller then reports PIN or Key
  * Missing).  bt_virt_peer_le_encrypted() is called once the controller
  * has reported the encryption change to the host.
+ *
+ * Legacy pairing keys are derived from the addresses.  Secure Connections
+ * keys come from an ECDH exchange, so the device has to remember them; as
+ * QEMU itself may have been restarted since the pairing (the launcher does
+ * that on a guest reboot), a device that has no key for the host adopts
+ * the one the host presents, like a device with its bonds in flash would.
  */
 bool bt_virt_peer_le_check_key(BTVirtPeer *p, const uint8_t rand[8],
                                uint16_t ediv, const uint8_t ltk[16]);
