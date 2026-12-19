@@ -316,22 +316,26 @@ static int bcm2712_fw_clock(uint32_t id)
 }
 
 /*
- * What the firmware's frequency counters see: 0 for a clock that is off
- * (V3D while Linux has it runtime-suspended reads 0 on a Pi 5 too,
- * linux#7348); the pixel clock is the one of the mode the first running
- * pixel valve sends (148.5 MHz for 1080p60, firmware#2028).
+ * What the firmware's frequency counters read: 0 for a clock that is off;
+ * the pixel clock is the one of the mode the first running pixel valve
+ * sends (148.5 MHz for 1080p60, firmware#2028).  The core, ISP and V3D
+ * clocks run at their top rate whatever Linux was told: an idle Pi 5
+ * measures core 910010752 while clk_summary shows 500 MHz, and with the
+ * 2026/09/25 firmware v3d 1150011520 while Linux has V3D runtime-suspended
+ * and its clock disabled at 500 MHz (older firmware read 0 then,
+ * linux#7348).  The counters, timed by the crystal, read about 12 ppm
+ * high (arm 2400028xxx, uart 44000244 on real boards).
  */
-/*
- * What the firmware's frequency counters read.  The core and ISP clocks
- * run at their top rate whatever Linux was told (an idle Pi 5 measures
- * core 910010752 while clk_summary shows 500 MHz), and the counters,
- * timed by the crystal, read about 12 ppm high (arm 2400028xxx, uart
- * 44000244 on real boards).
- */
+static uint32_t bcm2712_fw_clock_max(BCM2712FirmwareState *s, int clk);
+
 static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
 {
     uint64_t rate;
 
+    if (clk == CLK_CORE || clk == CLK_ISP || clk == CLK_V3D) {
+        rate = bcm2712_fw_clock_max(s, clk);
+        return rate + rate / 85000;
+    }
     if (clk < 0 || !(s->clk_on & BIT(clk))) {
         return 0;
     }
@@ -345,8 +349,7 @@ static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
         }
         return s->clk_rate[clk];
     }
-    rate = clk == CLK_CORE || clk == CLK_ISP ? bcm2712_fw_clocks[clk].max :
-           s->clk_rate[clk];
+    rate = s->clk_rate[clk];
     return MIN(rate + rate / 85000, UINT32_MAX);
 }
 
