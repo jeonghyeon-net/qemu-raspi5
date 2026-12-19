@@ -711,14 +711,14 @@ typedef struct RenderCtx {
     /* per pool worker: tile buffer and memory view */
     struct RenderWorker *workers;
     V3DTile *snap;              /* the tile buffer when the batch started */
-    uint64_t batch;
+    bool snap_valid;            /* tiles of this batch start from snap */
+    int last_worker;            /* rendered the last tile of the batch */
 } RenderCtx;
 
 typedef struct RenderWorker {
     V3DTile *tile;
     V3DMem mem;
     bool mem_init;
-    uint64_t batch;             /* batch whose tile buffer state it has */
 } RenderWorker;
 
 static void render_finish_cfg(RenderCtx *c)
@@ -898,24 +898,28 @@ static void render_pending_tile(void *opaque, int w, int item)
     if (v3d_job_aborted(c->s, c->job)) {
         return;
     }
-    if (w) {
+    if (c->snap_valid) {
         if (!rw->tile) {
             rw->tile = g_new0(V3DTile, 1);
         }
+        /*
+         * Tiles start with what the previous tile left in the tile
+         * buffer (normally cleared at its end).  So that the result does
+         * not depend on which worker renders which tile, every tile of
+         * the batch starts from the state the buffer had when the batch
+         * began.
+         */
+        v3d_tlb_copy(rw->tile, c->snap, &c->f);
+        tc.tile = rw->tile;
+        if (item == c->pending->len - 1) {
+            c->last_worker = w;
+        }
+    }
+    if (w) {
         if (!rw->mem_init) {
             v3d_mem_init(&rw->mem, c->s, c->job);
             rw->mem_init = true;
         }
-        if (rw->batch != c->batch) {
-            /*
-             * Tiles start with what the previous tile left in the tile
-             * buffer (normally cleared at its end): start from the state
-             * the buffer had when the batch began.
-             */
-            v3d_tlb_copy(rw->tile, c->snap, &c->f);
-            rw->batch = c->batch;
-        }
-        tc.tile = rw->tile;
         tc.mem = &rw->mem;
     }
     run_generic_tile_list(&tc, t & 0xffff, t >> 16);
@@ -935,14 +939,20 @@ static void flush_tiles(RenderCtx *c)
         }
         v3d_render_prepare(c->render);
     }
-    c->batch++;
-    if (c->pending->len > 1 && v3d_pool_workers(c->s->tile_pool) > 1) {
+    c->snap_valid = c->pending->len > 1 &&
+                    v3d_pool_workers(c->s->tile_pool) > 1;
+    if (c->snap_valid) {
         if (!c->snap) {
             c->snap = g_new(V3DTile, 1);
         }
         v3d_tlb_copy(c->snap, c->tile, &c->f);
     }
     v3d_pool_run(c->s->tile_pool, c->pending->len, render_pending_tile, c);
+    if (c->snap_valid) {
+        /* the buffer is left as the last tile in list order left it */
+        v3d_tlb_copy(c->tile, c->workers[c->last_worker].tile, &c->f);
+        c->snap_valid = false;
+    }
     g_array_set_size(c->pending, 0);
     g_hash_table_remove_all(c->pending_set);
 }
