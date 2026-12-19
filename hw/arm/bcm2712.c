@@ -380,7 +380,13 @@ static bool bcm2712_realize_pcie(BCM2712State *s, DeviceState *gicdev,
         qdev_prop_set_bit(dev, "l1ss", cfg[i].l1ss);
         qdev_prop_set_uint8(dev, "rp-revision",
                             s->stepping >= 0xd0 ? 0x30 : 0x21);
-        qdev_prop_set_bit(dev, "preinit", i == 2 && s->rp1_preinit);
+        /*
+         * The firmware resets PCIe2 before it starts the OS, holding RP1
+         * in reset, unless config.txt says pciex4_reset=0
+         */
+        qdev_prop_set_bit(dev, "preinit", i == 2 && s->rp1_preinit &&
+                          !bcm2712_firmware_setting(&s->property,
+                                                    "pciex4_reset", 1));
         /* RP1's masters reach memory through iommu5 (CFE, DSI, ...) */
         dma = i == 2 ? bcm2712_glue_iommu_dma_mr(&s->glue, 5) :
                        get_system_memory();

@@ -165,7 +165,7 @@ struct BCM2712State {
     char *command_line;
     uint32_t vcram_base;
     uint32_t vcram_size;
-    bool rp1_preinit;          /* PCIe2 + RP1 as the firmware leaves them */
+    bool rp1_preinit;          /* pciex4_reset=0 keeps PCIe2 + RP1 up */
     char *audiodev;            /* audio backend of RP1's I2S blocks */
 };
 
