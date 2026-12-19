@@ -513,6 +513,53 @@ static uint32_t bcm2712_fw_total_mem_mb(BCM2712FirmwareState *s)
     return s->ram_size / MiB;
 }
 
+/*
+ * config.txt as the boot loader evaluated it (the "config" property, one
+ * key=value per line; dtoverlay/dtparam lines are not settings): the last
+ * value of @name, or NULL.
+ */
+static const char *bcm2712_fw_setting(BCM2712FirmwareState *s,
+                                      const char *name)
+{
+    for (gint i = s->settings ? (gint)s->settings->len - 2 : -1; i >= 0;
+         i -= 2) {
+        if (!strcmp(g_ptr_array_index(s->settings, i), name)) {
+            return g_ptr_array_index(s->settings, i + 1);
+        }
+    }
+    return NULL;
+}
+
+static bool bcm2712_fw_setting_int(const char *v, int64_t *n)
+{
+    return qemu_strtoi64(v, NULL, 0, n) == 0;
+}
+
+static void bcm2712_fw_parse_settings(BCM2712FirmwareState *s)
+{
+    g_auto(GStrv) lines = NULL;
+
+    if (!s->config) {
+        return;
+    }
+    s->settings = g_ptr_array_new_with_free_func(g_free);
+    lines = g_strsplit(s->config, "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        char *eq = strchr(lines[i], '=');
+        g_autofree char *key = NULL;
+
+        if (!eq) {
+            continue;
+        }
+        key = g_strstrip(g_strndup(lines[i], eq - lines[i]));
+        if (!*key || !strcmp(key, "dtoverlay") || !strcmp(key, "dtparam")) {
+            continue;
+        }
+        g_ptr_array_add(s->settings, g_steal_pointer(&key));
+        g_ptr_array_add(s->settings, g_strstrip(g_strdup(eq + 1)));
+    }
+}
+
 static void bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
                               const char *name)
 {
@@ -574,18 +621,65 @@ static void bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
         { "os_prefix", "" },
         { "overlay_prefix", "overlays/" },
     };
+    /* String settings that are only reported when asked for */
+    static const struct {
+        const char *name, *value;
+    } str_defaults[] = {
+        { "cmdline", "cmdline.txt" },
+        { "kernel", "kernel_2712.img" },
+    };
+    const char *v;
+    int64_t n;
 
-    if (!strcmp(name, "int")) {
-        for (int i = 0; i < ARRAY_SIZE(ints); i++) {
-            g_string_append_printf(out, "%s%s=%d", i ? "\n" : "",
-                                   ints[i].name, (int)ints[i].value);
+    if (!strcmp(name, "int") || !strcmp(name, "str")) {
+        bool want_int = !strcmp(name, "int");
+        const char *sep = "";
+
+        if (want_int) {
+            for (int i = 0; i < ARRAY_SIZE(ints); i++) {
+                v = bcm2712_fw_setting(s, ints[i].name);
+                g_string_append_printf(out, "%s%s=%d", sep, ints[i].name,
+                                       v && bcm2712_fw_setting_int(v, &n) ?
+                                       (int)n : (int)ints[i].value);
+                sep = "\n";
+            }
+        } else {
+            for (int i = 0; i < ARRAY_SIZE(strs); i++) {
+                v = bcm2712_fw_setting(s, strs[i].name);
+                g_string_append_printf(out, "%s%s=%s", sep, strs[i].name,
+                                       v ? v : strs[i].value);
+                sep = "\n";
+            }
+        }
+        /* config.txt settings the tables above do not have */
+        for (guint i = 0; s->settings && i < s->settings->len; i += 2) {
+            const char *key = g_ptr_array_index(s->settings, i);
+            bool known = false;
+
+            v = bcm2712_fw_setting(s, key);
+            if (v != g_ptr_array_index(s->settings, i + 1) ||
+                bcm2712_fw_setting_int(v, &n) != want_int) {
+                continue;               /* not its last value, other kind */
+            }
+            for (int j = 0; j < ARRAY_SIZE(ints) && !known; j++) {
+                known = !strcmp(key, ints[j].name);
+            }
+            for (int j = 0; j < ARRAY_SIZE(strs) && !known; j++) {
+                known = !strcmp(key, strs[j].name);
+            }
+            if (!known) {
+                g_string_append_printf(out, "%s%s=%s", sep, key, v);
+                sep = "\n";
+            }
         }
         return;
     }
-    if (!strcmp(name, "str")) {
-        for (int i = 0; i < ARRAY_SIZE(strs); i++) {
-            g_string_append_printf(out, "%s%s=%s", i ? "\n" : "",
-                                   strs[i].name, strs[i].value);
+    v = bcm2712_fw_setting(s, name);
+    if (v) {
+        if (bcm2712_fw_setting_int(v, &n)) {
+            g_string_append_printf(out, "%s=%d", name, (int)n);
+        } else {
+            g_string_append_printf(out, "%s=%s", name, v);
         }
         return;
     }
@@ -598,6 +692,12 @@ static void bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
     for (int i = 0; i < ARRAY_SIZE(strs); i++) {
         if (!strcmp(name, strs[i].name)) {
             g_string_append_printf(out, "%s=%s", name, strs[i].value);
+            return;
+        }
+    }
+    for (int i = 0; i < ARRAY_SIZE(str_defaults); i++) {
+        if (!strcmp(name, str_defaults[i].name)) {
+            g_string_append_printf(out, "%s=%s", name, str_defaults[i].value);
             return;
         }
     }
@@ -774,8 +874,12 @@ static int32_t bcm2712_fw_gencmd(BCM2712FirmwareState *s, GString *out,
                                s->bootloader_timestamp,
                                s->bootloader_timestamp);
     } else if (!strcmp(cmd, "bootloader_config")) {
-        g_string_append(out, "[all]\nBOOT_UART=1\nPOWER_OFF_ON_HALT=0\n"
-                        "BOOT_ORDER=0xf461");
+        g_autofree char *cfg = g_strdup(s->bootloader_config ?:
+                                        "[all]\nBOOT_UART=1\n"
+                                        "POWER_OFF_ON_HALT=0\n"
+                                        "BOOT_ORDER=0xf461");
+
+        g_string_append(out, g_strchomp(cfg));
     } else if (!strcmp(cmd, "read_ring_osc")) {
         g_string_append(out, "ring_osc(1)=10.520MHz (@");
         bcm2712_fw_fmt_fixed(out, bcm2712_fw_volts[1], 1000000, 4);
@@ -1497,6 +1601,7 @@ static void bcm2712_fw_realize(DeviceState *dev, Error **errp)
         s->macaddr.a[5] = s->serial;
     }
     bcm2712_fw_init_otp(s);
+    bcm2712_fw_parse_settings(s);
 
     /* The PMIC RTC starts as QEMU's RTC (-rtc base=...) */
     qemu_get_timedate(&tm, 0);
@@ -1517,6 +1622,11 @@ static const Property bcm2712_fw_props[] = {
     /* EEPROM bootloader build time: 2026-11-12 10:42:05 UTC */
     DEFINE_PROP_UINT32("bootloader-timestamp", BCM2712FirmwareState,
                        bootloader_timestamp, 0x6af597fd),
+    /* The EEPROM's bootconf.txt ("vcgencmd bootloader_config") */
+    DEFINE_PROP_STRING("bootloader-config", BCM2712FirmwareState,
+                       bootloader_config),
+    /* config.txt settings, key=value per line ("vcgencmd get_config") */
+    DEFINE_PROP_STRING("config", BCM2712FirmwareState, config),
     DEFINE_PROP_MACADDR("mac", BCM2712FirmwareState, macaddr),
     DEFINE_PROP_LINK("thermal", BCM2712FirmwareState, thermal,
                      TYPE_BCM2838_THERMAL, Bcm2838ThermalState *),

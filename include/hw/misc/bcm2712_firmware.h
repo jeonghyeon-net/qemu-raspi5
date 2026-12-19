@@ -56,7 +56,10 @@ struct BCM2712FirmwareState {
     uint64_t ram_size;
     uint32_t fw_revision;
     uint32_t bootloader_timestamp;
+    char *bootloader_config;
+    char *config;
     MACAddr macaddr;
+    GPtrArray *settings;        /* "config" as key, value, key, value... */
 
     /* mailbox */
     uint32_t addr;
