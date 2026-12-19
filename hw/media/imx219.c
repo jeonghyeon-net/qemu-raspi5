@@ -25,30 +25,28 @@
  *   0x0600      test pattern (1 solid, 2 colour bars, 3 grey fade, 4 PN9)
  *   0x0602..    test pattern R, Gr, B, Gb (10 bits)
  *
- * The pixel array (RGGB colour filter) sees a scene: by default a
- * generated, deterministic one (colour checker, grey wedge, hue sweep, a
- * ball that moves from frame to frame and the frame number as a bar
- * code), or a binary PPM image given with the "image" property. Scene
- * colours are linear sRGB, turned into the sensor's raw response with
- * the inverse of the colour matrix of the Raspberry Pi imx219 tuning at
- * 4650 K, so a pipeline using that tuning reproduces them. The level a
- * pixel reaches is proportional to exposure time and gains: a reflectance
- * of 1.0 reaches full scale in 10 ms at unity gain. The lens darkens
- * and tints the corners the way the tuning's lens shading tables expect
- * ("shading" property). The module is
- * mounted upside down, as the Raspberry Pi overlay's rotation=180 says,
- * so with the flips libcamera then applies the image comes out upright.
+ * The pixel array (RGGB colour filter) sees a scene (hw/media/
+ * camera_scene.c): by default a generated, deterministic one, or a binary
+ * PPM image given with the "image" property, its raw response the inverse
+ * of the colour matrix of the Raspberry Pi imx219 tuning at 4650 K, so a
+ * pipeline using that tuning reproduces it. The level a pixel reaches is
+ * proportional to exposure time and gains: a reflectance of 1.0 reaches
+ * full scale in 10 ms at unity gain. The lens darkens and tints the
+ * corners the way the tuning's lens shading tables expect ("shading"
+ * property). The module is mounted upside down, as the Raspberry Pi
+ * overlay's rotation=180 says, so with the flips libcamera then applies
+ * the image comes out upright.
  */
 
 #include "qemu/osdep.h"
 #include <math.h>
-#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/media/camera_scene.h"
 #include "hw/media/csi2.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
@@ -93,10 +91,9 @@ struct IMX219State {
     int64_t next_frame;
     QEMUTimer *timer;
 
-    uint16_t *array;            /* scene, CFA sampled: 0..32767 = 0..1 */
+    CameraScene scene;
     uint16_t *frame;
     size_t frame_size;
-    float to_raw[3][3];         /* linear sRGB -> raw R, G, B */
 
     CSI2FrameHandler *handler;
     void *handler_opaque;
@@ -116,181 +113,6 @@ static unsigned imx219_r16(IMX219State *s, unsigned a)
 
 /* ---------------------------------------------------------------------- */
 /* Scene */
-
-static float srgb_to_linear(float c)
-{
-    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
-}
-
-/* The 24 patches of a colour checker, sRGB 0..255 */
-static const uint8_t checker[24][3] = {
-    { 115, 82, 68 }, { 194, 150, 130 }, { 98, 122, 157 }, { 87, 108, 67 },
-    { 133, 128, 177 }, { 103, 189, 170 }, { 214, 126, 44 }, { 80, 91, 166 },
-    { 193, 90, 99 }, { 94, 60, 108 }, { 157, 188, 64 }, { 224, 163, 46 },
-    { 56, 61, 150 }, { 70, 148, 73 }, { 175, 54, 60 }, { 231, 199, 31 },
-    { 187, 86, 149 }, { 8, 133, 161 }, { 243, 243, 242 }, { 200, 200, 200 },
-    { 160, 160, 160 }, { 122, 122, 121 }, { 85, 85, 85 }, { 52, 52, 52 },
-};
-
-static void hue_rgb(float h, float rgb[3])
-{
-    float k[3] = { 5, 3, 1 };
-
-    for (int i = 0; i < 3; i++) {
-        float t = fmodf(k[i] + h * 6, 6);
-
-        rgb[i] = 1 - MAX(0, MIN(MIN(t, 4 - t), 1));
-    }
-}
-
-/* Linear sRGB of the built-in scene at (u, v), both in 0..1 */
-static void scene_builtin(float u, float v, float rgb[3])
-{
-    float g = 0.18f;
-
-    rgb[0] = rgb[1] = rgb[2] = g;
-    if (v >= 0.06f && v < 0.62f && u >= 0.06f && u < 0.94f) {
-        /* colour checker, 6 x 4 */
-        float cu = (u - 0.06f) / 0.88f * 6, cv = (v - 0.06f) / 0.56f * 4;
-        int ci = cu, cj = cv;
-        float fu = cu - ci, fv = cv - cj;
-
-        if (fu > 0.08f && fu < 0.92f && fv > 0.08f && fv < 0.92f) {
-            for (int i = 0; i < 3; i++) {
-                rgb[i] = srgb_to_linear(checker[cj * 6 + ci][i] / 255.0f);
-            }
-        } else {
-            rgb[0] = rgb[1] = rgb[2] = 0.03f;
-        }
-    } else if (v >= 0.72f && v < 0.80f) {
-        /* grey wedge, 12 steps from black to white */
-        int step = MIN(u * 12, 11);
-
-        rgb[0] = rgb[1] = rgb[2] = srgb_to_linear(step / 11.0f);
-    } else if (v >= 0.82f && v < 0.90f) {
-        hue_rgb(u, rgb);
-        for (int i = 0; i < 3; i++) {
-            rgb[i] = srgb_to_linear(rgb[i]) * 0.8f;
-        }
-    } else if (v >= 0.92f && v < 0.97f) {
-        /* fine detail: vertical lines getting closer */
-        float period = 0.002f + 0.03f * (1 - u);
-
-        rgb[0] = rgb[1] = rgb[2] = fmodf(u, period) < period / 2 ? 0.8f :
-                                                                    0.02f;
-    }
-}
-
-typedef struct PPMImage {
-    unsigned w, h;
-    float *rgb;
-} PPMImage;
-
-static bool ppm_load(const char *path, PPMImage *img, Error **errp)
-{
-    g_autofree char *data = NULL;
-    gsize len;
-    unsigned w, h, maxval;
-    const char *p;
-    float lut[65536];
-
-    if (!g_file_get_contents(path, &data, &len, NULL)) {
-        error_setg(errp, "imx219: cannot read image '%s'", path);
-        return false;
-    }
-    /* "P6 w h maxval" then binary, comments allowed in the header */
-    {
-        unsigned vals[3];
-        int nv = 0;
-
-        p = data;
-        if (len < 2 || p[0] != 'P' || p[1] != '6') {
-            error_setg(errp, "imx219: '%s' is not a binary PPM (P6)", path);
-            return false;
-        }
-        p += 2;
-        while (nv < 3 && p < data + len) {
-            if (*p == '#') {
-                while (p < data + len && *p != '\n') {
-                    p++;
-                }
-            } else if (g_ascii_isdigit(*p)) {
-                if (qemu_strtoui(p, &p, 10, &vals[nv++]) < 0) {
-                    break;
-                }
-                continue;
-            }
-            p++;
-        }
-        if (nv < 3) {
-            error_setg(errp, "imx219: bad PPM header in '%s'", path);
-            return false;
-        }
-        w = vals[0];
-        h = vals[1];
-        maxval = vals[2];
-        /* a single whitespace character ends the header */
-        if (p < data + len) {
-            p++;
-        }
-    }
-    if (!w || !h || !maxval || maxval > 65535 ||
-        (size_t)(data + len - p) < (size_t)w * h * 3 * (maxval > 255 ? 2 : 1)) {
-        error_setg(errp, "imx219: truncated or invalid PPM '%s'", path);
-        return false;
-    }
-    for (unsigned i = 0; i <= maxval; i++) {
-        lut[i] = srgb_to_linear((float)i / maxval);
-    }
-    img->w = w;
-    img->h = h;
-    img->rgb = g_new(float, (size_t)w * h * 3);
-    for (size_t i = 0; i < (size_t)w * h * 3; i++) {
-        unsigned v = maxval > 255 ? ((uint8_t)p[2 * i] << 8 |
-                                     (uint8_t)p[2 * i + 1]) : (uint8_t)p[i];
-
-        img->rgb[i] = lut[MIN(v, maxval)];
-    }
-    return true;
-}
-
-static void scene_image(const PPMImage *img, float u, float v, float rgb[3])
-{
-    /* the image fills the array, keeping its aspect ratio (centre crop) */
-    float ia = (float)img->w / img->h, aa = (float)IMX219_ARRAY_W /
-                                            IMX219_ARRAY_H;
-    float x, y;
-
-    if (ia > aa) {
-        x = 0.5f + (u - 0.5f) * aa / ia;
-        y = v;
-    } else {
-        x = u;
-        y = 0.5f + (v - 0.5f) * ia / aa;
-    }
-    x = MIN(MAX(x, 0.0f), 0.99999f);
-    y = MIN(MAX(y, 0.0f), 0.99999f);
-    memcpy(rgb, &img->rgb[((size_t)(y * img->h) * img->w +
-                           (size_t)(x * img->w)) * 3], 3 * sizeof(float));
-}
-
-/* Upright scene coordinates of physical pixel (px, py) */
-static void imx219_upright(IMX219State *s, unsigned px, unsigned py,
-                           float *u, float *v)
-{
-    if (s->rotation == 180) {
-        px = IMX219_ARRAY_W - 1 - px;
-        py = IMX219_ARRAY_H - 1 - py;
-    }
-    *u = (px + 0.5f) / IMX219_ARRAY_W;
-    *v = (py + 0.5f) / IMX219_ARRAY_H;
-}
-
-static unsigned cfa_colour(unsigned px, unsigned py)
-{
-    /* RGGB */
-    return (px & 1) + (py & 1);
-}
 
 /*
  * Lens shading of the module, at (u, v) in the upright image: log of the
@@ -337,89 +159,6 @@ static float imx219_shading(float u, float v, unsigned c)
     return expf(-lum - col);
 }
 
-static uint16_t imx219_raw(IMX219State *s, const float rgb[3], unsigned c,
-                           float u, float v)
-{
-    float r = s->to_raw[c][0] * rgb[0] + s->to_raw[c][1] * rgb[1] +
-              s->to_raw[c][2] * rgb[2];
-
-    if (s->shading) {
-        r *= imx219_shading(u, v, c);
-    }
-    return MIN(MAX(r, 0.0f), 1.99f) * 16384;
-}
-
-static void imx219_build_array(IMX219State *s, const PPMImage *img)
-{
-    /* CCM of the Raspberry Pi imx219 tuning at 4650 K and its grey */
-    static const double ccm[3][3] = {
-        { 2.18174, -0.70887, -0.47287 },
-        { -0.70196, 2.76426, -1.06231 },
-        { -0.25157, -0.71978, 1.97135 },
-    };
-    static const double wb[3] = { 0.6756, 1.0, 0.6433 };   /* R/G, B/G */
-    double det, inv[3][3];
-
-    det = ccm[0][0] * (ccm[1][1] * ccm[2][2] - ccm[1][2] * ccm[2][1]) -
-          ccm[0][1] * (ccm[1][0] * ccm[2][2] - ccm[1][2] * ccm[2][0]) +
-          ccm[0][2] * (ccm[1][0] * ccm[2][1] - ccm[1][1] * ccm[2][0]);
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) {
-            int i1 = (j + 1) % 3, i2 = (j + 2) % 3;
-            int j1 = (i + 1) % 3, j2 = (i + 2) % 3;
-
-            inv[i][j] = (ccm[i1][j1] * ccm[i2][j2] -
-                         ccm[i1][j2] * ccm[i2][j1]) / det;
-        }
-    }
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) {
-            s->to_raw[i][j] = wb[i] * inv[i][j];
-        }
-    }
-
-    s->array = g_new(uint16_t, IMX219_ARRAY_W * IMX219_ARRAY_H);
-    for (unsigned py = 0; py < IMX219_ARRAY_H; py++) {
-        for (unsigned px = 0; px < IMX219_ARRAY_W; px++) {
-            float u, v, rgb[3];
-
-            imx219_upright(s, px, py, &u, &v);
-            if (img) {
-                scene_image(img, u, v, rgb);
-            } else {
-                scene_builtin(u, v, rgb);
-            }
-            s->array[py * IMX219_ARRAY_W + px] =
-                imx219_raw(s, rgb, cfa_colour(px, py), u, v);
-        }
-    }
-}
-
-/* Dynamic part of the built-in scene: the ball and the frame counter */
-static bool imx219_overlay(IMX219State *s, float u, float v, float rgb[3])
-{
-    float bu = 0.5f + 0.4f * sinf(2 * (float)M_PI * (s->sequence % 120) /
-                                  120.0f);
-    float du = (u - bu) * IMX219_ARRAY_W / IMX219_ARRAY_H, dv = v - 0.665f;
-
-    if (du * du + dv * dv < 0.035f * 0.035f) {
-        rgb[0] = 0.9f;
-        rgb[1] = 0.45f;
-        rgb[2] = 0.05f;
-        return true;
-    }
-    if (v >= 0.975f && v < 0.995f && u >= 0.02f && u < 0.34f) {
-        int bit = (u - 0.02f) / 0.02f;      /* 16 bits, LSB on the right */
-        bool on = (s->sequence >> (15 - bit)) & 1;
-        float f = fmodf((u - 0.02f) / 0.02f, 1);
-
-        rgb[0] = rgb[1] = rgb[2] = (f > 0.1f && f < 0.9f) ?
-                                   (on ? 0.9f : 0.01f) : 0.18f;
-        return true;
-    }
-    return false;
-}
-
 /* ---------------------------------------------------------------------- */
 /* Frames */
 
@@ -436,35 +175,21 @@ static int64_t imx219_frame_ns(IMX219State *s)
     return (int64_t)((double)fll * llp / imx219_pixel_rate(s) * 1e9);
 }
 
-static uint32_t hash32(uint32_t x)
-{
-    x ^= x >> 16;
-    x *= 0x7feb352d;
-    x ^= x >> 15;
-    x *= 0x846ca68b;
-    x ^= x >> 16;
-    return x;
-}
-
 static uint16_t imx219_test_pattern(IMX219State *s, unsigned tp, unsigned x,
                                     unsigned y, unsigned w, unsigned h,
                                     unsigned c, unsigned site)
 {
-    static const uint8_t bars[8][3] = {
-        { 1, 1, 1 }, { 1, 1, 0 }, { 0, 1, 1 }, { 0, 1, 0 },
-        { 1, 0, 1 }, { 1, 0, 0 }, { 0, 0, 1 }, { 0, 0, 0 },
-    };
-
     switch (tp) {
     case 1:
         /* R, Gr, B, Gb */
         return imx219_r16(s, R_TESTP_RED + 2 * site) & 0x3ff;
     case 2:
-        return bars[x * 8 / w][c] ? 1023 : 0;
+        return camera_colour_bar(x, w, c) ? 1023 : 0;
     case 3:
-        return bars[x * 8 / w][c] ? 1023 * (h - 1 - y) / MAX(h - 1, 1) : 0;
+        return camera_colour_bar(x, w, c) ?
+               1023 * (h - 1 - y) / MAX(h - 1, 1) : 0;
     default:
-        return hash32(y * w + x) & 0x3ff;
+        return camera_hash32(y * w + x) & 0x3ff;
     }
 }
 
@@ -517,7 +242,7 @@ static void imx219_frame(void *opaque)
         for (unsigned x = 0; x < w; x++) {
             unsigned wx = (x >> 1) * 2 * binh + (x & 1);
             unsigned px = hflip ? xe - MIN(wx, xe - xs) : xs + MIN(wx, xe - xs);
-            unsigned c = cfa_colour(px, py);
+            unsigned c = camera_cfa_colour(px, py);
             uint32_t v, sig;
 
             if (tp) {
@@ -528,21 +253,11 @@ static void imx219_frame(void *opaque)
                 out[x] = bits == 8 ? v >> 2 : v;
                 continue;
             }
-            sig = s->array[py * IMX219_ARRAY_W + px];
-            if (s->moving && !s->image) {
-                float u, vv, rgb[3];
-
-                imx219_upright(s, px, py, &u, &vv);
-                if ((vv > 0.62f && vv < 0.71f) || vv >= 0.97f) {
-                    if (imx219_overlay(s, u, vv, rgb)) {
-                        sig = imx219_raw(s, rgb, c, u, vv);
-                    }
-                }
-            }
+            sig = camera_scene_pixel(&s->scene, px, py, s->sequence);
             v = ((uint64_t)sig * scale) >> 16;
             if (s->noise) {
                 /* deterministic noise of about one code */
-                uint32_t r = hash32(px * 2654435761u ^ py * 40503u ^
+                uint32_t r = camera_hash32(px * 2654435761u ^ py * 40503u ^
                                     s->sequence * 2246822519u);
                 v += ((r & 0xff) + (r >> 8 & 0xff) + (r >> 16 & 0xff)) / 192;
             } else {
@@ -678,17 +393,22 @@ static void imx219_reset(DeviceState *dev)
 static void imx219_realize(DeviceState *dev, Error **errp)
 {
     IMX219State *s = IMX219(dev);
-    PPMImage img = { 0 };
+    /* CCM of the Raspberry Pi imx219 tuning at 4650 K and its grey */
+    static const double ccm[3][3] = {
+        { 2.18174, -0.70887, -0.47287 },
+        { -0.70196, 2.76426, -1.06231 },
+        { -0.25157, -0.71978, 1.97135 },
+    };
+    static const double wb[2] = { 0.6756, 0.6433 };     /* R/G, B/G */
 
-    if (s->rotation != 0 && s->rotation != 180) {
-        error_setg(errp, "imx219: rotation must be 0 or 180");
+    s->scene.width = IMX219_ARRAY_W;
+    s->scene.height = IMX219_ARRAY_H;
+    s->scene.rotation = s->rotation;
+    s->scene.moving = s->moving;
+    s->scene.shading = s->shading ? imx219_shading : NULL;
+    if (!camera_scene_build(&s->scene, s->image, ccm, wb, errp)) {
         return;
     }
-    if (s->image && !ppm_load(s->image, &img, errp)) {
-        return;
-    }
-    imx219_build_array(s, s->image ? &img : NULL);
-    g_free(img.rgb);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, imx219_frame, s);
 }
 
@@ -697,7 +417,7 @@ static void imx219_unrealize(DeviceState *dev)
     IMX219State *s = IMX219(dev);
 
     timer_free(s->timer);
-    g_free(s->array);
+    camera_scene_free(&s->scene);
     g_free(s->frame);
 }
 
