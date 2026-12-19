@@ -480,15 +480,16 @@ static void rp1_fw_bh(void *opaque)
         trace_rp1_mbox(hdr, op);
 
         switch (op) {
-        case RP1_FW_GET_FIRMWARE_VERSION:
-            /* A 160-bit build hash: "QEMU" and the chip id */
-            resp[0] = 0x51454d55;
-            resp[1] = RP1_C0_CHIP_ID;
-            resp[2] = 0;
-            resp[3] = 0;
-            resp[4] = 0x00000002;
+        case RP1_FW_GET_FIRMWARE_VERSION: {
+            /* The build hash of the RP1 firmware a 2026 Pi 5 has */
+            static const uint32_t hash[5] = {
+                0xa2e0ebda, 0x04df1820, 0xf792a7ac, 0xd4479f6f, 0x5a2130d4,
+            };
+
+            memcpy(resp, hash, sizeof(hash));
             resp_len = 20;
             break;
+        }
         case RP1_FW_GET_FEATURE:
             if (len < 4) {
                 resp_len = (uint32_t)-RP1_FW_EINVAL;
