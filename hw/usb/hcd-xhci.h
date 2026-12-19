@@ -166,9 +166,10 @@ typedef struct XHCIInterrupter {
 
     bool msix_used, er_pcs;
 
-    dma_addr_t er_start;
+    dma_addr_t er_start;    /* the enqueue segment, entry er_seg of ERST */
     uint32_t er_size;
     unsigned int er_ep_idx;
+    uint32_t er_seg;
 
     /* kept for live migration compat only */
     bool er_full_unused;
@@ -196,6 +197,8 @@ typedef struct XHCIState {
     uint32_t numintrs;
     uint32_t numslots;
     uint32_t hci_version;   /* HCIVERSION, BCD */
+    /* IST, ERST Max, scratchpad buffers (the xHC never uses those) */
+    uint32_t hcsparams2;
     uint32_t hcsparams3;    /* U1/U2 device exit latencies */
     uint32_t context_size;  /* 32 or 64 bytes (HCCPARAMS1.CSZ) */
     uint32_t flags;

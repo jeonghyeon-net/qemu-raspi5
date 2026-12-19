@@ -638,6 +638,60 @@ static inline int xhci_running(XHCIState *xhci)
     return !(xhci->usbsts & USBSTS_HCH);
 }
 
+/*
+ * Read entry @seg of interrupter @v's event ring segment table.  The table
+ * is not cached: an event ring of more than one segment reads the entry it
+ * moves to, as a real xHC does.
+ */
+static bool xhci_er_read_seg(XHCIState *xhci, int v, uint32_t seg,
+                             dma_addr_t *start, uint32_t *size)
+{
+    XHCIInterrupter *intr = &xhci->intr[v];
+    dma_addr_t erstba = xhci_addr64(intr->erstba_low, intr->erstba_high);
+    XHCIEvRingSeg entry;
+
+    if (dma_memory_read(xhci->as, erstba + seg * sizeof(entry), &entry,
+                        sizeof(entry), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: DMA memory access failed!\n",
+                      __func__);
+        return false;
+    }
+    le32_to_cpus(&entry.addr_low);
+    le32_to_cpus(&entry.addr_high);
+    le32_to_cpus(&entry.size);
+    if (entry.size < 16 || entry.size > 4096) {
+        DPRINTF("xhci: invalid value for segment size: %d\n", entry.size);
+        return false;
+    }
+    *start = xhci_addr64(entry.addr_low, entry.addr_high);
+    *size = entry.size;
+    return true;
+}
+
+/*
+ * Address of the event ring TRB @ahead entries after the enqueue pointer
+ * of interrupter @v, following the segment table.
+ */
+static bool xhci_er_peek(XHCIState *xhci, int v, unsigned int ahead,
+                         dma_addr_t *addr)
+{
+    XHCIInterrupter *intr = &xhci->intr[v];
+    dma_addr_t start = intr->er_start;
+    uint32_t size = intr->er_size;
+    uint32_t seg = intr->er_seg;
+    unsigned int idx = intr->er_ep_idx + ahead;
+
+    while (idx >= size) {
+        idx -= size;
+        seg = (seg + 1) % intr->erstsz;
+        if (!xhci_er_read_seg(xhci, v, seg, &start, &size)) {
+            return false;
+        }
+    }
+    *addr = start + TRB_SIZE * idx;
+    return true;
+}
+
 static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v)
 {
     XHCIInterrupter *intr = &xhci->intr[v];
@@ -669,7 +723,15 @@ static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v)
     intr->er_ep_idx++;
     if (intr->er_ep_idx >= intr->er_size) {
         intr->er_ep_idx = 0;
-        intr->er_pcs = !intr->er_pcs;
+        if (++intr->er_seg >= intr->erstsz) {
+            intr->er_seg = 0;
+            intr->er_pcs = !intr->er_pcs;
+        }
+        if (intr->erstsz > 1 &&
+            !xhci_er_read_seg(xhci, v, intr->er_seg, &intr->er_start,
+                              &intr->er_size)) {
+            xhci_die(xhci);
+        }
     }
 }
 
@@ -691,6 +753,28 @@ static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v)
     intr = &xhci->intr[v];
 
     erdp = xhci_addr64(intr->erdp_low, intr->erdp_high);
+    if (intr->erstsz > 1) {
+        dma_addr_t next, after_next;
+
+        /* the dequeue pointer can be in any segment */
+        erdp &= ~(dma_addr_t)(TRB_SIZE - 1);
+        if (!xhci_er_peek(xhci, v, 1, &next) ||
+            !xhci_er_peek(xhci, v, 2, &after_next)) {
+            xhci_die(xhci);
+            return;
+        }
+        if (after_next == erdp) {
+            DPRINTF("xhci: ER %d full, send ring full error\n", v);
+            XHCIEvent full = {ER_HOST_CONTROLLER, CC_EVENT_RING_FULL_ERROR};
+            xhci_write_event(xhci, &full, v);
+        } else if (next == erdp) {
+            DPRINTF("xhci: ER %d full, drop event\n", v);
+        } else {
+            xhci_write_event(xhci, event, v);
+        }
+        xhci_intr_raise(xhci, v);
+        return;
+    }
     if (erdp < intr->er_start ||
         erdp >= (intr->er_start + TRB_SIZE*intr->er_size)) {
         DPRINTF("xhci: ERDP out of bounds: "DMA_ADDR_FMT"\n", erdp);
@@ -834,24 +918,42 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
     return -1;
 }
 
+/* Event ring segment table entries the guest may use (HCSPARAMS2.ERST Max) */
+static uint32_t xhci_erst_max(XHCIState *xhci)
+{
+    return 1u << ((xhci->hcsparams2 >> 4) & 0xf);
+}
+
 static void xhci_er_reset(XHCIState *xhci, int v)
 {
     XHCIInterrupter *intr = &xhci->intr[v];
     XHCIEvRingSeg seg;
     dma_addr_t erstba = xhci_addr64(intr->erstba_low, intr->erstba_high);
 
+    intr->er_seg = 0;
     if (intr->erstsz == 0 || erstba == 0) {
         /* disabled */
         intr->er_start = 0;
         intr->er_size = 0;
         return;
     }
-    /* cache the (sole) event ring segment location */
-    if (intr->erstsz != 1) {
+    if (intr->erstsz > xhci_erst_max(xhci)) {
         DPRINTF("xhci: invalid value for ERSTSZ: %d\n", intr->erstsz);
         xhci_die(xhci);
         return;
     }
+    if (intr->erstsz > 1) {
+        if (!xhci_er_read_seg(xhci, v, 0, &intr->er_start, &intr->er_size)) {
+            xhci_die(xhci);
+            return;
+        }
+        intr->er_ep_idx = 0;
+        intr->er_pcs = 1;
+        DPRINTF("xhci: event ring[%d]:" DMA_ADDR_FMT " [%d] of %d segments\n",
+                v, intr->er_start, intr->er_size, intr->erstsz);
+        return;
+    }
+    /* cache the (sole) event ring segment location */
     if (dma_memory_read(xhci->as, erstba, &seg, sizeof(seg),
                     MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: DMA memory access failed!\n",
@@ -2778,6 +2880,7 @@ static void xhci_reset(DeviceState *dev)
         xhci->intr[i].erdp_high = 0;
 
         xhci->intr[i].er_ep_idx = 0;
+        xhci->intr[i].er_seg = 0;
         xhci->intr[i].er_pcs = 1;
         xhci->intr[i].ev_buffer_put = 0;
         xhci->intr[i].ev_buffer_get = 0;
@@ -2801,7 +2904,7 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
             | (xhci->numintrs<<8) | xhci->numslots;
         break;
     case 0x08: /* HCSPARAMS 2 */
-        ret = 0x0000000f;
+        ret = xhci->hcsparams2;
         break;
     case 0x0c: /* HCSPARAMS 3 */
         ret = xhci->hcsparams3;
@@ -3190,7 +3293,15 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
             intr->erdp_low &= ~ERDP_EHB;
         }
         intr->erdp_low = (val & ~ERDP_EHB) | (intr->erdp_low & ERDP_EHB);
-        if (val & ERDP_EHB) {
+        if ((val & ERDP_EHB) && intr->erstsz > 1) {
+            dma_addr_t erdp = xhci_addr64(intr->erdp_low, intr->erdp_high);
+
+            /* events left behind the new dequeue pointer */
+            if ((erdp & ~(dma_addr_t)(TRB_SIZE - 1)) !=
+                intr->er_start + TRB_SIZE * intr->er_ep_idx) {
+                xhci_intr_raise(xhci, v);
+            }
+        } else if (val & ERDP_EHB) {
             dma_addr_t erdp = xhci_addr64(intr->erdp_low, intr->erdp_high);
             unsigned int dp_idx = (erdp - intr->er_start) / TRB_SIZE;
             if (erdp >= intr->er_start &&
@@ -3668,6 +3779,24 @@ static bool xhci_er_full(void *opaque, int version_id)
     return false;
 }
 
+static bool xhci_intr_er_seg_needed(void *opaque)
+{
+    XHCIInterrupter *intr = opaque;
+
+    return intr->er_seg != 0;
+}
+
+static const VMStateDescription vmstate_xhci_intr_er_seg = {
+    .name = "xhci-intr/er-seg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xhci_intr_er_seg_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(er_seg, XHCIInterrupter),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_xhci_intr = {
     .name = "xhci-intr",
     .version_id = 1,
@@ -3697,6 +3826,10 @@ static const VMStateDescription vmstate_xhci_intr = {
                                   vmstate_xhci_event, XHCIEvent),
 
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_xhci_intr_er_seg,
+        NULL
     }
 };
 
@@ -3739,6 +3872,7 @@ static const Property xhci_properties[] = {
     DEFINE_PROP_UINT32("p2",    XHCIState, numports_2, 4),
     DEFINE_PROP_UINT32("p3",    XHCIState, numports_3, 4),
     DEFINE_PROP_UINT32("hci-version", XHCIState, hci_version, 0x100),
+    DEFINE_PROP_UINT32("hcsparams2", XHCIState, hcsparams2, 0x0000000f),
     DEFINE_PROP_UINT32("hcsparams3", XHCIState, hcsparams3, 0),
     DEFINE_PROP_UINT32("context-size", XHCIState, context_size, 32),
     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,

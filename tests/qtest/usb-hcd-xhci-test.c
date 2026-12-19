@@ -58,6 +58,7 @@
 #define CR_EVALUATE_CONTEXT     13
 #define CR_STOP_ENDPOINT        15
 #define CR_SET_TR_DEQUEUE       16
+#define CR_NOOP                 23
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
 #define CC_SUCCESS              1
@@ -69,6 +70,7 @@
 #define EP_TYPE_INTR_IN         7
 
 #define XHCI_RING_TRBS          64
+#define XHCI_MAX_ER_SEGS        4
 #define XHCI_MICROFRAME_NS      125000
 /* in the PCI hole of the pc machine, nothing is mapped there */
 #define XHCI_UNASSIGNED_ADDR    0xf0000000
@@ -79,8 +81,11 @@ typedef struct XHCITest {
     QPCIBus *bus;
     struct qhc hc;
     uint32_t oper, runtime, doorbell;
-    uint64_t dcbaa, cmd_ring, event_ring, input_ctx, output_ctx;
-    unsigned int cmd_idx, event_idx;
+    uint64_t dcbaa, cmd_ring, input_ctx, output_ctx;
+    uint64_t event_ring[XHCI_MAX_ER_SEGS];
+    unsigned int er_segs, er_seg_trbs;
+    unsigned int cmd_idx, event_seg, event_idx;
+    bool event_ccs;
     unsigned int ctx_size;
     unsigned int port, slot;
 } XHCITest;
@@ -217,10 +222,10 @@ static void xhci_write_trb(XHCITest *x, uint64_t addr, uint64_t parameter,
 /* Fetch the next event if there is one. Does not advance the clock. */
 static bool xhci_next_event(XHCITest *x, uint32_t *status, uint32_t *control)
 {
-    uint64_t addr = x->event_ring + 16 * x->event_idx;
+    uint64_t addr = x->event_ring[x->event_seg] + 16 * x->event_idx;
     uint32_t c = qtest_readl(x->qts, addr + 12);
 
-    if (!(c & TRB_C)) {
+    if (!(c & TRB_C) != !x->event_ccs) {
         return false;
     }
     if (status) {
@@ -229,9 +234,15 @@ static bool xhci_next_event(XHCITest *x, uint32_t *status, uint32_t *control)
     if (control) {
         *control = c;
     }
-    x->event_idx++;
-    g_assert_cmpuint(x->event_idx, <, XHCI_RING_TRBS);
-    xhci_writeq(x, x->runtime + XHCI_ERDP, (addr + 16) | ERDP_EHB);
+    if (++x->event_idx == x->er_seg_trbs) {
+        x->event_idx = 0;
+        if (++x->event_seg == x->er_segs) {
+            x->event_seg = 0;
+            x->event_ccs = !x->event_ccs;
+        }
+    }
+    addr = x->event_ring[x->event_seg] + 16 * x->event_idx;
+    xhci_writeq(x, x->runtime + XHCI_ERDP, addr | ERDP_EHB);
     return true;
 }
 
@@ -272,27 +283,32 @@ static uint64_t xhci_ctx(XHCITest *x, uint64_t ctx, unsigned int idx)
 }
 
 /*
- * Start qemu-xhci with @ctx_size byte contexts and one USB device, run the
- * controller, enable a slot for the device and fill in the input context
- * for Address Device.
+ * Start qemu-xhci with the properties @xhci_opts and one USB device, give
+ * it an event ring of @er_segs segments, run the controller, enable a slot
+ * for the device and fill in the input context for Address Device.
  */
-static void xhci_test_init_ctx(XHCITest *x, unsigned int ctx_size,
-                               const char *usb_device)
+static void xhci_test_init_opts(XHCITest *x, const char *xhci_opts,
+                                unsigned int er_segs, const char *usb_device)
 {
     uint64_t erst, ep0_ring;
-    unsigned int maxports;
+    unsigned int maxports, i;
 
     memset(x, 0, sizeof(*x));
     /* pit=off: a long clock step would run the i8254 timer all the way */
     x->qts = qtest_initf("-machine pc,pit=off -nodefaults "
-                         "-device qemu-xhci,id=xhci,addr=04.0,context-size=%u "
-                         "%s", ctx_size, usb_device);
+                         "-device qemu-xhci,id=xhci,addr=04.0%s %s",
+                         xhci_opts, usb_device);
     pc_alloc_init(&x->alloc, x->qts, ALLOC_NO_FLAGS);
     x->bus = qpci_new_pc(x->qts, NULL);
     qusb_pci_init_one(x->bus, &x->hc, QPCI_DEVFN(4, 0), 0);
 
     x->ctx_size = xhci_readl(x, XHCI_HCCPARAMS1) & HCCPARAMS1_CSZ ? 64 : 32;
-    g_assert_cmpuint(x->ctx_size, ==, ctx_size);
+    g_assert_cmpuint(er_segs, >=, 1);
+    g_assert_cmpuint(er_segs, <=, XHCI_MAX_ER_SEGS);
+    x->er_segs = er_segs;
+    /* small segments, so that a test can go round them all */
+    x->er_seg_trbs = er_segs == 1 ? XHCI_RING_TRBS : 16;
+    x->event_ccs = true;
     x->oper = qpci_io_readb(x->hc.dev, x->hc.bar, XHCI_CAPLENGTH);
     x->runtime = xhci_readl(x, XHCI_RTSOFF) & ~0x1f;
     x->doorbell = xhci_readl(x, XHCI_DBOFF) & ~0x3;
@@ -304,16 +320,18 @@ static void xhci_test_init_ctx(XHCITest *x, unsigned int ctx_size,
     x->dcbaa = xhci_alloc_page(x);
     erst = xhci_alloc_page(x);
     x->cmd_ring = xhci_alloc_page(x);
-    x->event_ring = xhci_alloc_page(x);
+    for (i = 0; i < er_segs; i++) {
+        x->event_ring[i] = xhci_alloc_page(x);
+        qtest_writeq(x->qts, erst + 16 * i, x->event_ring[i]);
+        qtest_writel(x->qts, erst + 16 * i + 8, x->er_seg_trbs);
+    }
     x->input_ctx = xhci_alloc_page(x);
 
     xhci_writel(x, x->oper + XHCI_CONFIG, 1);
     xhci_writeq(x, x->oper + XHCI_DCBAAP, x->dcbaa);
-    qtest_writeq(x->qts, erst, x->event_ring);
-    qtest_writel(x->qts, erst + 8, XHCI_RING_TRBS);
-    xhci_writel(x, x->runtime + XHCI_ERSTSZ, 1);
+    xhci_writel(x, x->runtime + XHCI_ERSTSZ, er_segs);
     xhci_writeq(x, x->runtime + XHCI_ERSTBA, erst);
-    xhci_writeq(x, x->runtime + XHCI_ERDP, x->event_ring | ERDP_EHB);
+    xhci_writeq(x, x->runtime + XHCI_ERDP, x->event_ring[0] | ERDP_EHB);
     xhci_writeq(x, x->oper + XHCI_CRCR, x->cmd_ring | CRCR_RCS);
     xhci_writel(x, x->oper + XHCI_USBCMD, USBCMD_RS);
     g_assert_false(xhci_readl(x, x->oper + XHCI_USBSTS) & USBSTS_HCH);
@@ -348,7 +366,7 @@ static void xhci_test_init_ctx(XHCITest *x, unsigned int ctx_size,
 
 static void xhci_test_init(XHCITest *x, const char *usb_device)
 {
-    xhci_test_init_ctx(x, 32, usb_device);
+    xhci_test_init_opts(x, "", 1, usb_device);
 }
 
 /* xhci_test_init(), then bring the device to the Addressed state. */
@@ -570,7 +588,8 @@ static void test_xhci_context_size_64(void)
         return;
     }
 
-    xhci_test_init_ctx(&x, 64, "-device usb-kbd");
+    xhci_test_init_opts(&x, ",context-size=64", 1, "-device usb-kbd");
+    g_assert_cmpuint(x.ctx_size, ==, 64);
     /* where 32-byte contexts would have the slot context */
     qtest_writel(x.qts, x.input_ctx + 0x20, junk);
     xhci_command(&x, x.input_ctx,
@@ -644,6 +663,38 @@ static void test_xhci_context_size_64(void)
     xhci_test_end(&x);
 }
 
+/*
+ * HCSPARAMS2.ERST Max lets the guest split the event ring into segments.
+ * Events go through all of them in table order, and the cycle bit flips
+ * after the last one.
+ */
+static void test_xhci_event_ring_segments(void)
+{
+    uint32_t status, control;
+    unsigned int i;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_init_opts(&x, ",hcsparams2=0x2f", 3, "-device usb-kbd");
+    g_assert_cmphex(xhci_readl(&x, 0x08), ==, 0x2f);
+    /* more events than the three segments hold */
+    for (i = 0; i < 3 * x.er_seg_trbs + 5; i++) {
+        g_assert_cmpuint(x.cmd_idx, <, XHCI_RING_TRBS);
+        xhci_write_trb(&x, x.cmd_ring + 16 * x.cmd_idx++, 0, 0,
+                       TRB_TYPE(CR_NOOP) | TRB_C);
+        xhci_writel(&x, x.doorbell, 0);
+        g_assert_true(xhci_next_event(&x, &status, &control));
+        g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_COMMAND_COMPLETE);
+        g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+    }
+    g_assert_false(x.event_ccs);
+    g_assert_cmphex(xhci_readl(&x, x.oper + XHCI_USBSTS) & USBSTS_HCE, ==, 0);
+    xhci_test_end(&x);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -667,6 +718,8 @@ int main(int argc, char **argv)
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
     qtest_add_func("/xhci/pci/context-size-64", test_xhci_context_size_64);
+    qtest_add_func("/xhci/pci/event-ring-segments",
+                   test_xhci_event_ring_segments);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
