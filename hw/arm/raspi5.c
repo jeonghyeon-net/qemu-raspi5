@@ -29,6 +29,7 @@
 #include "hw/media/rp1_cfe.h"
 #include "hw/media/sony_ccs.h"
 #include "hw/misc/rp2040_gpio_bridge.h"
+#include "hw/misc/rpi_poe_hat.h"
 #include "chardev/char.h"
 #include "hw/sd/sd.h"
 #include "hw/char/bcm43xx_bt.h"
@@ -176,9 +177,17 @@ static void raspi5_attach_hat(Raspi5bMachineState *s)
                               RP1_GPIO_OUT_NAME, -1);
         return;
     }
-    error_report("raspi5b: unknown hat '%s' (supported: none, pisound)",
-                 s->hat);
-    exit(1);
+    if (!strcmp(s->hat, "poe-plus")) {
+        /* its MCU on the ID pins' bus, which the firmware talks to */
+        I2CSlave *hat = i2c_slave_new(TYPE_RPI_POE_HAT, 0x51);
+
+        object_property_add_child(OBJECT(s), "poe-hat", OBJECT(hat));
+        i2c_slave_realize_and_unref(hat, rp1->i2c[0].bus, &error_fatal);
+        s->soc.property.poe_hat = RPI_POE_HAT(hat);
+        s->thermal.poe_hat = RPI_POE_HAT(hat);
+        return;
+    }
+    g_assert_not_reached();
 }
 
 /*
@@ -715,8 +724,9 @@ static void raspi5_set_hat(Object *obj, const char *v, Error **errp)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
 
-    if (strcmp(v, "none") && strcmp(v, "pisound")) {
-        error_setg(errp, "unknown HAT '%s' (supported: none, pisound)", v);
+    if (strcmp(v, "none") && strcmp(v, "pisound") && strcmp(v, "poe-plus")) {
+        error_setg(errp, "unknown HAT '%s' (supported: none, pisound, "
+                   "poe-plus)", v);
         return;
     }
     g_free(s->hat);
@@ -1051,8 +1061,10 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
         "previous run's /machine/soc/powermgt next-reset-status");
     object_class_property_add_str(oc, "hat", raspi5_get_hat, raspi5_set_hat);
     object_class_property_set_description(oc, "hat",
-        "HAT on the GPIO header: none (default) or pisound (SPI0 CE0 + "
-        "I2S1; use with dtoverlay=pisound)");
+        "HAT on the GPIO header: none (default), pisound (SPI0 CE0 + "
+        "I2S1; use with dtoverlay=pisound) or poe-plus (PoE+ HAT: fan and "
+        "power supply through the firmware or I2C0 0x51; use with "
+        "dtoverlay=rpi-poe-plus)");
     object_class_property_add_str(oc, "midi", raspi5_get_midi,
                                   raspi5_set_midi);
     object_class_property_set_description(oc, "midi",

@@ -40,6 +40,7 @@
 #include "qemu/timer.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/arm/raspi5_thermal.h"
+#include "hw/misc/rpi_poe_hat.h"
 #include "migration/vmstate.h"
 #include "target/arm/cpu.h"
 #include "trace.h"
@@ -73,9 +74,18 @@ static double raspi5_thermal_g_air(double rpm)
     return G_HEATSINK_AIR + G_FAN * pow(MAX(rpm, 0) / G_FAN_RPM, G_FAN_EXP);
 }
 
+/*
+ * A PoE+ HAT's fan blows down onto the board: taken as the Active
+ * Cooler's airflow at the same speed (the faster of the two counts)
+ */
 static double raspi5_thermal_rpm(Raspi5ThermalState *s)
 {
-    return s->rp1 ? s->rp1->fan_rpm : 0;
+    uint32_t rpm = s->rp1 ? s->rp1->fan_rpm : 0;
+
+    if (s->poe_hat) {
+        rpm = MAX(rpm, rpi_poe_hat_fan_rpm(s->poe_hat));
+    }
+    return rpm;
 }
 
 /*
