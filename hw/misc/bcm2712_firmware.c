@@ -191,10 +191,10 @@ static const struct {
     [CLK_EMMC]      = { "emmc",     true,  MHZ(200), MHZ(200), MHZ(200) },
     [CLK_UART]      = { "uart",     true,  MHZ(44), MHZ(44), MHZ(44) },
     [CLK_ARM]       = { "arm",      true,  MHZ(2400), MHZ(2400), MHZ(1500) },
-    [CLK_CORE]      = { "core",     true,  MHZ(910), MHZ(910), MHZ(500) },
+    [CLK_CORE]      = { "core",     true,  MHZ(500), MHZ(910), MHZ(500) },
     [CLK_V3D]       = { "v3d",      true,  MHZ(960), MHZ(960), MHZ(500) },
     [CLK_H264]      = { "h264",     false, 0,        MHZ(500), MHZ(500) },
-    [CLK_ISP]       = { "isp",      true,  MHZ(910), MHZ(910), MHZ(500) },
+    [CLK_ISP]       = { "isp",      true,  MHZ(500), MHZ(910), MHZ(500) },
     [CLK_SDRAM]     = { "sdram",    true,  MHZ(400), MHZ(400), MHZ(400) },
     [CLK_PIXEL]     = { "pixel",    true,  0,        MHZ(2400), 0 },
     [CLK_PWM]       = { "pwm",      false, 0,        MHZ(500), 0 },
@@ -321,8 +321,17 @@ static int bcm2712_fw_clock(uint32_t id)
  * linux#7348); the pixel clock is the one of the mode the first running
  * pixel valve sends (148.5 MHz for 1080p60, firmware#2028).
  */
+/*
+ * What the firmware's frequency counters read.  The core and ISP clocks
+ * run at their top rate whatever Linux was told (an idle Pi 5 measures
+ * core 910010752 while clk_summary shows 500 MHz), and the counters,
+ * timed by the crystal, read about 12 ppm high (arm 2400028xxx, uart
+ * 44000244 on real boards).
+ */
 static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
 {
+    uint64_t rate;
+
     if (clk < 0 || !(s->clk_on & BIT(clk))) {
         return 0;
     }
@@ -334,8 +343,11 @@ static uint32_t bcm2712_fw_clock_measured(BCM2712FirmwareState *s, int clk)
                 return MIN(m.pixel_rate, UINT32_MAX);
             }
         }
+        return s->clk_rate[clk];
     }
-    return s->clk_rate[clk];
+    rate = clk == CLK_CORE || clk == CLK_ISP ? bcm2712_fw_clocks[clk].max :
+           s->clk_rate[clk];
+    return MIN(rate + rate / 85000, UINT32_MAX);
 }
 
 static int32_t bcm2712_fw_temperature(BCM2712FirmwareState *s)
@@ -638,6 +650,24 @@ static uint32_t bcm2712_fw_total_mem_mb(BCM2712FirmwareState *s)
     return s->ram_size / MiB;
 }
 
+/* A board revision 1.1 or later (the D0 boards and the 16 GB one) */
+static bool bcm2712_fw_rev_1_1(BCM2712FirmwareState *s)
+{
+    return (s->board_rev & 0xf) >= 1;
+}
+
+/*
+ * The clock's top rate: the 2026 firmware lets V3D run at 1150 MHz on
+ * revision 1.1 boards ("v3d_freq=1150" in their get_config dumps)
+ */
+static uint32_t bcm2712_fw_clock_max(BCM2712FirmwareState *s, int clk)
+{
+    if (clk == CLK_V3D && bcm2712_fw_rev_1_1(s)) {
+        return MHZ(1150);
+    }
+    return bcm2712_fw_clocks[clk].max;
+}
+
 /*
  * VDD_CORE follows the ARM clock (DVFS): 0.72 V at arm_freq_min, as an
  * idle Pi 5 reports, up to the 0.8732 V recorded at 2.4 GHz.
@@ -746,11 +776,13 @@ static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
         { "over_voltage_avs", 110100 },
         { "pause_burst_frames", 1 },
         { "pciex4_reset", 1 },
-        { "pmic_turbo_threshold", 600 },
-        { "power_force_3v3_pwm", 1 },
+        /* 1500 on revision 1.1 boards, 600 on the first ones */
+        { "pmic_turbo_threshold", bcm2712_fw_rev_1_1(s) ? 1500 : 600 },
         { "program_serial_random", 1 },
         { "total_mem", bcm2712_fw_total_mem_mb(s) },
-        { "v3d_freq", bcm2712_fw_clocks[CLK_V3D].max / MHZ(1) },
+        /* the 5 A supply's USB-PD offer lifts the USB current limit */
+        { "usb_max_current_enable", 1 },
+        { "v3d_freq", bcm2712_fw_clock_max(s, CLK_V3D) / MHZ(1) },
         { "v3d_freq_min", bcm2712_fw_clocks[CLK_V3D].min / MHZ(1) },
         { "vpred", 8701 },
         { "vpred_max", 8701 },
@@ -943,7 +975,7 @@ static int32_t gencmd_bootloader_version(BCM2712FirmwareState *s,
         g_string_append_printf(out, "%08x", bcm2712_fw_hash[i]);
     }
     g_string_append_printf(out, " (release)\ntimestamp %u\nupdate-time %u\n"
-                           "capabilities 0x0000007f",
+                           "capabilities 0x0000007f\n",
                            s->bootloader_timestamp,
                            s->bootloader_update_time ?:
                            s->bootloader_timestamp);
@@ -1215,8 +1247,7 @@ static int32_t gencmd_otp_dump(BCM2712FirmwareState *s, GString *out,
 
     for (int r = 0; r < ARRAY_SIZE(ranges); r++) {
         for (int i = ranges[r][0]; i <= ranges[r][1]; i++) {
-            g_string_append_printf(out, "%s%02d:%08x", out->len ? "\n" : "",
-                                   i, s->otp[i]);
+            g_string_append_printf(out, "%02d:%08x\n", i, s->otp[i]);
         }
     }
     return 0;
@@ -1247,10 +1278,10 @@ static int32_t gencmd_power_monitor(BCM2712FirmwareState *s, GString *out,
                                     int argc, char **argv)
 {
     if (argc < 3 || (strcmp(argv[1], "start") && strcmp(argv[1], "stop"))) {
-        g_string_append(out, "Bad/missing arguments\nExample: vcgencmd "
+        /* not an error to vcgencmd: it exits 0 */
+        g_string_append(out, "Bad/missing arguments.\nExample: vcgencmd "
                         "power_monitor tracename start/stop VDD_CORE_V "
                         "VDD_CORE_A");
-        return GENCMD_ERROR;
     }
     return 0;
 }
@@ -1429,7 +1460,7 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
         break;
     case TAG_SET_CLOCK_RATE:
         if (clk >= 0) {
-            uint32_t max = bcm2712_fw_clocks[clk].max;
+            uint32_t max = bcm2712_fw_clock_max(s, clk);
             uint32_t min = bcm2712_fw_clocks[clk].min;
 
             s->clk_rate[clk] = arg ? MIN(MAX(arg, min), max) : 0;
@@ -1444,7 +1475,7 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
         answer = bcm2712_fw_clock_measured(s, clk);
         break;
     case TAG_GET_MAX_CLOCK_RATE:
-        answer = clk < 0 ? 0 : bcm2712_fw_clocks[clk].max;
+        answer = clk < 0 ? 0 : bcm2712_fw_clock_max(s, clk);
         break;
     case TAG_GET_MIN_CLOCK_RATE:
         answer = clk < 0 ? 0 : bcm2712_fw_clocks[clk].min;

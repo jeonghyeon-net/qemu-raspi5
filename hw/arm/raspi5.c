@@ -761,7 +761,7 @@ static void raspi5_instance_init(Object *obj)
 {
     Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
 
-    s->serial = 0x00000000e5a1c0deULL;
+    s->serial = 0x5c3e91a7e5a1c0deULL;   /* 64 bits, as on a Pi 5 */
 
     /* fw: display, sensors */
     s->fb_width = 1920;
@@ -773,7 +773,7 @@ static void raspi5_instance_init(Object *obj)
     object_property_add_uint64_ptr(obj, "serial", &s->serial,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "serial",
-        "Board serial number (OTP row 31, DT serial-number)");
+        "Board serial number (OTP rows 31 and 35, DT serial-number)");
     object_property_add_uint32_ptr(obj, "fb-width", &s->fb_width,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "fb-width",
