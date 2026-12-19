@@ -23,7 +23,11 @@
 #include "v3d_render.h"
 #include "v3d_tiling.h"
 
-#define V3D_BIN_SLOTS       8
+/*
+ * Binning may run ahead of rendering (Mesa only makes render jobs wait for
+ * the previous job): keep the lists of that many jobs.
+ */
+#define V3D_BIN_SLOTS       64
 #define V3D_CL_MAX_PACKETS  (1u << 24)
 #define V3D_CL_STACK        8
 
@@ -195,6 +199,11 @@ static V3DBinList *bin_new(BCM2712V3DState *s, uint32_t key)
         qemu_mutex_unlock(&s->bins_lock);
         qemu_log_mask(LOG_GUEST_ERROR, "v3d: no free binning slot\n");
         return NULL;
+    }
+    if (victim->valid && victim->key != key) {
+        qemu_log_mask(LOG_UNIMP, "v3d: binning ran %u jobs ahead of rendering:"
+                      " dropping the list of %08x\n", V3D_BIN_SLOTS,
+                      victim->key);
     }
     /* an older list for the same tile allocation is now stale */
     for (int i = 0; i < V3D_BIN_SLOTS; i++) {
