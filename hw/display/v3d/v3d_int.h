@@ -220,12 +220,11 @@ void v3d_report_ct_tick(BCM2712V3DState *s, int ct);
 void v3d_report_csd_progress(BCM2712V3DState *s, uint32_t batches_left);
 bool v3d_job_aborted(BCM2712V3DState *s, const V3DJob *job);
 
-/* Executors (worker thread) */
+/* Executors (one worker thread per unit) */
 void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job);
 void v3d_exec_render(BCM2712V3DState *s, V3DJob *job);
 void v3d_exec_csd(BCM2712V3DState *s, V3DJob *job);
 void v3d_exec_tfu(BCM2712V3DState *s, V3DJob *job);
-void v3d_exec_init(BCM2712V3DState *s);
 
 #define V3D_DBG_JOBS   (1u << 0)
 #define V3D_DBG_CL     (1u << 1)

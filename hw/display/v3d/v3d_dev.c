@@ -25,6 +25,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
@@ -73,8 +74,10 @@ static void v3d_queue_job(BCM2712V3DState *s, V3DJob *job)
     job->generation = s->generation;
     job->pt_base = HUB(V3D_MMU_PT_PA_BASE);
     job->mmu_enabled = HUB(V3D_MMU_CTL) & V3D_MMU_CTL_ENABLE;
-    job->illegal_page = HUB(V3D_MMU_ILLEGAL_ADDR) & V3D_MMU_ILLEGAL_ADDR_ENABLE ?
-                        HUB(V3D_MMU_ILLEGAL_ADDR) & 0x0fffffff : 0;
+    job->illegal_page = 0;
+    if (HUB(V3D_MMU_ILLEGAL_ADDR) & V3D_MMU_ILLEGAL_ADDR_ENABLE) {
+        job->illegal_page = HUB(V3D_MMU_ILLEGAL_ADDR) & 0x0fffffff;
+    }
     job->next = NULL;
     if (u->queue_tail) {
         u->queue_tail->next = job;
@@ -790,7 +793,7 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
     const char *dbg = getenv("QEMU_V3D_DEBUG");
 
     if (dbg) {
-        s->debug = strtoul(dbg, NULL, 0);
+        qemu_strtoui(dbg, NULL, 0, &s->debug);
     }
     if (s->dma_mr) {
         address_space_init(&s->dma_as_iommu, s->dma_mr, "bcm2712-v3d-dma");
@@ -800,7 +803,6 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
     }
     s->irq_bh = qemu_bh_new_guarded(v3d_irq_bh, s,
                                     &dev->mem_reentrancy_guard);
-    v3d_exec_init(s);
     for (int i = 0; i < BCM2712_V3D_UNITS; i++) {
         static const char *const names[BCM2712_V3D_UNITS] = {
             "v3d-bin", "v3d-render", "v3d-csd", "v3d-tfu",

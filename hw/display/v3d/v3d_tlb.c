@@ -181,18 +181,49 @@ void v3d_tlb_rt_setup(V3DRTConfig *rt)
 
     rt->clamp_int = rt->clamp_norm = rt->clamp_pos = false;
     switch (tc) {
-    case 0: case 16: rt->type = V3D_IT_8I; break;
-    case 1: case 17: rt->type = V3D_IT_16I; break;
-    case 2: case 18: rt->type = V3D_IT_32I; break;
-    case 4: case 20: rt->type = V3D_IT_8UI; break;
-    case 5: case 21: rt->type = V3D_IT_16UI; break;
-    case 6: case 22: rt->type = V3D_IT_32UI; break;
-    case 8: rt->type = V3D_IT_8; break;
-    case 9: rt->type = V3D_IT_16F; break;
-    case 24: rt->type = V3D_IT_16F; rt->clamp_norm = true; break;
-    case 25: case 26: case 27: rt->type = V3D_IT_16F; rt->clamp_pos = true;
+    case 0:
+    case 16:
+        rt->type = V3D_IT_8I;
         break;
-    default: rt->type = V3D_IT_32F; break;
+    case 1:
+    case 17:
+        rt->type = V3D_IT_16I;
+        break;
+    case 2:
+    case 18:
+        rt->type = V3D_IT_32I;
+        break;
+    case 4:
+    case 20:
+        rt->type = V3D_IT_8UI;
+        break;
+    case 5:
+    case 21:
+        rt->type = V3D_IT_16UI;
+        break;
+    case 6:
+    case 22:
+        rt->type = V3D_IT_32UI;
+        break;
+    case 8:
+        rt->type = V3D_IT_8;
+        break;
+    case 9:
+        rt->type = V3D_IT_16F;
+        break;
+    case 24:
+        rt->type = V3D_IT_16F;
+        rt->clamp_norm = true;
+        break;
+    case 25:
+    case 26:
+    case 27:
+        rt->type = V3D_IT_16F;
+        rt->clamp_pos = true;
+        break;
+    default:
+        rt->type = V3D_IT_32F;
+        break;
     }
     if (tc >= 16 && tc <= 22) {
         rt->clamp_int = true;

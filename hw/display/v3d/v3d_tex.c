@@ -43,75 +43,89 @@ typedef struct TexFormat {
     uint8_t bits;               /* bits per channel (simple formats) */
 } TexFormat;
 
+/*
+ * Texture data types (V3D71_TEXTURE_SHADER_STATE texture_type), from Mesa's
+ * v3d_formats.c and v3d_tiling.c; cpp 0 marks an unknown type.  Packed and
+ * depth formats (TK_SPECIAL) are decoded case by case; block-compressed
+ * ones (ETC2/EAC, BC1-5, ASTC) only have their layout.
+ */
+static const TexFormat tex_formats[128] = {
+    [0] = { 1, 1, 1, TK_UNORM, 1, 8 },
+    [1] = { 1, 1, 1, TK_SNORM, 1, 8 },
+    [2] = { 2, 1, 1, TK_UNORM, 2, 8 },
+    [3] = { 2, 1, 1, TK_SNORM, 2, 8 },
+    [4] = { 4, 1, 1, TK_UNORM, 4, 8 },
+    [5] = { 4, 1, 1, TK_SNORM, 4, 8 },
+    [6] = { 2, 1, 1, TK_SPECIAL, 4, 0 },
+    [7] = { 2, 1, 1, TK_SPECIAL, 4, 0 },
+    [8] = { 2, 1, 1, TK_SPECIAL, 4, 0 },
+    [9] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [10] = { 2, 1, 1, TK_UNORM, 1, 16 },
+    [11] = { 2, 1, 1, TK_SNORM, 1, 16 },
+    [12] = { 4, 1, 1, TK_UNORM, 2, 16 },
+    [13] = { 4, 1, 1, TK_SNORM, 2, 16 },
+    [14] = { 8, 1, 1, TK_UNORM, 4, 16 },
+    [15] = { 8, 1, 1, TK_SNORM, 4, 16 },
+    [16] = { 2, 1, 1, TK_FLOAT, 1, 16 },
+    [17] = { 4, 1, 1, TK_FLOAT, 2, 16 },
+    [18] = { 8, 1, 1, TK_FLOAT, 4, 16 },
+    [19] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [20] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [21] = { 2, 1, 1, TK_SPECIAL, 4, 0 },
+    [22] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [23] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [24] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [27] = { 1, 1, 1, TK_RAW, 1, 8 },
+    [28] = { 2, 1, 1, TK_RAW, 1, 16 },
+    [29] = { 4, 1, 1, TK_RAW, 1, 32 },
+    [30] = { 8, 1, 1, TK_RAW, 2, 32 },
+    [31] = { 16, 1, 1, TK_RAW, 4, 32 },
+    [32] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [33] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [34] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [35] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [36] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [37] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [38] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [48] = { 8, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [49] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [50] = { 16, 4, 4, TK_UNSUPPORTED, 4, 0 },
+    [96] = { 1, 1, 1, TK_SINT, 1, 8 },
+    [97] = { 1, 1, 1, TK_UINT, 1, 8 },
+    [98] = { 2, 1, 1, TK_SINT, 2, 8 },
+    [99] = { 2, 1, 1, TK_UINT, 2, 8 },
+    [100] = { 4, 1, 1, TK_SINT, 4, 8 },
+    [101] = { 4, 1, 1, TK_UINT, 4, 8 },
+    [102] = { 2, 1, 1, TK_SINT, 1, 16 },
+    [103] = { 2, 1, 1, TK_UINT, 1, 16 },
+    [104] = { 4, 1, 1, TK_SINT, 2, 16 },
+    [105] = { 4, 1, 1, TK_UINT, 2, 16 },
+    [106] = { 8, 1, 1, TK_SINT, 4, 16 },
+    [107] = { 8, 1, 1, TK_UINT, 4, 16 },
+    [108] = { 4, 1, 1, TK_SINT, 1, 32 },
+    [109] = { 4, 1, 1, TK_UINT, 1, 32 },
+    [110] = { 8, 1, 1, TK_SINT, 2, 32 },
+    [111] = { 8, 1, 1, TK_UINT, 2, 32 },
+    [112] = { 16, 1, 1, TK_SINT, 4, 32 },
+    [113] = { 16, 1, 1, TK_UINT, 4, 32 },
+    [114] = { 4, 1, 1, TK_SPECIAL, 4, 0 },
+    [115] = { 2, 1, 1, TK_SPECIAL, 4, 0 },
+};
+
 static TexFormat tex_format(uint32_t type)
 {
+    static const uint8_t astc[14][2] = {
+        { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 8, 5 },
+        { 8, 6 }, { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 },
+        { 10, 10 }, { 12, 10 }, { 12, 12 },
+    };
     TexFormat f = { 4, 1, 1, TK_UNSUPPORTED, 4, 8 };
 
-    switch (type) {
-    case 0: f = (TexFormat){ 1, 1, 1, TK_UNORM, 1, 8 }; break;
-    case 1: f = (TexFormat){ 1, 1, 1, TK_SNORM, 1, 8 }; break;
-    case 2: f = (TexFormat){ 2, 1, 1, TK_UNORM, 2, 8 }; break;
-    case 3: f = (TexFormat){ 2, 1, 1, TK_SNORM, 2, 8 }; break;
-    case 4: f = (TexFormat){ 4, 1, 1, TK_UNORM, 4, 8 }; break;
-    case 5: f = (TexFormat){ 4, 1, 1, TK_SNORM, 4, 8 }; break;
-    case 10: f = (TexFormat){ 2, 1, 1, TK_UNORM, 1, 16 }; break;
-    case 11: f = (TexFormat){ 2, 1, 1, TK_SNORM, 1, 16 }; break;
-    case 12: f = (TexFormat){ 4, 1, 1, TK_UNORM, 2, 16 }; break;
-    case 13: f = (TexFormat){ 4, 1, 1, TK_SNORM, 2, 16 }; break;
-    case 14: f = (TexFormat){ 8, 1, 1, TK_UNORM, 4, 16 }; break;
-    case 15: f = (TexFormat){ 8, 1, 1, TK_SNORM, 4, 16 }; break;
-    case 16: f = (TexFormat){ 2, 1, 1, TK_FLOAT, 1, 16 }; break;
-    case 17: f = (TexFormat){ 4, 1, 1, TK_FLOAT, 2, 16 }; break;
-    case 18: f = (TexFormat){ 8, 1, 1, TK_FLOAT, 4, 16 }; break;
-    case 27: f = (TexFormat){ 1, 1, 1, TK_RAW, 1, 8 }; break;
-    case 28: f = (TexFormat){ 2, 1, 1, TK_RAW, 1, 16 }; break;
-    case 29: f = (TexFormat){ 4, 1, 1, TK_RAW, 1, 32 }; break;
-    case 30: f = (TexFormat){ 8, 1, 1, TK_RAW, 2, 32 }; break;
-    case 31: f = (TexFormat){ 16, 1, 1, TK_RAW, 4, 32 }; break;
-    case 96: f = (TexFormat){ 1, 1, 1, TK_SINT, 1, 8 }; break;
-    case 97: f = (TexFormat){ 1, 1, 1, TK_UINT, 1, 8 }; break;
-    case 98: f = (TexFormat){ 2, 1, 1, TK_SINT, 2, 8 }; break;
-    case 99: f = (TexFormat){ 2, 1, 1, TK_UINT, 2, 8 }; break;
-    case 100: f = (TexFormat){ 4, 1, 1, TK_SINT, 4, 8 }; break;
-    case 101: f = (TexFormat){ 4, 1, 1, TK_UINT, 4, 8 }; break;
-    case 102: f = (TexFormat){ 2, 1, 1, TK_SINT, 1, 16 }; break;
-    case 103: f = (TexFormat){ 2, 1, 1, TK_UINT, 1, 16 }; break;
-    case 104: f = (TexFormat){ 4, 1, 1, TK_SINT, 2, 16 }; break;
-    case 105: f = (TexFormat){ 4, 1, 1, TK_UINT, 2, 16 }; break;
-    case 106: f = (TexFormat){ 8, 1, 1, TK_SINT, 4, 16 }; break;
-    case 107: f = (TexFormat){ 8, 1, 1, TK_UINT, 4, 16 }; break;
-    case 108: f = (TexFormat){ 4, 1, 1, TK_SINT, 1, 32 }; break;
-    case 109: f = (TexFormat){ 4, 1, 1, TK_UINT, 1, 32 }; break;
-    case 110: f = (TexFormat){ 8, 1, 1, TK_SINT, 2, 32 }; break;
-    case 111: f = (TexFormat){ 8, 1, 1, TK_UINT, 2, 32 }; break;
-    case 112: f = (TexFormat){ 16, 1, 1, TK_SINT, 4, 32 }; break;
-    case 113: f = (TexFormat){ 16, 1, 1, TK_UINT, 4, 32 }; break;
-    /* packed and depth formats, decoded case by case */
-    case 6: case 7: case 8: case 115:
-    case 21:
-        f = (TexFormat){ 2, 1, 1, TK_SPECIAL, 4, 0 };
-        break;
-    case 9: case 19: case 20: case 22: case 23: case 24: case 114:
-        f = (TexFormat){ 4, 1, 1, TK_SPECIAL, 4, 0 };
-        break;
-    /* block compressed: layout only */
-    case 32: case 33: case 34: case 35: case 48:
-        f = (TexFormat){ 8, 4, 4, TK_UNSUPPORTED, 4, 0 };
-        break;
-    case 36: case 37: case 38: case 49: case 50:
-        f = (TexFormat){ 16, 4, 4, TK_UNSUPPORTED, 4, 0 };
-        break;
-    default:
-        if (type >= 64 && type <= 77) {
-            static const uint8_t astc[14][2] = {
-                { 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 8, 5 },
-                { 8, 6 }, { 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 },
-                { 10, 10 }, { 12, 10 }, { 12, 12 },
-            };
-            f = (TexFormat){ 16, astc[type - 64][0], astc[type - 64][1],
-                             TK_UNSUPPORTED, 4, 0 };
-        }
-        break;
+    if (type >= 64 && type <= 77) {
+        f = (TexFormat){ 16, astc[type - 64][0], astc[type - 64][1],
+                         TK_UNSUPPORTED, 4, 0 };
+    } else if (type < ARRAY_SIZE(tex_formats) && tex_formats[type].cpp) {
+        f = tex_formats[type];
     }
     return f;
 }
@@ -939,7 +953,8 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
 }
 
 /* ------------------------------------------------------------------ */
-/* Texture Formatting Unit (TFU): copies with retiling and mipmap
+/*
+ * Texture Formatting Unit (TFU): copies with retiling and mipmap
  * generation.  Register layout from Mesa's src/broadcom/common/v3d_tfu.h
  * and v3dx_tfu.c (V3D 7.1).
  */
@@ -1097,7 +1112,8 @@ void v3d_exec_tfu(BCM2712V3DState *s, V3DJob *job)
         src.mb_h = iis;
     }
 
-    uint32_t bw = DIV_ROUND_UP(w, dst->fmt.bw), bh = DIV_ROUND_UP(h, dst->fmt.bh);
+    uint32_t bw = DIV_ROUND_UP(w, dst->fmt.bw);
+    uint32_t bh = DIV_ROUND_UP(h, dst->fmt.bh);
     for (uint32_t y = 0; y < bh; y++) {
         for (uint32_t x = 0; x < bw; x++) {
             if (ifmt == TFU_FMT_CONSTANT) {

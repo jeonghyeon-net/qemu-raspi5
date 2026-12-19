@@ -871,7 +871,8 @@ static void fs_ldvary(V3DQPU *q, uint32_t *vary, uint32_t *c)
 
     if (x->implicit) {
         unsigned k = x->implicit_total - x->implicit--;
-        bool pid = rd->rec.insert_primitive_id_as_first_varying_to_fragment_shader;
+        bool pid =
+            rd->rec.insert_primitive_id_as_first_varying_to_fragment_shader;
         for (int l = 0; l < V3D_LANES; l++) {
             vary[l] = 0;
             if (pid && k == 0) {

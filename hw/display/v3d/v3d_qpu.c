@@ -672,7 +672,10 @@ static bool do_add(V3DQPU *q, const struct v3d_qpu_instr *in,
         }
         break;
     case V3D_QPU_A_VFPACK:
-        LANES o->v[l] = v3d_f32_to_f16(FA) | ((uint32_t)v3d_f32_to_f16(FB) << 16);
+        LANES {
+            o->v[l] = v3d_f32_to_f16(FA) |
+                      ((uint32_t)v3d_f32_to_f16(FB) << 16);
+        }
         break;
     case V3D_QPU_A_VFADD:
         LANES o->v[l] = vf16_op(a[l], b[l], f_add);
