@@ -103,6 +103,7 @@ struct BrcmstbPCIeHostState {
     bool l1ss;                  /* L1 PM Substates */
     uint8_t rp_revision;        /* the root port's revision ID */
     bool preinit;               /* start as the boot firmware leaves it */
+    bool fw_link;               /* the link is still the firmware's */
     uint32_t hw_revision;       /* MISC_REVISION */
     MemoryRegion *dma_mr;
 

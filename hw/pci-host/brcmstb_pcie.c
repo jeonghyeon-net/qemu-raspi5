@@ -229,18 +229,21 @@ static bool brcmstb_pcie_link_up(BrcmstbPCIeHostState *s)
 
 /*
  * A Pi 5's PCIe2 reads 0x1e080 with PERST# asserted, as the firmware
- * leaves it by default, and 0x5e0b0 with the link up under Linux: bits
- * 13-16 are always set and bit 18 with the link, for reasons unknown.
+ * leaves it by default, 0x3e0b0 with the link the firmware trained
+ * (pciex4_reset=0) and 0x5e0b0 with the link up under Linux: bits 13-16
+ * are always set, bit 17 or 18 with the link, for reasons unknown.
  */
 #define BRCMSTB_PCIE_STATUS_FIXED   0x1e000
 #define BRCMSTB_PCIE_STATUS_UP      0x40000
+#define BRCMSTB_PCIE_STATUS_FW_UP   0x20000
 
 static uint32_t brcmstb_pcie_status(BrcmstbPCIeHostState *s)
 {
     bool up = brcmstb_pcie_link_up(s);
     uint32_t status = R_MISC_PCIE_STATUS_PORT_MASK |
                       BRCMSTB_PCIE_STATUS_FIXED |
-                      (up ? BRCMSTB_PCIE_STATUS_UP : 0);
+                      (!up ? 0 : s->fw_link ? BRCMSTB_PCIE_STATUS_FW_UP :
+                       BRCMSTB_PCIE_STATUS_UP);
 
     status = FIELD_DP32(status, MISC_PCIE_STATUS, PHYLINKUP, up);
     status = FIELD_DP32(status, MISC_PCIE_STATUS, DL_ACTIVE, up);
@@ -630,6 +633,9 @@ static void brcmstb_pcie_misc_write(BrcmstbPCIeHostState *s, hwaddr offset,
     switch (offset) {
     case A_MISC_PCIE_CTRL:
     case A_MISC_HARD_PCIE_HARD_DEBUG:
+        if (!FIELD_EX32(R(s, MISC_PCIE_CTRL), MISC_PCIE_CTRL, PERSTB)) {
+            s->fw_link = false;         /* the OS retrains it */
+        }
         brcmstb_pcie_update_perst(s);
         break;
     case A_RGR1_SW_INIT_1:
@@ -1012,16 +1018,20 @@ static void brcmstb_pcie_host_realize(DeviceState *dev, Error **errp)
 /*
  * What the boot firmware programs when it keeps the link for the OS
  * (pciex4_reset=0): on a Pi 5, outbound window 0 starts at the bottom of
- * the aperture, 0x1c_0000_0000, and maps it to PCI 0x8000_0000, where
- * RP1's peripherals (BAR1) are. Unverified (PLAN.md P08): the window's
- * size (here up to PCI 4 GiB), the inbound window, the root port's
- * memory window and the other BARs.
+ * the aperture, 0x1c_0000_0000, and maps 1 GiB of it to PCI 0x8000_0000,
+ * where RP1's peripherals (BAR1) are; inbound BAR2 maps 64 GiB at PCI 0.
+ * Read on a Pi 5 rev 1.1 (bootloader 2026/09/25): WIN0 0x80000000,
+ * BASE_LIMIT 0x3ff00000, BASE/LIMIT_HI 0x1c, RC_BAR2 0x15/0, MISC_CTRL
+ * 0xa8003000, HARD_DEBUG 0x00200080, the root port's memory window
+ * 0x8000-0xbff0 and its secondary status "received master abort".
  */
 #define BRCMSTB_PCIE_PREINIT_OUT_PCI    0x80000000ULL
-#define BRCMSTB_PCIE_PREINIT_OUT_SIZE   (2 * GiB)
+#define BRCMSTB_PCIE_PREINIT_OUT_SIZE   (1 * GiB)
 #define BRCMSTB_PCIE_PREINIT_IN_BAR     2
-#define BRCMSTB_PCIE_PREINIT_IN_PCI     0x1000000000ULL
+#define BRCMSTB_PCIE_PREINIT_IN_PCI     0x0ULL
 #define BRCMSTB_PCIE_PREINIT_IN_SIZE    21          /* 64 GiB */
+#define BRCMSTB_PCIE_PREINIT_MISC_CTRL  0xa8003000
+#define BRCMSTB_PCIE_PREINIT_HARD_DEBUG 0x00200080
 
 /*
  * The firmware enumerates what is behind the root port: memory BARs from
@@ -1077,6 +1087,9 @@ static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
     uint32_t bl = 0;
 
     R(s, MISC_PCIE_CTRL) = R_MISC_PCIE_CTRL_PERSTB_MASK;
+    R(s, MISC_MISC_CTRL) = BRCMSTB_PCIE_PREINIT_MISC_CTRL;
+    R(s, MISC_HARD_PCIE_HARD_DEBUG) = BRCMSTB_PCIE_PREINIT_HARD_DEBUG;
+    s->fw_link = true;
 
     R(s, MISC_CPU_2_PCIE_MEM_WIN0_LO) = (uint32_t)pci;
     R(s, MISC_CPU_2_PCIE_MEM_WIN0_HI) = pci >> 32;
@@ -1100,6 +1113,8 @@ static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
                                   0xfff00000) | (pci >> 16), 4);
     pci_host_config_write_common(d, PCI_COMMAND, pci_config_size(d),
                                  PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
+    pci_word_test_and_set_mask(d->config + PCI_SEC_STATUS,
+                               PCI_STATUS_REC_MASTER_ABORT);
 
     for (int devfn = 0; devfn < ARRAY_SIZE(sec->devices); devfn++) {
         if (sec->devices[devfn]) {
@@ -1150,6 +1165,7 @@ static const VMStateDescription vmstate_brcmstb_pcie_host = {
                              BRCMSTB_PCIE_REGS_SIZE / 4),
         VMSTATE_BOOL(bridge_reset, BrcmstbPCIeHostState),
         VMSTATE_BOOL(perst, BrcmstbPCIeHostState),
+        VMSTATE_BOOL(fw_link, BrcmstbPCIeHostState),
         VMSTATE_END_OF_LIST()
     }
 };
