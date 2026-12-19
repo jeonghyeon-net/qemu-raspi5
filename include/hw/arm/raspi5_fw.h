@@ -17,6 +17,8 @@
 typedef struct Raspi5FwDtInfo {
     uint64_t ram_size;
     uint32_t vc_base;           /* VideoCore carve-out: [vc_base, 1 GiB) */
+    const char *bootloader_config;  /* EEPROM config, for nvram@0 */
+    char bootloader_version[41];    /* EEPROM build hash, 40 hex digits */
     uint64_t serial;
     uint32_t board_rev;
     const uint8_t *mac;         /* Ethernet MAC (6 bytes) */
@@ -45,8 +47,11 @@ typedef struct Raspi5FwDtInfo {
 
 /* The VideoCore carve-out: the top 4 MiB of the first GiB */
 #define RASPI5_FW_VC_SIZE       (4 * MiB)
-/* VideoCore log ("vclog -m"): /chosen/log, at the bottom of the carve-out */
-#define RASPI5_FW_LOG_SIZE      0x10000
+/* VideoCore log ("vclog -m"): /chosen/log, where a Pi 5's firmware has it */
+#define RASPI5_FW_LOG_OFFSET    0x331000
+#define RASPI5_FW_LOG_SIZE      0x80000
+/* The EEPROM config the bootloader passes on (nvmem "blconfig") */
+#define RASPI5_FW_BLCONFIG_OFFSET 0x11b634
 
 /* Patch @fdt as the firmware does; returns true if simplefb was added */
 bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *info);
@@ -61,7 +66,7 @@ static inline uint64_t raspi5_fw_first_bank(const Raspi5FwDtInfo *info)
  * Keep the per-boot /chosen/bootloader properties (tryboot, pm_rsts,
  * partition, count) of the DTB in guest memory up to date across
  * guest-initiated reboots, and write the VideoCore message log (vclog)
- * at the bottom of the carve-out.
+ * and the bootloader config into the carve-out.
  */
 void raspi5_fw_register_boot_state(hwaddr dtb_addr,
                                    const Raspi5FwDtInfo *info,

@@ -124,16 +124,8 @@ static void raspi5_modify_dtb(const struct arm_boot_info *info, void *fdt)
         g_autofree char *serial = g_strdup_printf("%016" PRIx64, s->serial);
 
         fdt_setprop_u32(fdt, off, "rpi-boardrev-ext", 0);
+        fdt_setprop_u32(fdt, off, "rpi-min-boot-ver", 0);
         fdt_setprop_string(fdt, off, "rpi-serial64", serial);
-        fdt_setprop_string(fdt, off, "rpi-country-code", "");
-        /* the boot device, for the rpi-eeprom tooling */
-        fdt_setprop_u32(fdt, off, "rpi-boot-mode", s->boot_mode);
-    }
-
-    /* Report the real stepping so the kernel picks the matching quirks */
-    off = fdt_path_offset(fdt, "/");
-    if (off >= 0 && s->soc.stepping == 0xc1) {
-        /* nothing to do: bcm2712-rpi-5-b.dtb is the C1 tree */
     }
 
     /* fw: memory split, firmware /chosen nodes, display fallback */
@@ -483,6 +475,9 @@ static void raspi5_init(MachineState *machine)
         s->soc.property.bootloader_update_time ?: s->fw.bootloader_timestamp;
     s->fw.boot_mode = s->boot_mode;
     bcm2712_firmware_duid(&s->soc.property, s->fw.duid);
+    bcm2712_firmware_bootloader_hash(s->fw.bootloader_version);
+    s->fw.bootloader_config =
+        bcm2712_firmware_bootloader_config(&s->soc.property);
 
     /* microSD card on sdio1 */
     di = drive_get(IF_SD, 0, 0);

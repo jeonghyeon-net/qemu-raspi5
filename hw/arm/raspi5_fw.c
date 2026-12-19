@@ -140,13 +140,23 @@ static void raspi5_fw_memory(void *fdt, const Raspi5FwDtInfo *fi)
     }
 }
 
-static void raspi5_fw_reserved_memory(void *fdt)
+static void raspi5_fw_reserved_memory(void *fdt, const Raspi5FwDtInfo *fi)
 {
     int rm = fdt_path_offset(fdt, "/reserved-memory");
-    int child, ac, sc;
+    int child, ac, sc, bl;
 
     if (rm < 0) {
         return;
+    }
+    /* The bootloader config the EEPROM booted with, as nvmem "blconfig" */
+    bl = raspi5_fw_symbol(fdt, "blconfig");
+    if (bl >= 0 && fi->bootloader_config) {
+        g_autoptr(GByteArray) r = g_byte_array_new();
+
+        raspi5_fw_put_cells(r, 2, fi->vc_base + RASPI5_FW_BLCONFIG_OFFSET);
+        raspi5_fw_put_cells(r, 2, strlen(fi->bootloader_config));
+        fdt_setprop(fdt, bl, "reg", r->data, r->len);
+        raspi5_fw_set_status(fdt, bl, "okay");
     }
     ac = fdt_address_cells(fdt, rm);
     sc = fdt_size_cells(fdt, rm);
@@ -188,15 +198,18 @@ static void raspi5_fw_chosen(void *fdt, const Raspi5FwDtInfo *fi)
     /* 128-bit machine id from a hash of serial number and MAC */
     g_checksum_update(ck, (const guchar *)serial, strlen(serial));
     g_checksum_update(ck, fi->mac, 6);
-    mid = g_strndup(g_checksum_get_string(ck), 32);
-    fdt_setprop_string(fdt, chosen, "rpi-machine-id", mid);
+    /* (32 hex digits and a newline, no NUL, like /etc/machine-id) */
+    mid = g_strdup_printf("%.32s\n", g_checksum_get_string(ck));
+    fdt_setprop(fdt, chosen, "rpi-machine-id", mid, strlen(mid));
     /* the board's QR code (rpi-manufacture-info) */
     if (fi->duid[0]) {
         fdt_setprop_string(fdt, chosen, "rpi-duid", fi->duid);
     }
     {
-        fdt32_t log[2] = { cpu_to_fdt32(fi->vc_base),
-                           cpu_to_fdt32(RASPI5_FW_LOG_SIZE) };
+        fdt32_t log[2] = {
+            cpu_to_fdt32(fi->vc_base + RASPI5_FW_LOG_OFFSET),
+            cpu_to_fdt32(RASPI5_FW_LOG_SIZE)
+        };
 
         fdt_setprop(fdt, chosen, "log", log, sizeof(log));
     }
@@ -218,21 +231,37 @@ static void raspi5_fw_chosen(void *fdt, const Raspi5FwDtInfo *fi)
                            "bootloader");
     fdt_setprop_u32(fdt, bl, "boot-mode", fi->boot_mode ?: 1);
     fdt_setprop_u32(fdt, bl, "partition", 0);
-    fdt_setprop_u32(fdt, bl, "pm_rsts", 0x1000);
     fdt_setprop_u32(fdt, bl, "tryboot", 0);
     fdt_setprop_u32(fdt, bl, "arg1", 0);
     fdt_setprop_u32(fdt, bl, "count", 0);
     fdt_setprop_u32(fdt, bl, "build-timestamp", fi->bootloader_timestamp);
     fdt_setprop_u32(fdt, bl, "update-timestamp", fi->bootloader_update_time);
     fdt_setprop_u32(fdt, bl, "capabilities", 0x7f);
-    fdt_setprop_u32(fdt, bl, "signed", 0);
     fdt_setprop_u32(fdt, bl, "rsts", 0x1000);
+    fdt_setprop_u32(fdt, bl, "suspend-to-ram", 1);
+    fdt_setprop_string(fdt, bl, "version", fi->bootloader_version);
 
     pw = raspi5_fw_subnode(fdt, fdt_path_offset(fdt, "/chosen"), "power");
     fdt_setprop_u32(fdt, pw, "max_current", 5000);
     fdt_setprop_u32(fdt, pw, "power_reset", 0);
     fdt_setprop_u32(fdt, pw, "usb_max_current_enable", 1);
     fdt_setprop_u32(fdt, pw, "usb_over_current_detected", 0);
+    fdt_setprop_u32(fdt, pw, "sd_overcurrent", 0);
+    {
+        /*
+         * USB-PD source capabilities of the supply: the official 27 W one
+         * (5.1 V 5 A, 9 V 3 A, 12 V 2.25 A, 15 V 1.8 A), as a Pi 5 sees it
+         */
+        static const uint32_t pdo[7] = {
+            0x080191f4, 0x0002d12c, 0x0003c0e1, 0x0004b0b4, 0, 0, 0,
+        };
+        fdt32_t v[7];
+
+        for (int i = 0; i < 7; i++) {
+            v[i] = cpu_to_fdt32(pdo[i]);
+        }
+        fdt_setprop(fdt, pw, "usbpd_power_data_objects", v, sizeof(v));
+    }
 }
 
 static void raspi5_fw_addresses(void *fdt, const Raspi5FwDtInfo *fi)
@@ -356,7 +385,7 @@ bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *fi)
 
     /* simple-framebuffer uses 2 address and 2 size cells (the root's) */
     raspi5_fw_memory(fdt, fi);
-    raspi5_fw_reserved_memory(fdt);
+    raspi5_fw_reserved_memory(fdt, fi);
     fdt_setprop_string(fdt, root, "model", model);
     fdt_setprop_string(fdt, root, "serial-number", serial);
     raspi5_fw_chosen(fdt, fi);
@@ -449,44 +478,109 @@ static void raspi5_fw_vclog_put(GByteArray *ring, uint32_t ms, uint16_t seq,
 static void raspi5_fw_vclog(Raspi5FwBootState *b)
 {
     const Raspi5FwDtInfo *fi = b->info;
-    uint32_t base = fi->vc_base;
+    BCM2712FirmwareState *fw = b->fw;
+    uint32_t base = fi->vc_base + RASPI5_FW_LOG_OFFSET;
     g_autoptr(GByteArray) ring = g_byte_array_new();
     uint32_t toc[14] = { 0 }, hdr[5];
-    uint32_t fw = b->fw->fw_revision;
     g_autofree char *date = NULL;
-    GDateTime *dt = g_date_time_new_from_unix_utc(fw);
+    GDateTime *dt = g_date_time_new_from_unix_utc(fw->bootloader_timestamp);
     uint16_t seq = 0;
-    uint32_t ms = 1200;
+    uint32_t us = 5421489;              /* the log restarts at ~5.4 s */
+    uint32_t rev = fi->board_rev, temp = 45523;
+    uint32_t vpred = 8701;              /* as "vcgencmd get_config vpred" */
+    MachineState *ms = MACHINE(qdev_get_machine());
+    uint32_t dtb_size = ms->fdt ? fdt_totalsize(ms->fdt) : 0, os_ms;
+    char hash[41];
 
+#define LOG(step, ...) \
+    raspi5_fw_vclog_put(ring, us += (step), seq++, __VA_ARGS__)
+
+    bcm2712_firmware_bootloader_hash(hash);
     date = g_date_time_format(dt, "%Y/%m/%d %H:%M:%S");
     g_date_time_unref(dt);
-    raspi5_fw_vclog_put(ring, ms, seq++,
-                        "RPi: BOOTSYS release VERSION:%08x DATE: %.10s TIME: "
-                        "%s (QEMU raspi5b)", fw, date, date + 11);
-    raspi5_fw_vclog_put(ring, ms, seq++, "BOOTMODE: 0x06 partition 0 "
-                        "build-ts BUILD_TIMESTAMP=%u serial %016" PRIx64
-                        " boardrev %x stc %u", fi->bootloader_timestamp,
-                        fi->serial, fi->board_rev, 1200000);
-    raspi5_fw_vclog_put(ring, ms += 4, seq++, "AON_RESET: %08x PM_RSTS %08x",
-                        3, b->pm->rsts);
-    raspi5_fw_vclog_put(ring, ms += 2, seq++, "SDRAM %u MB, ARM %u MB, "
-                        "GPU %u MB", (unsigned)(fi->ram_size >> 20),
-                        fi->vc_base >> 20, (1024 - (fi->vc_base >> 20)));
-    raspi5_fw_vclog_put(ring, ms += 31, seq++, "Read config.txt bytes 1230 "
-                        "hnd 0x0");
-    raspi5_fw_vclog_put(ring, ms += 5, seq++, "tryboot %u boot count %u",
-                        bcm2712_firmware_boot_flags(b->fw) & 1,
-                        b->fw->boot_count);
-    raspi5_fw_vclog_put(ring, ms += 52, seq++, "Loaded 'kernel_2712.img' "
-                        "(supplied to QEMU with -kernel)");
-    raspi5_fw_vclog_put(ring, ms += 8, seq++, "Loaded device tree (supplied "
-                        "to QEMU with -dtb)");
-    if (fi->fb_width) {
-        raspi5_fw_vclog_put(ring, ms += 3, seq++, "Framebuffer %ux%u %ubpp "
-                            "at 0x%08x", fi->fb_width, fi->fb_height,
-                            fi->fb_bpp, fi->fb_base);
+    /* What the bootloader left in the log, then the firmware's messages */
+    LOG(0, "AB: P:N C:1");
+    LOG(7, "PCI2 init");
+    LOG(9, "PCI2 reset");
+    LOG(7, "PCIe scan 00001de4:00000001");
+    LOG(9, "RP1_CHIP_INFO 20001927");
+    LOG(10, "RPi: BOOTLOADER release VERSION:%.8s DATE: %.10s TIME: %s",
+        hash, date, date + 11);
+    LOG(11, "MFG_VER: 2");
+    LOG(11, "BOOTMODE: 0x06 partition 0 build-ts BUILD_TIMESTAMP=%u serial "
+        "%08x boardrev %06x stc %u", fw->bootloader_timestamp,
+        (uint32_t)fi->serial, rev, 4391598);
+    LOG(13, "EEPROM ID 0xef4015");
+    LOG(10, "SFDP v1.5 Param v1.5 Capacity 2048KB");
+    LOG(10, "PCIEx1: PWR 0 DET_WAKE 0");
+    LOG(9, " state 03");
+    LOG(9, "usb_pd_init status 3");
+    LOG(8, "USB_PD CONFIG 0 41");
+    for (int i = 0; i < 2; i++) {
+        LOG(8, "XHCI-STOP");
+        LOG(8, "xHC%d ver: 272 HCS: 03000440 140000f1 07ff000a HCC: "
+            "0240fe6d", i);
+        LOG(11, "USBSTS 1");
+        LOG(8, "xHC%d ver: 272 HCS: 03000440 140000f1 07ff000a HCC: "
+            "0240fe6d", i);
+        LOG(8, "xHC%d ports 3 slots 64 intrs 4", i);
     }
-    raspi5_fw_vclog_put(ring, ms += 1, seq++, "Starting OS at 0x0");
+    LOG(9, "SD_OC: 0");
+    {
+        static const uint32_t pdo[] = {
+            0x080191f4, 0x0002d12c, 0x0003c0e1, 0x0004b0b4,
+        };
+
+        for (int i = 0; i < ARRAY_SIZE(pdo); i++) {
+            LOG(8, "USB-PD: src-cap PDO object%d 0x%08x", i + 1, pdo[i]);
+            LOG(7, "Current %u mA", (pdo[i] & 0x3ff) * 10);
+            LOG(8, "Voltage %u mV", ((pdo[i] >> 10) & 0x3ff) * 50);
+        }
+    }
+    LOG(11, "[sdcard] autoboot.txt not found");
+    LOG(8, "Select partition rsts 0 C(boot_partition) 0 EEPROM config 0 "
+        "result 1");
+    LOG(21, "[sdcard] pieeprom.upd not found");
+    LOG(9, "dt-match: compatible: raspberrypi,5-model-b match: brcm,bcm2712");
+    LOG(12, "dt-match: compatible: brcm,bcm2712 match: brcm,bcm2712");
+    LOG(43, "*** Restart logging");
+    LOG(6804, "board: boardrev %06x otp %06x", rev, rev);
+    LOG(13640, "Initial voltage 800000 temp %u", temp);
+    LOG(200347, "avs_2712: AVS pred %u %u temp %u", vpred, vpred * 100,
+        temp + 550);
+    LOG(3610, "vpred %u mV +0", vpred / 10);
+    LOG(4197, "over-voltage idle: 0 avs: %u delta: 0 (0x00000000)",
+        vpred * 100 - 760000);
+    if (fi->fb_width) {
+        LOG(11195, "FB framebuffer_swap 1");
+        LOG(14448, "Select resolution HDMI0/2 hotplug 1 max_mode 2");
+        LOG(4042, "Select resolution HDMI1/2 hotplug 0 max_mode 2");
+        LOG(6894, "FB0 disp 1 max-fb 1 %ux%u stride %u base 0x%08x",
+            fi->fb_width, fi->fb_height, fi->fb_width * (fi->fb_bpp / 8),
+            fi->fb_base);
+    }
+    /* config.txt, overlays, command line: as the boot loader reported */
+    if (fw->boot_log) {
+        g_auto(GStrv) lines = g_strsplit(fw->boot_log, "\n", -1);
+
+        for (int i = 0; lines[i]; i++) {
+            if (*lines[i]) {
+                LOG(i ? 6000 : 8000, "%s", lines[i]);
+            }
+        }
+    }
+    LOG(115059, "RPM 0, max RPM 0");
+    LOG(1350831, "Device tree loaded to 0x%08x (size 0x%x)",
+        (uint32_t)b->dtb_addr, dtb_size);
+    LOG(67744, "Watchdog stopped");
+    os_ms = (us + 1423) / 1000;
+    LOG(1423, "Starting OS %u ms", os_ms);
+    LOG(9043, "00000040: -> 00000480");
+    for (int i = 0; i < 4; i++) {
+        LOG(4713, "%08x: -> 00100080", 0x30 + 4 * i);
+    }
+    LOG(112001, "sdram: sdram refresh 2081->4162 (2)");
+#undef LOG
 
     toc[0] = cpu_to_le32(VCLOG_LOG_ID);
     toc[9] = cpu_to_le32(base + VCLOG_ASSERT_HDR);
@@ -523,6 +617,13 @@ static void raspi5_fw_boot_state_exit(Object *obj, ResetType type)
         return;
     }
     raspi5_fw_vclog(b);
+    if (b->info->bootloader_config) {
+        address_space_write(&address_space_memory,
+                            b->info->vc_base + RASPI5_FW_BLCONFIG_OFFSET,
+                            MEMTXATTRS_UNSPECIFIED,
+                            b->info->bootloader_config,
+                            strlen(b->info->bootloader_config));
+    }
     if (!ms->fdt) {
         return;
     }
@@ -537,7 +638,6 @@ static void raspi5_fw_boot_state_exit(Object *obj, ResetType type)
     for (int i = 0; i < 6; i++) {
         part |= ((rsts >> (2 * i)) & 1) << i;
     }
-    raspi5_fw_patch_u32(fdt, bl, "pm_rsts", rsts);
     raspi5_fw_patch_u32(fdt, bl, "rsts", rsts);
     raspi5_fw_patch_u32(fdt, bl, "partition", part == 63 ? 0 : part);
     raspi5_fw_patch_u32(fdt, bl, "tryboot",

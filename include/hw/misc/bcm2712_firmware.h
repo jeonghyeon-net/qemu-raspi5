@@ -67,6 +67,7 @@ struct BCM2712FirmwareState {
     uint32_t bootloader_timestamp;
     uint32_t bootloader_update_time;
     char *bootloader_config;
+    char *boot_log;             /* the boot loader's messages, for vclog */
     char *config;
     MACAddr macaddr;
     GPtrArray *settings;        /* "config" as key, value, key, value... */
@@ -106,6 +107,16 @@ struct BCM2712FirmwareState {
     uint32_t otp_mac[BCM2712_OTP_MAC_ROWS];
     uint32_t otp_priv[BCM2712_OTP_PRIV_ROWS];
 };
+
+/* The EEPROM's bootconf.txt when none was given */
+#define BCM2712_FW_DEFAULT_BOOTCONF \
+    "[all]\nBOOT_UART=1\nPOWER_OFF_ON_HALT=0\nBOOT_ORDER=0xf461\n"
+
+/* The bootloader build hash, 40 hex digits */
+void bcm2712_firmware_bootloader_hash(char buf[41]);
+
+/* The bootloader config ("vcgencmd bootloader_config", nvmem blconfig) */
+const char *bcm2712_firmware_bootloader_config(BCM2712FirmwareState *s);
 
 /* The QR code in OTP, as the firmware exports it in /chosen/rpi-duid */
 void bcm2712_firmware_duid(BCM2712FirmwareState *s,

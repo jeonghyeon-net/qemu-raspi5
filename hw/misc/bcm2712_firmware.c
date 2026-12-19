@@ -226,9 +226,15 @@ static const uint32_t bcm2712_fw_volts[] = {
 
 /* Firmware identity: variant 4 ("start_cd" in Linux's table) as recorded */
 #define FW_VARIANT              4
-/* SHA-1 style build hash reported by GET_FIRMWARE_HASH and "version" */
+/*
+ * The EEPROM release modelled: 2026/09/25 15:59:09, build hash 1accd665...
+ * (timestamp 1790351949), the bootloader and firmware of a Pi 5 bought in
+ * late 2026.  GET_FIRMWARE_HASH reports only its first word, as a Pi 5
+ * does; "vcgencmd bootloader_version" and /chosen/bootloader/version the
+ * whole hash.
+ */
 static const uint32_t bcm2712_fw_hash[5] = {
-    0x3c6f1be5, 0x9e0a7c41, 0x58d2b9f0, 0x1a4e66c3, 0x0d7b2e95,
+    0x1accd665, 0x9983613c, 0xd104973c, 0xe2432da1, 0x4f1a7682,
 };
 
 /* rtc-rpi register numbers */
@@ -516,6 +522,18 @@ static void bcm2712_fw_init_duid(BCM2712FirmwareState *s)
         }
         s->otp[BCM2712_OTP_ROW_DUID + w / 2] |= v << (w & 1 ? 16 : 0);
     }
+}
+
+void bcm2712_firmware_bootloader_hash(char buf[41])
+{
+    for (int i = 0; i < ARRAY_SIZE(bcm2712_fw_hash); i++) {
+        snprintf(buf + 8 * i, 9, "%08x", bcm2712_fw_hash[i]);
+    }
+}
+
+const char *bcm2712_firmware_bootloader_config(BCM2712FirmwareState *s)
+{
+    return s->bootloader_config ?: BCM2712_FW_DEFAULT_BOOTCONF;
 }
 
 void bcm2712_firmware_duid(BCM2712FirmwareState *s,
@@ -935,12 +953,11 @@ static int32_t gencmd_bootloader_version(BCM2712FirmwareState *s,
 static int32_t gencmd_bootloader_config(BCM2712FirmwareState *s,
                                         GString *out, int argc, char **argv)
 {
-    g_autofree char *cfg = g_strdup(s->bootloader_config ?:
-                                    "[all]\nBOOT_UART=1\n"
-                                    "POWER_OFF_ON_HALT=0\n"
-                                    "BOOT_ORDER=0xf461");
+    g_autofree char *cfg = g_strdup(bcm2712_firmware_bootloader_config(s));
 
+    /* ends with an empty line, as a Pi 5's */
     g_string_append(out, g_strchomp(cfg));
+    g_string_append_c(out, '\n');
     return 0;
 }
 
@@ -1362,7 +1379,7 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
         return 4;
     case TAG_GET_FIRMWARE_HASH:
         for (int i = 0; i < 5; i++) {
-            put32(t, 4 * i, bcm2712_fw_hash[i]);
+            put32(t, 4 * i, i ? 0 : bcm2712_fw_hash[i]);
         }
         return 20;
 
@@ -2024,15 +2041,20 @@ static const Property bcm2712_fw_props[] = {
      * both are one EEPROM image
      */
     DEFINE_PROP_UINT32("fw-revision", BCM2712FirmwareState, fw_revision, 0),
-    /* EEPROM bootloader build time: 2026-11-12 10:42:05 UTC */
+    /* EEPROM bootloader build time: 2026-09-25 15:59:09 UTC */
     DEFINE_PROP_UINT32("bootloader-timestamp", BCM2712FirmwareState,
-                       bootloader_timestamp, 0x6af597fd),
+                       bootloader_timestamp, 1790351949),
     /* When the EEPROM was last written; 0: at its build time */
     DEFINE_PROP_UINT32("bootloader-update-time", BCM2712FirmwareState,
                        bootloader_update_time, 0),
     /* The EEPROM's bootconf.txt ("vcgencmd bootloader_config") */
     DEFINE_PROP_STRING("bootloader-config", BCM2712FirmwareState,
                        bootloader_config),
+    /*
+     * What the boot loader logged about config.txt, the device tree and
+     * the command line (one message per line), for "vclog --msg"
+     */
+    DEFINE_PROP_STRING("boot-log", BCM2712FirmwareState, boot_log),
     /* config.txt settings, key=value per line ("vcgencmd get_config") */
     DEFINE_PROP_STRING("config", BCM2712FirmwareState, config),
     DEFINE_PROP_MACADDR("mac", BCM2712FirmwareState, macaddr),
