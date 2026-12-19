@@ -814,9 +814,12 @@ static void bcm2712_v3d_realize(DeviceState *dev, Error **errp)
                            &s->unit[i], QEMU_THREAD_JOINABLE);
     }
     if (!s->render_threads) {
-        /* half the host CPUs, leaving the rest to the vCPUs */
+        /*
+         * One per host CPU: the vCPUs mostly wait while the GPU renders,
+         * and the threads only run while a job is being rendered.
+         */
         long n = sysconf(_SC_NPROCESSORS_ONLN);
-        s->render_threads = MIN(MAX(n / 2, 1), 8);
+        s->render_threads = MIN(MAX(n, 1), 32);
     }
     s->tile_pool = v3d_pool_new(s->render_threads - 1);
 }
