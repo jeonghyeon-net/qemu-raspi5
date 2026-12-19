@@ -197,6 +197,7 @@ typedef struct XHCIState {
     uint32_t numslots;
     uint32_t hci_version;   /* HCIVERSION, BCD */
     uint32_t hcsparams3;    /* U1/U2 device exit latencies */
+    uint32_t context_size;  /* 32 or 64 bytes (HCCPARAMS1.CSZ) */
     uint32_t flags;
     uint32_t max_pstreams_mask;
     void (*intr_update)(XHCIState *s, int n, bool enable);

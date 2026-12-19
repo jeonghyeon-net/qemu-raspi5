@@ -64,6 +64,8 @@
 #endif
 
 /* bit definitions */
+#define HCCPARAMS1_CSZ  (1 << 2)
+
 #define USBCMD_RS       (1<<0)
 #define USBCMD_HCRST    (1<<1)
 #define USBCMD_INTE     (1<<2)
@@ -549,6 +551,17 @@ static bool xhci_read_dcbaa(XHCIState *xhci, unsigned int slotid,
     }
     *octx = xhci_mask64(poctx);
     return true;
+}
+
+/*
+ * Address of entry @idx of a device or input context: the slot context
+ * (or the input control context) is entry 0 and every entry is 32 or 64
+ * bytes long, as HCCPARAMS1.CSZ says.
+ */
+static dma_addr_t xhci_ctx_entry(XHCIState *xhci, dma_addr_t ctx,
+                                 unsigned int idx)
+{
+    return ctx + (dma_addr_t)idx * xhci->context_size;
 }
 
 static XHCIPort *xhci_lookup_port(XHCIState *xhci, struct USBPort *uport)
@@ -2145,8 +2158,10 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         return CC_TRB_ERROR;
     }
 
-    xhci_dma_read_u32s(xhci, ictx+32, slot_ctx, sizeof(slot_ctx));
-    xhci_dma_read_u32s(xhci, ictx+64, ep0_ctx, sizeof(ep0_ctx));
+    xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, ictx, 1),
+                       slot_ctx, sizeof(slot_ctx));
+    xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, ictx, 2),
+                       ep0_ctx, sizeof(ep0_ctx));
 
     DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
@@ -2204,7 +2219,8 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
         usb_packet_cleanup(&p);
     }
 
-    res = xhci_enable_ep(xhci, slotid, 1, octx+32, ep0_ctx);
+    res = xhci_enable_ep(xhci, slotid, 1, xhci_ctx_entry(xhci, octx, 1),
+                         ep0_ctx);
 
     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
@@ -2212,7 +2228,8 @@ static TRBCCode xhci_address_slot(XHCIState *xhci, unsigned int slotid,
             ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
 
     xhci_dma_write_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
-    xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+    xhci_dma_write_u32s(xhci, xhci_ctx_entry(xhci, octx, 1),
+                        ep0_ctx, sizeof(ep0_ctx));
 
     xhci->slots[slotid-1].addressed = 1;
     return res;
@@ -2264,7 +2281,8 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
         return CC_TRB_ERROR;
     }
 
-    xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
+    xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, ictx, 1),
+                       islot_ctx, sizeof(islot_ctx));
     xhci_dma_read_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
 
     if (SLOT_STATE(slot_ctx[3]) < SLOT_ADDRESSED) {
@@ -2279,19 +2297,22 @@ static TRBCCode xhci_configure_slot(XHCIState *xhci, unsigned int slotid,
             xhci_disable_ep(xhci, slotid, i);
         }
         if (ictl_ctx[1] & (1<<i)) {
-            xhci_dma_read_u32s(xhci, ictx+32+(32*i), ep_ctx, sizeof(ep_ctx));
+            xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, ictx, i + 1),
+                               ep_ctx, sizeof(ep_ctx));
             DPRINTF("xhci: input ep%d.%d context: %08x %08x %08x %08x %08x\n",
                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
                     ep_ctx[3], ep_ctx[4]);
             xhci_disable_ep(xhci, slotid, i);
-            res = xhci_enable_ep(xhci, slotid, i, octx+(32*i), ep_ctx);
+            res = xhci_enable_ep(xhci, slotid, i,
+                                 xhci_ctx_entry(xhci, octx, i), ep_ctx);
             if (res != CC_SUCCESS) {
                 return res;
             }
             DPRINTF("xhci: output ep%d.%d context: %08x %08x %08x %08x %08x\n",
                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
                     ep_ctx[3], ep_ctx[4]);
-            xhci_dma_write_u32s(xhci, octx+(32*i), ep_ctx, sizeof(ep_ctx));
+            xhci_dma_write_u32s(xhci, xhci_ctx_entry(xhci, octx, i),
+                                ep_ctx, sizeof(ep_ctx));
         }
     }
 
@@ -2347,7 +2368,8 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     }
 
     if (ictl_ctx[1] & 0x1) {
-        xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
+        xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, ictx, 1),
+                           islot_ctx, sizeof(islot_ctx));
 
         DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
                 islot_ctx[0], islot_ctx[1], islot_ctx[2], islot_ctx[3]);
@@ -2367,13 +2389,15 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     }
 
     if (ictl_ctx[1] & 0x2) {
-        xhci_dma_read_u32s(xhci, ictx+64, iep0_ctx, sizeof(iep0_ctx));
+        xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, ictx, 2),
+                           iep0_ctx, sizeof(iep0_ctx));
 
         DPRINTF("xhci: input ep0 context: %08x %08x %08x %08x %08x\n",
                 iep0_ctx[0], iep0_ctx[1], iep0_ctx[2],
                 iep0_ctx[3], iep0_ctx[4]);
 
-        xhci_dma_read_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+        xhci_dma_read_u32s(xhci, xhci_ctx_entry(xhci, octx, 1),
+                           ep0_ctx, sizeof(ep0_ctx));
 
         ep0_ctx[1] &= ~0xFFFF0000; /* max packet size*/
         ep0_ctx[1] |= iep0_ctx[1] & 0xFFFF0000;
@@ -2381,7 +2405,8 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
         DPRINTF("xhci: output ep0 context: %08x %08x %08x %08x %08x\n",
                 ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
 
-        xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
+        xhci_dma_write_u32s(xhci, xhci_ctx_entry(xhci, octx, 1),
+                            ep0_ctx, sizeof(ep0_ctx));
     }
 
     return CC_SUCCESS;
@@ -2786,6 +2811,9 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
             ret = 0x00080000 | (xhci->max_pstreams_mask << 12);
         } else {
             ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
+        }
+        if (xhci->context_size == 64) {
+            ret |= HCCPARAMS1_CSZ;
         }
         break;
     case 0x14: /* DBOFF */
@@ -3460,6 +3488,11 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
 
     XHCIState *xhci = XHCI(dev);
 
+    if (xhci->context_size != 32 && xhci->context_size != 64) {
+        error_setg(errp, "xhci: context-size must be 32 or 64, not %u",
+                   xhci->context_size);
+        return;
+    }
     if (xhci->numintrs > XHCI_MAXINTRS) {
         xhci->numintrs = XHCI_MAXINTRS;
     }
@@ -3567,7 +3600,7 @@ static int usb_xhci_post_load(void *opaque, int version_id)
         assert(slot->uport && slot->uport->dev);
 
         for (epid = 1; epid <= 31; epid++) {
-            pctx = slot->ctx + 32 * epid;
+            pctx = xhci_ctx_entry(xhci, slot->ctx, epid);
             xhci_dma_read_u32s(xhci, pctx, ep_ctx, sizeof(ep_ctx));
             state = ep_ctx[0] & EP_STATE_MASK;
             if (state == EP_DISABLED) {
@@ -3707,6 +3740,7 @@ static const Property xhci_properties[] = {
     DEFINE_PROP_UINT32("p3",    XHCIState, numports_3, 4),
     DEFINE_PROP_UINT32("hci-version", XHCIState, hci_version, 0x100),
     DEFINE_PROP_UINT32("hcsparams3", XHCIState, hcsparams3, 0),
+    DEFINE_PROP_UINT32("context-size", XHCIState, context_size, 32),
     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,
                      DeviceState *),
 };

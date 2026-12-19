@@ -16,6 +16,7 @@
 /* capability registers */
 #define XHCI_CAPLENGTH          0x00
 #define XHCI_HCSPARAMS1         0x04
+#define XHCI_HCCPARAMS1         0x10
 #define XHCI_DBOFF              0x14
 #define XHCI_RTSOFF             0x18
 /* operational registers */
@@ -38,6 +39,7 @@
 #define PORTSC_PR               (1 << 4)
 #define PORTSC_PP               (1 << 9)
 #define CRCR_RCS                (1 << 0)
+#define HCCPARAMS1_CSZ          (1 << 2)
 #define ERDP_EHB                (1 << 3)
 
 #define TRB_C                   (1 << 0)
@@ -53,6 +55,9 @@
 #define CR_ENABLE_SLOT          9
 #define CR_ADDRESS_DEVICE       11
 #define CR_CONFIGURE_ENDPOINT   12
+#define CR_EVALUATE_CONTEXT     13
+#define CR_STOP_ENDPOINT        15
+#define CR_SET_TR_DEQUEUE       16
 #define ER_TRANSFER             32
 #define ER_COMMAND_COMPLETE     33
 #define CC_SUCCESS              1
@@ -74,8 +79,9 @@ typedef struct XHCITest {
     QPCIBus *bus;
     struct qhc hc;
     uint32_t oper, runtime, doorbell;
-    uint64_t dcbaa, cmd_ring, event_ring, input_ctx;
+    uint64_t dcbaa, cmd_ring, event_ring, input_ctx, output_ctx;
     unsigned int cmd_idx, event_idx;
+    unsigned int ctx_size;
     unsigned int port, slot;
 } XHCITest;
 
@@ -259,11 +265,19 @@ static unsigned int xhci_command(XHCITest *x, uint64_t parameter,
     return slot;
 }
 
+/* Address of entry @idx (0 = slot or input control context) of a context */
+static uint64_t xhci_ctx(XHCITest *x, uint64_t ctx, unsigned int idx)
+{
+    return ctx + idx * x->ctx_size;
+}
+
 /*
- * Start qemu-xhci with one USB device, run the controller, enable a slot
- * for the device and fill in the input context for Address Device.
+ * Start qemu-xhci with @ctx_size byte contexts and one USB device, run the
+ * controller, enable a slot for the device and fill in the input context
+ * for Address Device.
  */
-static void xhci_test_init(XHCITest *x, const char *usb_device)
+static void xhci_test_init_ctx(XHCITest *x, unsigned int ctx_size,
+                               const char *usb_device)
 {
     uint64_t erst, ep0_ring;
     unsigned int maxports;
@@ -271,11 +285,14 @@ static void xhci_test_init(XHCITest *x, const char *usb_device)
     memset(x, 0, sizeof(*x));
     /* pit=off: a long clock step would run the i8254 timer all the way */
     x->qts = qtest_initf("-machine pc,pit=off -nodefaults "
-                         "-device qemu-xhci,id=xhci,addr=04.0 %s", usb_device);
+                         "-device qemu-xhci,id=xhci,addr=04.0,context-size=%u "
+                         "%s", ctx_size, usb_device);
     pc_alloc_init(&x->alloc, x->qts, ALLOC_NO_FLAGS);
     x->bus = qpci_new_pc(x->qts, NULL);
     qusb_pci_init_one(x->bus, &x->hc, QPCI_DEVFN(4, 0), 0);
 
+    x->ctx_size = xhci_readl(x, XHCI_HCCPARAMS1) & HCCPARAMS1_CSZ ? 64 : 32;
+    g_assert_cmpuint(x->ctx_size, ==, ctx_size);
     x->oper = qpci_io_readb(x->hc.dev, x->hc.bar, XHCI_CAPLENGTH);
     x->runtime = xhci_readl(x, XHCI_RTSOFF) & ~0x1f;
     x->doorbell = xhci_readl(x, XHCI_DBOFF) & ~0x3;
@@ -313,18 +330,25 @@ static void xhci_test_init(XHCITest *x, const char *usb_device)
     }
 
     x->slot = xhci_command(x, 0, TRB_TYPE(CR_ENABLE_SLOT));
-    qtest_writeq(x->qts, x->dcbaa + 8 * x->slot, xhci_alloc_page(x));
+    x->output_ctx = xhci_alloc_page(x);
+    qtest_writeq(x->qts, x->dcbaa + 8 * x->slot, x->output_ctx);
 
     /* input control context: add slot and ep0 */
     qtest_writel(x->qts, x->input_ctx + 0x04, 0x3);
     /* slot context: one context entry, root hub port */
-    qtest_writel(x->qts, x->input_ctx + 0x20, 1 << 27);
-    qtest_writel(x->qts, x->input_ctx + 0x24, (x->port + 1) << 16);
+    qtest_writel(x->qts, xhci_ctx(x, x->input_ctx, 1), 1 << 27);
+    qtest_writel(x->qts, xhci_ctx(x, x->input_ctx, 1) + 4,
+                 (x->port + 1) << 16);
     /* ep0 context */
     ep0_ring = xhci_alloc_page(x);
-    qtest_writel(x->qts, x->input_ctx + 0x44,
+    qtest_writel(x->qts, xhci_ctx(x, x->input_ctx, 2) + 4,
                  (64 << 16) | (EP_TYPE_CONTROL << 3));
-    qtest_writeq(x->qts, x->input_ctx + 0x48, ep0_ring | 1);
+    qtest_writeq(x->qts, xhci_ctx(x, x->input_ctx, 2) + 8, ep0_ring | 1);
+}
+
+static void xhci_test_init(XHCITest *x, const char *usb_device)
+{
+    xhci_test_init_ctx(x, 32, usb_device);
 }
 
 /* xhci_test_init(), then bring the device to the Addressed state. */
@@ -341,12 +365,13 @@ static uint64_t xhci_configure_ep(XHCITest *x, unsigned int epid,
                                   unsigned int max_packet)
 {
     uint64_t ring = xhci_alloc_page(x);
-    uint64_t epctx = x->input_ctx + 0x20 * (epid + 1);
+    uint64_t epctx = xhci_ctx(x, x->input_ctx, epid + 1);
 
     qtest_memset(x->qts, x->input_ctx, 0, 0x1000);
     qtest_writel(x->qts, x->input_ctx + 0x04, (1 << epid) | 1);
-    qtest_writel(x->qts, x->input_ctx + 0x20, epid << 27);
-    qtest_writel(x->qts, x->input_ctx + 0x24, (x->port + 1) << 16);
+    qtest_writel(x->qts, xhci_ctx(x, x->input_ctx, 1), epid << 27);
+    qtest_writel(x->qts, xhci_ctx(x, x->input_ctx, 1) + 4,
+                 (x->port + 1) << 16);
     qtest_writel(x->qts, epctx + 0x00, interval << 16);
     qtest_writel(x->qts, epctx + 0x04, (max_packet << 16) | (type << 3));
     qtest_writeq(x->qts, epctx + 0x08, ring | 1);
@@ -528,6 +553,97 @@ static void test_xhci_isoch_ep_type_mismatch(void)
     xhci_test_end(&x);
 }
 
+/*
+ * With 64-byte contexts (HCCPARAMS1.CSZ) every context entry, input and
+ * output alike, is 64 bytes apart. Run the commands that read or write
+ * contexts and check that the controller uses those offsets only.
+ */
+static void test_xhci_context_size_64(void)
+{
+    const uint32_t junk = 0xdeadbeef;
+    uint64_t ring, ep3, deq;
+    uint32_t status, control;
+    unsigned int i;
+    XHCITest x;
+
+    if (!xhci_test_supported("usb-kbd")) {
+        return;
+    }
+
+    xhci_test_init_ctx(&x, 64, "-device usb-kbd");
+    /* where 32-byte contexts would have the slot context */
+    qtest_writel(x.qts, x.input_ctx + 0x20, junk);
+    xhci_command(&x, x.input_ctx,
+                 TRB_TYPE(CR_ADDRESS_DEVICE) | (x.slot << 24));
+    /* slot context: Addressed (2) with the slot's USB address */
+    g_assert_cmphex(qtest_readl(x.qts, x.output_ctx + 0x0c), ==,
+                    (2 << 27) | x.slot);
+    /* ep0 context: Running, max packet size 64 */
+    g_assert_cmphex(qtest_readl(x.qts, xhci_ctx(&x, x.output_ctx, 1)) & 7,
+                    ==, 1);
+    g_assert_cmphex(qtest_readl(x.qts, xhci_ctx(&x, x.output_ctx, 1) + 4)
+                    >> 16, ==, 64);
+    /* the upper halves are reserved and stay untouched */
+    for (i = 0x20; i < 0x40; i += 4) {
+        g_assert_cmphex(qtest_readl(x.qts, x.output_ctx + i), ==, 0);
+        g_assert_cmphex(qtest_readl(x.qts, x.output_ctx + 0x40 + i), ==, 0);
+    }
+
+    /* Evaluate Context: ep0 max packet size 8 */
+    qtest_memset(x.qts, x.input_ctx, 0, 0x1000);
+    qtest_writel(x.qts, x.input_ctx + 0x04, 0x2);
+    qtest_writel(x.qts, xhci_ctx(&x, x.input_ctx, 2) + 4,
+                 (8 << 16) | (EP_TYPE_CONTROL << 3));
+    qtest_writel(x.qts, x.input_ctx + 0x40 + 4, junk);
+    xhci_command(&x, x.input_ctx,
+                 TRB_TYPE(CR_EVALUATE_CONTEXT) | (x.slot << 24));
+    g_assert_cmphex(qtest_readl(x.qts, xhci_ctx(&x, x.output_ctx, 1) + 4)
+                    >> 16, ==, 8);
+
+    /* Configure Endpoint: the keyboard's interrupt IN endpoint */
+    ring = xhci_configure_ep(&x, 3, EP_TYPE_INTR_IN, 3, 8);
+    ep3 = xhci_ctx(&x, x.output_ctx, 3);
+    g_assert_cmphex(qtest_readl(x.qts, ep3) & 7, ==, 1);
+    g_assert_cmphex(qtest_readl(x.qts, ep3 + 4), ==,
+                    (8 << 16) | (EP_TYPE_INTR_IN << 3));
+    g_assert_cmphex(qtest_readq(x.qts, ep3 + 8), ==, ring | 1);
+    /* Configured (3), three context entries */
+    g_assert_cmphex(qtest_readl(x.qts, x.output_ctx + 0x0c) >> 27, ==, 3);
+    g_assert_cmphex(qtest_readl(x.qts, x.output_ctx) >> 27, ==, 3);
+    /* nothing at the 32-byte offset of ep 3 */
+    g_assert_cmphex(qtest_readl(x.qts, x.output_ctx + 0x20 * 3 + 4), ==, 0);
+
+    /* a key press travels through the endpoint */
+    qtest_qmp_assert_success(x.qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'key', 'data': {'down': true, "
+        "'key': {'type': 'qcode', 'data': 'a'}}}]}}");
+    xhci_write_trb(&x, ring, xhci_alloc_page(&x), 8,
+                   TRB_TYPE(TR_NORMAL) | TRB_TR_IOC | TRB_C);
+    xhci_writel(&x, x.doorbell + 4 * x.slot, 3);
+    qtest_clock_step(x.qts, 64 * XHCI_MICROFRAME_NS);
+    g_assert_true(xhci_next_event(&x, &status, &control));
+    g_assert_cmpuint(TRB_GET_TYPE(control), ==, ER_TRANSFER);
+    g_assert_cmpuint(TRB_GET_CCODE(status), ==, CC_SUCCESS);
+
+    /* Stop Endpoint: Stopped (3), dequeue pointer after the TD */
+    xhci_command(&x, 0, TRB_TYPE(CR_STOP_ENDPOINT) | (x.slot << 24) |
+                 (3 << 16));
+    g_assert_cmphex(qtest_readl(x.qts, ep3) & 7, ==, 3);
+    g_assert_cmphex(qtest_readq(x.qts, ep3 + 8), ==, (ring + 16) | 1);
+
+    /* Set TR Dequeue Pointer */
+    deq = xhci_alloc_page(&x);
+    xhci_command(&x, deq | 1, TRB_TYPE(CR_SET_TR_DEQUEUE) | (x.slot << 24) |
+                 (3 << 16));
+    g_assert_cmphex(qtest_readq(x.qts, ep3 + 8), ==, deq | 1);
+    g_assert_cmphex(qtest_readl(x.qts, ep3) & 7, ==, 3);
+
+    g_assert_cmphex(xhci_readl(&x, x.oper + XHCI_USBSTS) &
+                    (USBSTS_HCH | USBSTS_HCE), ==, 0);
+    xhci_test_end(&x);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -550,6 +666,7 @@ int main(int argc, char **argv)
                    test_xhci_intr_mfindex_32bit);
     qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                    test_xhci_isoch_ep_type_mismatch);
+    qtest_add_func("/xhci/pci/context-size-64", test_xhci_context_size_64);
 
     qtest_start("-device nec-usb-xhci,id=xhci"
                 " -drive id=drive0,if=none,file=null-co://,"
