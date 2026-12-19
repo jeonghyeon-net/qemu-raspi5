@@ -150,6 +150,9 @@ typedef struct TexInfo {
     uint32_t width, height, depth;      /* level 0, texels */
     uint32_t array_stride;
     bool is_3d, raster;
+    bool rgba8;                 /* sample_rgba8() can sample it */
+    bool swizzled;              /* swz is not the identity */
+    uint8_t swz[4];             /* source of each channel, 4: 0, 5: 1 */
     unsigned nlevels;
     TexLevel lv[MAX_LEVELS + 1];
 } TexInfo;
@@ -695,6 +698,62 @@ static void sample_level(V3DQPU *q, const TexInfo *ti, const Sampler *sm,
     }
 }
 
+/*
+ * sample_level() for the most common textures: 2D RGBA8 without sRGB
+ * decoding, border colours, comparison or gathering.  The arithmetic is
+ * the same.
+ */
+static void sample_rgba8(V3DQPU *q, const TexInfo *ti, const Sampler *sm,
+                         unsigned level, bool linear, float u, float v,
+                         int layer, Texel *o)
+{
+    const TexLevel *l = &ti->lv[level];
+    int lw = minify(ti->width, level), lh = minify(ti->height, level);
+    int z = MIN(MAX(layer, 0), (int)ti->depth * 6);
+    uint32_t base = l->addr + z * ti->array_stride;
+    bool border;
+
+    if (!linear) {
+        int x = wrap_coord((int)floorf(u), lw, sm->ss.wrap_s, &border);
+        int y = wrap_coord((int)floorf(v), lh, sm->ss.wrap_t, &border);
+        const uint8_t *p = v3d_mem_ro(q->mem, base +
+                                      v3d_tiled_offset4(l->layout, x, y,
+                                                        l->stride, l->mb_h));
+        for (int c = 0; c < 4; c++) {
+            o->f[c] = unorm_f(p[c], 8);
+        }
+        return;
+    }
+
+    float fu = u - 0.5f, fv = v - 0.5f;
+    int x0 = (int)floorf(fu), y0 = (int)floorf(fv);
+    float a = fu - x0, b = fv - y0;
+    int x[2] = {
+        wrap_coord(x0, lw, sm->ss.wrap_s, &border),
+        wrap_coord(x0 + 1, lw, sm->ss.wrap_s, &border),
+    };
+    int y[2] = {
+        wrap_coord(y0, lh, sm->ss.wrap_t, &border),
+        wrap_coord(y0 + 1, lh, sm->ss.wrap_t, &border),
+    };
+    uint8_t raw[16];
+    Texel t[4];
+
+    for (int i = 0; i < 4; i++) {
+        memcpy(raw + i * 4,
+               v3d_mem_ro(q->mem, base +
+                          v3d_tiled_offset4(l->layout, x[i & 1], y[i >> 1],
+                                            l->stride, l->mb_h)), 4);
+    }
+    for (int i = 0; i < 16; i++) {
+        t[i >> 2].f[i & 3] = unorm_f(raw[i], 8);
+    }
+    for (int c = 0; c < 4; c++) {
+        o->f[c] = (t[0].f[c] * (1 - a) + t[1].f[c] * a) * (1 - b) +
+                  (t[2].f[c] * (1 - a) + t[3].f[c] * a) * b;
+    }
+}
+
 /* Cube face selection (GL table 8.19); returns the face, s/t in [0, 1] */
 static unsigned cube_face(float x, float y, float z, float *s, float *t)
 {
@@ -726,37 +785,37 @@ static unsigned cube_face(float x, float y, float z, float *s, float *t)
     return face;
 }
 
-static void apply_swizzle(const TexInfo *ti, bool is_int, Texel *t)
+static void swizzle_setup(TexInfo *ti)
 {
     const struct V3D71_TEXTURE_SHADER_STATE *ts = &ti->ts;
     unsigned sw[4] = { ts->swizzle_r, ts->swizzle_g, ts->swizzle_b,
                        ts->swizzle_a };
-    uint32_t in[4], out[4];
 
-    memcpy(in, t->u, sizeof(in));
-    if (ts->reverse) {
-        uint32_t tmp[4] = { in[3], in[2], in[1], in[0] };
-        memcpy(in, tmp, sizeof(in));
-    }
-    if (ts->r_b_swap) {
-        uint32_t tmp = in[0];
-        in[0] = in[2];
-        in[2] = tmp;
-    }
+    ti->swizzled = false;
     for (int c = 0; c < 4; c++) {
-        switch (sw[c]) {
-        case 0:
-            out[c] = 0;
-            break;
-        case 1:
-            out[c] = is_int ? 1 : v3d_fui(1.0f);
-            break;
-        default:
-            out[c] = in[(sw[c] - 2) & 3];
-            break;
+        if (sw[c] < 2) {
+            ti->swz[c] = 4 + sw[c];
+        } else {
+            unsigned i = (sw[c] - 2) & 3;
+            if (ts->r_b_swap && !(i & 1)) {
+                i ^= 2;
+            }
+            ti->swz[c] = ts->reverse ? 3 - i : i;
         }
+        ti->swizzled |= ti->swz[c] != c;
     }
-    memcpy(t->u, out, sizeof(out));
+}
+
+static void apply_swizzle(const TexInfo *ti, bool is_int, Texel *t)
+{
+    uint32_t in[6];
+
+    memcpy(in, t->u, sizeof(t->u));
+    in[4] = 0;
+    in[5] = is_int ? 1 : v3d_fui(1.0f);
+    for (int c = 0; c < 4; c++) {
+        t->u[c] = in[ti->swz[c]];
+    }
 }
 
 /* Decoded texture states, per thread (the layouts are costly to compute) */
@@ -802,11 +861,26 @@ static const TexInfo *load_tex(V3DQPU *q, uint32_t addr, bool is_3d)
                       ti->ts.texture_type);
     }
     tex_layout(ti);
+    swizzle_setup(ti);
+    ti->rgba8 = ti->fmt.kind == TK_UNORM && ti->fmt.bits == 8 &&
+                ti->fmt.nc == 4 && !ti->raster && !ti->is_3d &&
+                !ti->ts.flip_texture_x_axis && !ti->ts.flip_texture_y_axis;
     e->valid = true;
     e->is_3d = is_3d;
     memcpy(e->raw, buf, sizeof(buf));
     return ti;
 }
+
+/* Unpacked sampler state and lookup configuration, per thread */
+typedef struct SamplerCache {
+    bool valid, c2_valid;
+    uint8_t raw[V3D71_SAMPLER_STATE_length];
+    uint32_t p2;
+    struct V3D71_SAMPLER_STATE ss;
+    struct V3D71_TMU_CONFIG_PARAMETER_2 c2;
+} SamplerCache;
+
+static __thread SamplerCache sampler_cache;
 
 static void push_result(V3DQPU *q, const Texel *res, bool is_int,
                         uint32_t words, bool out32)
@@ -892,17 +966,29 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
     bool is_int;
     float u[V3D_LANES], v[V3D_LANES], w[V3D_LANES];
     int layer[V3D_LANES];
-    uint8_t b2[4];
+    SamplerCache *sc = &sampler_cache;
 
-    stl_le_p(b2, p2);
-    V3D71_TMU_CONFIG_PARAMETER_2_unpack(b2, &c2);
+    if (!sc->c2_valid || sc->p2 != p2) {
+        uint8_t b2[4];
+
+        stl_le_p(b2, p2);
+        V3D71_TMU_CONFIG_PARAMETER_2_unpack(b2, &sc->c2);
+        sc->p2 = p2;
+        sc->c2_valid = true;
+    }
+    c2 = sc->c2;
     memset(&sm, 0, sizeof(sm));
     sm.out32 = p1 & 1;
     sm.unnormalized = p1 & 2;
     if (p1 & ~0x7u) {
         uint8_t buf[V3D71_SAMPLER_STATE_length];
         v3d_mem_read(q->mem, p1 & ~0x7u, buf, sizeof(buf));
-        V3D71_SAMPLER_STATE_unpack(buf, &sm.ss);
+        if (!sc->valid || memcmp(sc->raw, buf, sizeof(buf))) {
+            V3D71_SAMPLER_STATE_unpack(buf, &sc->ss);
+            memcpy(sc->raw, buf, sizeof(buf));
+            sc->valid = true;
+        }
+        sm.ss = sc->ss;
     } else {
         sm.ss.mag_filter_nearest = sm.ss.min_filter_nearest = true;
         sm.ss.mip_filter_nearest = true;
@@ -941,6 +1027,11 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
 
     unsigned maxl = MIN(ti->ts.max_level, ti->nlevels - 1);
     unsigned basel = MIN(ti->ts.base_level, maxl);
+    bool rgba8 = ti->rgba8 && !sm.srgb && !c2.gather_mode &&
+                 !(t->written & V3D_TMU_W_DREF) &&
+                 sm.ss.wrap_s != 3 && sm.ss.wrap_t != 3;
+    float quad_lod = 0.0f;      /* of the quad auto_quad */
+    int auto_quad = -1;
     for (int l = 0; l < V3D_LANES; l++) {
         Texel *o = &res[l];
         int ox = c2.offset_s, oy = c2.offset_t, oz = c2.offset_r;
@@ -979,12 +1070,17 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
                 lod = v3d_uif(t->b[l]);
             } else if (q->stage == V3D_STAGE_FS && !c2.disable_autolod) {
                 int b0 = l & ~3;
-                float dsx = (u[b0 + 1] - u[b0]) * sw;
-                float dtx = (v[b0 + 1] - v[b0]) * sh;
-                float dsy = (u[b0 + 2] - u[b0]) * sw;
-                float dty = (v[b0 + 2] - v[b0]) * sh;
-                float rho2 = MAX(dsx * dsx + dtx * dtx, dsy * dsy + dty * dty);
-                lod = rho2 > 0.0f ? 0.5f * log2f(rho2) : -100.0f;
+                if (auto_quad != b0) {
+                    float dsx = (u[b0 + 1] - u[b0]) * sw;
+                    float dtx = (v[b0 + 1] - v[b0]) * sh;
+                    float dsy = (u[b0 + 2] - u[b0]) * sw;
+                    float dty = (v[b0 + 2] - v[b0]) * sh;
+                    float rho2 = MAX(dsx * dsx + dtx * dtx,
+                                     dsy * dsy + dty * dty);
+                    quad_lod = rho2 > 0.0f ? 0.5f * log2f(rho2) : -100.0f;
+                    auto_quad = b0;
+                }
+                lod = quad_lod;
                 if (t->written & V3D_TMU_W_B) {
                     lod += v3d_uif(t->b[l]);
                 }
@@ -1024,6 +1120,11 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
                 float uu = sm.unnormalized ? u[l] : u[l] * lw;
                 float vv = sm.unnormalized ? v[l] : v[l] * lh;
                 float ww = sm.unnormalized ? w[l] : w[l] * ld;
+                if (rgba8) {
+                    sample_rgba8(q, ti, &sm, lev, linear, uu + ox, vv + oy,
+                                 layer[l], pass ? &tb : &ta);
+                    continue;
+                }
                 sample_level(q, ti, &sm, lev, linear, uu + ox, vv + oy,
                              ww + oz, layer[l], has_dref, dref, gather,
                              pass ? &tb : &ta);
@@ -1040,7 +1141,7 @@ void v3d_tmu_texture(V3DQPU *q, uint32_t waddr, uint16_t lanes,
                 o->f[3] = 1.0f;
             }
         }
-        if (!c2.gather_mode) {
+        if (!c2.gather_mode && ti->swizzled) {
             apply_swizzle(ti, is_int, o);
         }
     }

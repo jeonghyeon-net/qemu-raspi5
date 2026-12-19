@@ -200,6 +200,16 @@ void v3d_mem_init(V3DMem *m, BCM2712V3DState *s, const V3DJob *job);
 void v3d_mem_finish(V3DMem *m);
 /* Host pointer to va; valid up to the end of its 4 KiB page */
 uint8_t *v3d_mem_page(V3DMem *m, uint32_t va, bool write);
+/* v3d_mem_page() for reading, inline for pages seen before */
+static inline const uint8_t *v3d_mem_ro(V3DMem *m, uint32_t va)
+{
+    unsigned idx = (va >> 12) % V3D_MEM_FAST;
+
+    if (likely(m->fast[idx].tag == (va >> 12) + 1)) {
+        return m->fast[idx].host + (va & 0xfff);
+    }
+    return v3d_mem_page(m, va, false);
+}
 void v3d_mem_read(V3DMem *m, uint32_t va, void *buf, uint32_t len);
 void v3d_mem_write(V3DMem *m, uint32_t va, const void *buf, uint32_t len);
 
