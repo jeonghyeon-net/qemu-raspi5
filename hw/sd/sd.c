@@ -1116,6 +1116,16 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
     }
 }
 
+/* Erased blocks read as zeros: DATA_STAT_AFTER_ERASE is 0 in the SCR */
+static void sd_blk_erase(SDState *sd, uint64_t addr, uint64_t len)
+{
+    addr += sd_part_offset(sd);
+    if (!sd->blk || blk_pwrite_zeroes(sd->blk, addr, len,
+                                      BDRV_REQ_MAY_UNMAP) < 0) {
+        fprintf(stderr, "sd_blk_erase: write error on host side\n");
+    }
+}
+
 static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
                            unsigned int num_blocks, uint8_t *mac)
 {
@@ -1307,8 +1317,7 @@ static void sd_erase(SDState *sd)
     uint64_t erase_end = sd->erase_end;
     bool sdsc = true;
     uint64_t wpnum;
-    uint64_t erase_addr;
-    int erase_len = 1 << HWBLOCK_SHIFT;
+    uint64_t erase_addr, erase_len;
 
     trace_sdcard_erase(sd->erase_start, sd->erase_end);
     if (sd->erase_start == INVALID_ADDRESS
@@ -1337,11 +1346,21 @@ static void sd_erase(SDState *sd)
     sd->erase_end = INVALID_ADDRESS;
     sd->csd[14] |= 0x40;
 
-    memset(sd->data, 0xff, erase_len);
-    for (erase_addr = erase_start; erase_addr <= erase_end;
+    if (erase_start > erase_end) {
+        return;
+    }
+    /* The last block is erased as well */
+    erase_end = erase_start + QEMU_ALIGN_DOWN(erase_end - erase_start,
+                                              1 << HWBLOCK_SHIFT);
+    erase_end = MIN(erase_end + (1 << HWBLOCK_SHIFT), sd->size);
+
+    for (erase_addr = erase_start; erase_addr < erase_end;
          erase_addr += erase_len) {
+        erase_len = erase_end - erase_addr;
         if (sdsc) {
             /* Only SDSC cards support write protect groups */
+            erase_len = MIN(erase_len,
+                            WPGROUP_SIZE - erase_addr % WPGROUP_SIZE);
             wpnum = sd_addr_to_wpnum(erase_addr);
             assert(wpnum < sd->wp_group_bits);
             if (test_bit(wpnum, sd->wp_group_bmap)) {
@@ -1349,7 +1368,7 @@ static void sd_erase(SDState *sd)
                 continue;
             }
         }
-        sd_blk_write(sd, erase_addr, erase_len);
+        sd_blk_erase(sd, erase_addr, erase_len);
     }
 }
 
