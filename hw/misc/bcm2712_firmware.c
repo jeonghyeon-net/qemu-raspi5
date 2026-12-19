@@ -216,7 +216,7 @@ static const struct {
 /* Voltages, GET_VOLTAGE ids (microvolts); core follows DVFS */
 static const uint32_t bcm2712_fw_volts[] = {
     [0] = 0,
-    [1] = 873200,       /* core */
+    [1] = 0,            /* core: bcm2712_fw_vcore() */
     [2] = 600000,       /* sdram_c */
     [3] = 1100000,      /* sdram_p */
     [4] = 600000,       /* sdram_i */
@@ -692,22 +692,27 @@ static bool bcm2712_fw_rev_1_1(BCM2712FirmwareState *s)
     return (s->board_rev & 0xf) >= 1;
 }
 
-/* A config.txt setting in MHz, within what the firmware accepts */
-static uint32_t bcm2712_fw_setting_mhz(BCM2712FirmwareState *s,
-                                       const char *key, uint32_t dflt)
+int64_t bcm2712_firmware_setting(BCM2712FirmwareState *s, const char *key,
+                                 int64_t dflt)
 {
     int64_t n;
 
     for (gint i = s->settings ? s->settings->len - 2 : -1; i >= 0; i -= 2) {
         if (!strcmp(g_ptr_array_index(s->settings, i), key)) {
-            if (qemu_strtoi64(g_ptr_array_index(s->settings, i + 1), NULL,
-                              0, &n) == 0 && n >= 100 && n <= 4000) {
-                return MHZ(n);
-            }
-            break;
+            return qemu_strtoi64(g_ptr_array_index(s->settings, i + 1), NULL,
+                                 0, &n) ? dflt : n;
         }
     }
     return dflt;
+}
+
+/* A config.txt setting in MHz, within what the firmware accepts */
+static uint32_t bcm2712_fw_setting_mhz(BCM2712FirmwareState *s,
+                                       const char *key, uint32_t dflt)
+{
+    int64_t n = bcm2712_firmware_setting(s, key, -1);
+
+    return n >= 100 && n <= 4000 ? MHZ(n) : dflt;
 }
 
 /*
@@ -730,19 +735,61 @@ static uint32_t bcm2712_fw_clock_max(BCM2712FirmwareState *s, int clk)
 }
 
 /*
- * VDD_CORE follows the ARM clock (DVFS): 0.72 V at arm_freq_min, as an
- * idle Pi 5 reports, up to the 0.8732 V recorded at 2.4 GHz.
+ * AVS, as a Pi 5 logs it ("avs_2712: AVS pred 8974 897400 temp 46073",
+ * "over-voltage idle: 0 avs: 137400 delta: 50000"): vpred is the core
+ * voltage, in 0.1 mV, the chip's ring oscillators predict it needs at the
+ * 2.4 GHz turbo clock, over_voltage_avs that voltage above 760 mV (true of
+ * all 36 public get_config dumps).
  */
-#define VCORE_MIN_UV            720000
-#define VCORE_MAX_UV            873200
+#define AVS_VPRED               BCM2712_FW_AVS_VPRED
+#define AVS_BASE_UV             760000
+#define AVS_TURBO_MHZ           2400
+
+static int32_t bcm2712_fw_avs_offset(void)
+{
+    return AVS_VPRED * 100 - AVS_BASE_UV;
+}
+
+/*
+ * VDD_CORE follows the ARM clock (DVFS): the predicted voltage at 2.4 GHz
+ * plus over_voltage_delta, 14.7 mV more per 100 MHz above that (less
+ * below), not under the 0.75 V idle voltage (plus over_voltage_idle) nor
+ * over the 1.0 V the firmware allows.  An idle 2026 Pi 5 reads 0.7500 V
+ * at 1.5 GHz and 0.8663 V at 2.4 GHz (firmware#2028); one predicting
+ * 9348 read 0.8021 V at 1.5 GHz (DietPi#6676), which gives the slope;
+ * arm_freq=2800 with over_voltage_delta=50000 reads 1.0000 V on the
+ * reference board, as arm_freq=3200 with 500000 does (firmware#1876).
+ */
+#define VCORE_UV_PER_MHZ        147
+#define VCORE_IDLE_UV           750000
+#define VCORE_MAX_UV            1000000
+
+static uint32_t bcm2712_fw_vcore_at(BCM2712FirmwareState *s, uint64_t hz)
+{
+    int64_t uv = AVS_VPRED * 100 +
+                 bcm2712_firmware_setting(s, "over_voltage_delta", 0) +
+                 ((int64_t)(hz / MHZ(1)) - AVS_TURBO_MHZ) * VCORE_UV_PER_MHZ;
+
+    uv = MAX(uv, VCORE_IDLE_UV +
+                 bcm2712_firmware_setting(s, "over_voltage_idle", 0));
+    return MIN(MAX(uv, 0), VCORE_MAX_UV);
+}
 
 static uint32_t bcm2712_fw_vcore(BCM2712FirmwareState *s)
 {
-    uint64_t lo = bcm2712_fw_clocks[CLK_ARM].min;
-    uint64_t hi = MAX(bcm2712_fw_clock_max(s, CLK_ARM), lo + 1);
-    uint64_t f = MIN(MAX(s->clk_rate[CLK_ARM], lo), hi);
+    return bcm2712_fw_vcore_at(s, s->clk_rate[CLK_ARM]);
+}
 
-    return VCORE_MIN_UV + (f - lo) * (VCORE_MAX_UV - VCORE_MIN_UV) / (hi - lo);
+/*
+ * VDD_CORE current, microamps: a floor plus a part following voltage
+ * times clock, through an idle Pi 5 at 0.72 V and 1.5 GHz drawing
+ * 0.714 A (pmic_read_adc gist) and the reference board at 1.0 V and
+ * 2.8 GHz drawing 1.09-1.18 A.
+ */
+static uint32_t bcm2712_fw_vcore_ua(BCM2712FirmwareState *s)
+{
+    return 440000 + (uint64_t)bcm2712_fw_vcore(s) *
+                    (s->clk_rate[CLK_ARM] / MHZ(1)) * 2535 / 10000000;
 }
 
 /*
@@ -834,7 +881,7 @@ static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
         { "isp_freq_min", bcm2712_fw_clocks[CLK_ISP].min / MHZ(1) },
         { "mask_gpu_interrupt1", 16418 },
         { "max_framebuffers", 1 },
-        { "over_voltage_avs", 110100 },
+        { "over_voltage_avs", bcm2712_fw_avs_offset() },
         { "pause_burst_frames", 1 },
         { "pciex4_reset", 1 },
         /* 1500 on revision 1.1 boards, 600 on the first ones */
@@ -845,8 +892,8 @@ static GTree *bcm2712_fw_int_defaults(BCM2712FirmwareState *s)
         { "usb_max_current_enable", 1 },
         { "v3d_freq", bcm2712_fw_clock_max(s, CLK_V3D) / MHZ(1) },
         { "v3d_freq_min", bcm2712_fw_clocks[CLK_V3D].min / MHZ(1) },
-        { "vpred", 8701 },
-        { "vpred_max", 8701 },
+        { "vpred", AVS_VPRED },
+        { "vpred_max", AVS_VPRED },
         { "hdmi_force_cec_address:0", 65535 },
         { "hdmi_force_cec_address:1", 65535 },
     };
@@ -940,53 +987,71 @@ static int32_t bcm2712_fw_config(BCM2712FirmwareState *s, GString *out,
     return 0;
 }
 
-/* PMIC ADC channels as "vcgencmd pmic_read_adc" lists them (Pi 5 doc) */
-enum { ADC_VDD_CORE_V = 19 };
+/*
+ * PMIC ADC channels as "vcgencmd pmic_read_adc" lists them (Pi 5 doc),
+ * in units of 10 nA / 10 nV as it prints them, read on the reference
+ * board idle; VDD_CORE follows the model above.
+ */
+enum { ADC_VDD_CORE_A = 7, ADC_VDD_CORE_V = 19 };
 static const struct {
     const char *name;
     bool volt;
     int chan;
-    uint32_t micro;             /* microamps or microvolts */
+    uint32_t value;
 } bcm2712_fw_pmic_adc[] = {
-    { "3V7_WL_SW_A", false, 0,  94665 },
-    { "3V3_SYS_A",   false, 1,  54652 },
-    { "1V8_SYS_A",   false, 2,  160052 },
-    { "DDR_VDD2_A",  false, 3,  24419 },
+    { "3V7_WL_SW_A", false, 0,  10540040 },
+    { "3V3_SYS_A",   false, 1,  10832820 },
+    { "1V8_SYS_A",   false, 2,  15419700 },
+    { "DDR_VDD2_A",  false, 3,  487965 },
     { "DDR_VDDQ_A",  false, 4,  0 },
-    { "1V1_SYS_A",   false, 5,  175667 },
-    { "0V8_SW_A",    false, 6,  268380 },
-    { "VDD_CORE_A",  false, 7,  517940 },
-    { "3V3_DAC_A",   false, 17, 0 },
-    { "3V3_ADC_A",   false, 18, 488 },
-    { "0V8_AON_A",   false, 16, 2930 },
-    { "HDMI_A",      false, 22, 25763 },
-    { "3V7_WL_SW_V", true,  8,  3706272 },
-    { "3V3_SYS_V",   true,  9,  3311889 },
-    { "1V8_SYS_V",   true,  10, 1802684 },
-    { "DDR_VDD2_V",  true,  11, 1113552 },
-    { "DDR_VDDQ_V",  true,  12, 605493 },
-    { "1V1_SYS_V",   true,  13, 1110255 },
-    { "0V8_SW_V",    true,  14, 804028 },
-    { "VDD_CORE_V",  true,  15, 0 },        /* follows DVFS */
-    { "3V3_DAC_V",   true,  20, 3314099 },
-    { "3V3_ADC_V",   true,  21, 3307689 },
-    { "0V8_AON_V",   true,  19, 801464 },
-    { "HDMI_V",      true,  23, 5066540 },
-    { "EXT5V_V",     true,  24, 5067880 },
-    { "BATT_V",      true,  25, 854 },
+    { "1V1_SYS_A",   false, 5,  18445080 },
+    { "0V8_SW_A",    false, 6,  27228450 },
+    { "VDD_CORE_A",  false, 7,  0 },
+    { "3V3_DAC_A",   false, 17, 97680 },
+    { "3V3_ADC_A",   false, 18, 61050 },
+    { "0V8_AON_A",   false, 16, 366300 },
+    { "HDMI_A",      false, 22, 1758240 },
+    { "3V7_WL_SW_V", true,  8,  370348800 },
+    { "3V3_SYS_V",   true,  9,  331931300 },
+    { "1V8_SYS_V",   true,  10, 182124300 },
+    { "DDR_VDD2_V",  true,  11, 110805800 },
+    { "DDR_VDDQ_V",  true,  12, 60769170 },
+    { "1V1_SYS_V",   true,  13, 110476100 },
+    { "0V8_SW_V",    true,  14, 79963290 },
+    { "VDD_CORE_V",  true,  15, 0 },
+    { "3V3_DAC_V",   true,  20, 331501500 },
+    { "3V3_ADC_V",   true,  21, 331501500 },
+    { "0V8_AON_V",   true,  19, 80117140 },
+    { "HDMI_V",      true,  23, 509200000 },
+    { "EXT5V_V",     true,  24, 509200000 },
+    { "BATT_V",      true,  25, 598290 },
 };
+
+/*
+ * VDD_CORE as the ADC reads it: a little above the set point (1.0006 to
+ * 1.0020 V for 1.0 V), in steps of 268.6203 uV (1.00061, 1.00087800...),
+ * its current in steps of 8.93 mA (1.08946, 1.12518 A...).
+ */
+static uint64_t bcm2712_fw_adc_step(uint64_t v, uint64_t step, uint64_t div)
+{
+    return (v * div + step / 2) / step * step / div;
+}
 
 static void bcm2712_fw_pmic_line(BCM2712FirmwareState *s, GString *out, int i)
 {
-    /* the ADC reads the regulator a little above its set point */
-    uint32_t micro = i == ADC_VDD_CORE_V ? bcm2712_fw_vcore(s) + 1330 :
-                     bcm2712_fw_pmic_adc[i].micro;
+    uint64_t v = bcm2712_fw_pmic_adc[i].value;
 
+    if (i == ADC_VDD_CORE_V) {
+        v = bcm2712_fw_adc_step(bcm2712_fw_vcore(s) + 1330, 2686203, 10000) *
+            100;
+    } else if (i == ADC_VDD_CORE_A) {
+        v = bcm2712_fw_adc_step(bcm2712_fw_vcore_ua(s), 8930, 1) * 100;
+    }
     g_string_append_printf(out, "%s%12s %s(%d)=", out->len ? "\n" : "",
                            bcm2712_fw_pmic_adc[i].name,
                            bcm2712_fw_pmic_adc[i].volt ? "volt" : "current",
                            bcm2712_fw_pmic_adc[i].chan);
-    bcm2712_fw_fmt_fixed(out, micro, 1000000, 8);
+    bcm2712_fw_fmt_fixed(out, v, 100000000, 8);
     g_string_append_c(out, bcm2712_fw_pmic_adc[i].volt ? 'V' : 'A');
 }
 
@@ -1140,7 +1205,15 @@ static int32_t gencmd_measure_temp(BCM2712FirmwareState *s, GString *out,
     int32_t mc = bcm2712_fw_temperature(s);
 
     if (argc > 1 && !strcmp(argv[1], "pmic")) {
-        mc -= 2700;             /* the PMIC runs a little cooler */
+        /*
+         * The PMIC warms with the VDD_CORE power it converts: 1.6 'C below
+         * the SoC on an idle stock Pi 5 (utils#220, about 0.54 W), 3.5 to
+         * 4.2 'C above it on the reference board at 1.0 V, 1.15 A.
+         */
+        uint64_t uw = (uint64_t)bcm2712_fw_vcore(s) *
+                      bcm2712_fw_vcore_ua(s) / 1000000;
+
+        mc += (int64_t)uw * 8756 / 1000000 - 6363;
     }
     g_string_append(out, "temp=");
     bcm2712_fw_fmt_fixed(out, mc, 1000, 1);
@@ -1256,7 +1329,7 @@ static int32_t gencmd_read_ring_osc(BCM2712FirmwareState *s, GString *out,
         return bcm2712_fw_bad_args(out);
     }
     g_string_append_printf(out, "read_ring_osc(%u)=", n);
-    bcm2712_fw_fmt_fixed(out, (uint64_t)uv * 10520 / VCORE_MAX_UV, 1000, 3);
+    bcm2712_fw_fmt_fixed(out, (uint64_t)uv * 10600 / 1000000, 1000, 3);
     g_string_append(out, "MHz (@");
     bcm2712_fw_fmt_fixed(out, uv, 1000000, 4);
     g_string_append(out, "V) (");
@@ -1553,8 +1626,10 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
     case TAG_GET_MIN_VOLTAGE:
         answer = id >= ARRAY_SIZE(bcm2712_fw_volts) ? 0x80000000 :
                  id != 1 ? bcm2712_fw_volts[id] :
-                 tag == TAG_GET_MIN_VOLTAGE ? VCORE_MIN_UV :
-                 tag == TAG_GET_MAX_VOLTAGE ? VCORE_MAX_UV :
+                 tag == TAG_GET_MIN_VOLTAGE ?
+                 bcm2712_fw_vcore_at(s, bcm2712_fw_clocks[CLK_ARM].min) :
+                 tag == TAG_GET_MAX_VOLTAGE ?
+                 bcm2712_fw_vcore_at(s, bcm2712_fw_clock_max(s, CLK_ARM)) :
                  bcm2712_fw_vcore(s);
         break;
     case TAG_SET_TURBO:

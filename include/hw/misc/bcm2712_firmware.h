@@ -111,6 +111,13 @@ struct BCM2712FirmwareState {
     uint32_t otp_priv[BCM2712_OTP_PRIV_ROWS];
 };
 
+/*
+ * The AVS prediction, 0.1 mV ("vcgencmd get_config vpred"): what the
+ * reference board, a Pi 5 rev 1.1 (D0), predicted on two boots out of
+ * three (9014 on the other one)
+ */
+#define BCM2712_FW_AVS_VPRED    8974
+
 /* The EEPROM's bootconf.txt when none was given */
 #define BCM2712_FW_DEFAULT_BOOTCONF \
     "[all]\nBOOT_UART=1\nPOWER_OFF_ON_HALT=0\nBOOT_ORDER=0xf461\n"
@@ -130,6 +137,10 @@ void bcm2712_firmware_duid(BCM2712FirmwareState *s,
  * reading, or with @avs the AVS prediction's (get_config avs_temp)
  */
 int32_t bcm2712_firmware_boot_temp(BCM2712FirmwareState *s, bool avs);
+
+/* A config.txt integer setting as the firmware read it, or @dflt */
+int64_t bcm2712_firmware_setting(BCM2712FirmwareState *s, const char *key,
+                                 int64_t dflt);
 
 /* Tryboot flag of the boot in progress (for /chosen/bootloader/tryboot) */
 uint32_t bcm2712_firmware_boot_flags(BCM2712FirmwareState *s);

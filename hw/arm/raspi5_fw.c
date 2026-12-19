@@ -542,7 +542,7 @@ static void raspi5_fw_vclog(Raspi5FwBootState *b)
     uint16_t seq = 0;
     uint32_t us = 5421489;              /* the log restarts at ~5.4 s */
     uint32_t rev = fi->board_rev;
-    uint32_t vpred = 8701;              /* as "vcgencmd get_config vpred" */
+    uint32_t vpred = BCM2712_FW_AVS_VPRED;
     MachineState *ms = MACHINE(qdev_get_machine());
     uint32_t dtb_size = ms->fdt ? fdt_totalsize(ms->fdt) : 0, os_ms;
     char hash[41];
@@ -605,8 +605,10 @@ static void raspi5_fw_vclog(Raspi5FwBootState *b)
     LOG(200347, "avs_2712: AVS pred %u %u temp %d", vpred, vpred * 100,
         bcm2712_firmware_boot_temp(fw, true));
     LOG(3610, "vpred %u mV +0", vpred / 10);
-    LOG(4197, "over-voltage idle: 0 avs: %u delta: 0 (0x00000000)",
-        vpred * 100 - 760000);
+    LOG(4197, "over-voltage idle: %" PRId64 " avs: %u delta: %" PRId64
+        " (0x00000000)", bcm2712_firmware_setting(fw, "over_voltage_idle", 0),
+        vpred * 100 - 760000,
+        bcm2712_firmware_setting(fw, "over_voltage_delta", 0));
     if (fi->fb_width) {
         LOG(11195, "FB framebuffer_swap 1");
         LOG(14448, "Select resolution HDMI0/2 hotplug 1 max_mode 2");
