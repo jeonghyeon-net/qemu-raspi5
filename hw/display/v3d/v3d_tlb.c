@@ -647,14 +647,15 @@ static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
 }
 
 /*
- * Move one pixel (tile buffer index idx) to or from memory at va.  A store
- * may pass the colour to write in rc (a multisample resolve).
+ * Move one pixel (tile buffer index idx) to or from memory: wp is where a
+ * store writes its cpp bytes, rp where a load (or a read-modify-write
+ * store) reads them.  A store may pass the colour to write in rc (a
+ * multisample resolve).
  */
-static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
-                       const TileXfer *x0, bool store, int idx, uint32_t va,
+static void xfer_pixel(V3DTile *t, const V3DFrame *f, const TileXfer *xp,
+                       bool store, int idx, uint8_t *wp, const uint8_t *rp,
                        uint32_t cpp, const V3DColor *rc)
 {
-    const TileXfer *xp = x0;
     uint8_t buf[16];
 
     if (xp->buffer < V3D_MAX_RT) {
@@ -669,9 +670,9 @@ static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                 c.u[2] = tmp;
             }
             color_encode(xp->fmt, &c, is_int, buf);
-            v3d_mem_write(mem, va, buf, cpp);
+            memcpy(wp, buf, cpp);
         } else {
-            v3d_mem_read(mem, va, buf, cpp);
+            memcpy(buf, rp, cpp);
             color_decode(xp->fmt, buf, &c, is_int);
             if (xp->rb_swap) {
                 uint32_t tmp = c.u[0];
@@ -700,29 +701,29 @@ static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         case OF_D32F:
             if (do_z) {
                 v = v3d_fui(t->z[idx]);
-                v3d_mem_write(mem, va, &v, 4);
+                memcpy(wp, &v, 4);
             }
             break;
         case OF_D16:
             if (do_z) {
                 uint16_t hv = to_unorm(t->z[idx], 16);
-                v3d_mem_write(mem, va, &hv, 2);
+                memcpy(wp, &hv, 2);
             }
             break;
         case OF_S8:
             if (do_s) {
-                v3d_mem_write(mem, va, &t->st[idx], 1);
+                *wp = t->st[idx];
             }
             break;
         default:        /* d24s8, d24 */
-            v = (do_z && do_s) ? 0 : v3d_ld32(mem, va);
+            v = (do_z && do_s) ? 0 : ldl_le_p(rp);
             if (do_z) {
                 v = (v & 0xff) | to_unorm(t->z[idx], 24) << 8;
             }
             if (do_s) {
                 v = (v & ~0xffu) | t->st[idx];
             }
-            v3d_st32(mem, va, v);
+            stl_le_p(wp, v);
             break;
         }
     } else {
@@ -730,12 +731,12 @@ static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         case OF_D32F:
             if (do_z) {
                 t->z[idx] = v3d_depth_quantize(f->depth_type,
-                                v3d_uif(v3d_ld32(mem, va)));
+                                               v3d_uif(ldl_le_p(rp)));
             }
             break;
         case OF_D16: {
             uint16_t hv;
-            v3d_mem_read(mem, va, &hv, 2);
+            memcpy(&hv, rp, 2);
             if (do_z) {
                 t->z[idx] = v3d_depth_quantize(f->depth_type,
                                 unorm(le16_to_cpu(hv), 16));
@@ -744,11 +745,11 @@ static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         }
         case OF_S8:
             if (do_s) {
-                v3d_mem_read(mem, va, &t->st[idx], 1);
+                t->st[idx] = *rp;
             }
             break;
         default: {
-            uint32_t v = v3d_ld32(mem, va);
+            uint32_t v = ldl_le_p(rp);
             if (do_z) {
                 t->z[idx] = v3d_depth_quantize(f->depth_type,
                                                unorm(v >> 8, 24));
@@ -762,10 +763,47 @@ static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
     }
 }
 
+/* The guest page a load or store is working on, mapped once */
+typedef struct XferPage {
+    uint32_t page;              /* va >> 12, UINT32_MAX when none */
+    uint8_t *w;                 /* stores write here */
+    const uint8_t *r;           /* loads (and depth stores) read here */
+} XferPage;
+
+/* Move one pixel to or from va */
+static void xfer_va(V3DMem *mem, V3DTile *t, const V3DFrame *f,
+                    const TileXfer *x, bool store, int idx, uint32_t va,
+                    uint32_t cpp, const V3DColor *rc, XferPage *pg)
+{
+    uint32_t off = va & 0xfff;
+    bool reads = !store || x->buffer >= V3D_MAX_RT;
+
+    if (off + cpp > 4096) {
+        /* straddles two pages */
+        uint8_t b[16];
+        if (reads) {
+            v3d_mem_read(mem, va, b, cpp);
+        }
+        xfer_pixel(t, f, x, store, idx, b, b, cpp, rc);
+        if (store) {
+            v3d_mem_write(mem, va, b, cpp);
+        }
+        return;
+    }
+    if (pg->page != va >> 12) {
+        pg->page = va >> 12;
+        pg->w = store ? v3d_mem_page(mem, va & ~0xfffu, true) : NULL;
+        pg->r = reads ? v3d_mem_page(mem, va & ~0xfffu, false) : NULL;
+    }
+    xfer_pixel(t, f, x, store, idx, pg->w ? pg->w + off : NULL,
+               pg->r ? pg->r + off : NULL, cpp, rc);
+}
+
 static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                      const uint8_t *packet, bool store)
 {
     TileXfer x;
+    XferPage pg = { .page = UINT32_MAX };
     uint32_t cpp, stride = 0, mb_h = 0;
     uint32_t w = MIN(f->tile_w, f->width > (uint32_t)t->x0 ?
                      f->width - t->x0 : 0);
@@ -784,6 +822,30 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         stride = x.stride_or_ub;
     } else {
         mb_h = x.stride_or_ub;
+    }
+
+    if (!f->msaa && x.decimate != V3D_DECIMATE_MODE_ALL_SAMPLES &&
+        !(x.flip_y && x.height) && x.layout != V3D_LAYOUT_RASTER) {
+        /*
+         * One sample per pixel in a tiled image: go through it a utile at
+         * a time, the pixels of a utile follow each other in memory.
+         */
+        uint32_t uw = v3d_utile_w(cpp), uh = v3d_utile_h(cpp);
+        for (uint32_t by = 0; by < h; by += uh) {
+            for (uint32_t bx = 0; bx < w; bx += uw) {
+                uint32_t base = x.addr +
+                    v3d_tiled_offset(x.layout, cpp, t->x0 + bx, t->y0 + by,
+                                     stride, mb_h);
+                for (uint32_t py = by; py < MIN(by + uh, h); py++) {
+                    for (uint32_t px = bx; px < MIN(bx + uw, w); px++) {
+                        xfer_va(mem, t, f, &x, store, py * V3D_TILE_GRID + px,
+                                base + utile_off(cpp, px - bx, py - by), cpp,
+                                NULL, &pg);
+                    }
+                }
+            }
+        }
+        goto done;
     }
 
     for (uint32_t py = 0; py < h; py++) {
@@ -824,9 +886,10 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
                 if (x.flip_y && x.height) {
                     y = x.height - 1 - y;
                 }
-                xfer_pixel(mem, t, f, &x, store, idx,
-                           x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
-                                                     stride, mb_h), cpp, rc);
+                xfer_va(mem, t, f, &x, store, idx,
+                        x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
+                                                  stride, mb_h), cpp, rc,
+                        &pg);
             }
             if (!store && f->msaa && ns == 1) {
                 /* a single-sampled image fills all samples */
@@ -844,6 +907,7 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         }
     }
 
+done:
     if (store && x.clear_after) {
         if (x.buffer < V3D_MAX_RT) {
             clear_rt(t, f, x.buffer);
