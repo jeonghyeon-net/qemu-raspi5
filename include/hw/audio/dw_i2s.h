@@ -64,6 +64,8 @@ struct DWI2SState {
     uint32_t fifo_depth;
     uint32_t default_rate;
     bool clock_producer;
+    char *in_wav;               /* test bench: the RX wire, 32-bit stereo */
+    char *out_wav;              /* test bench: the TX wire is written here */
 
     /* registers */
     uint32_t ier;
@@ -98,6 +100,11 @@ struct DWI2SState {
     QEMUBH *flush_bh;
     QEMUTimer *clk_timer;       /* paces a direction without a voice */
     int64_t clk_last;
+    int32_t *wav_in;            /* in_wav frames, interleaved */
+    size_t wav_in_frames;
+    size_t wav_in_pos;
+    FILE *wav_out;
+    uint64_t wav_out_frames;
 
     bool irq_level;
     bool tx_req_level;

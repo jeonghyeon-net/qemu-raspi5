@@ -19,6 +19,12 @@
  * samples (callback driven, like the other QEMU sound cards), and the DMA
  * handshake lines follow the FIFO thresholds programmed in TFCR/RFCR.
  *
+ * Test bench: with "in-wav" (a 32-bit stereo PCM WAV file) and/or
+ * "out-wav" set, the instance uses no audio backend.  The RX wire carries
+ * the frames of in-wav (then silence), every frame shifted out of the TX
+ * FIFO is written to out-wav (32-bit stereo), and both directions are
+ * paced together by the virtual clock: sample exact, for driver tests.
+ *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -218,10 +224,53 @@ static void i2s_update(DWI2SState *s)
 /* ---------------------------------------------------------------------- */
 /* Audio backend glue                                                     */
 
+static void i2s_wav_write(DWI2SState *s)
+{
+    uint8_t len[4];
+
+    if (!s->wav_out) {
+        static const uint8_t hdr[44] = {
+            'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E',
+            'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 32, 0, 'd', 'a', 't', 'a',
+        };
+
+        s->wav_out = fopen(s->out_wav, "w+b");
+        if (!s->wav_out || fwrite(hdr, sizeof(hdr), 1, s->wav_out) != 1) {
+            error_report("dw-i2s: cannot write %s", s->out_wav);
+            g_free(s->out_wav);
+            s->out_wav = NULL;
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < s->out_len * 2; i++) {
+        stl_le_p(len, s->outbuf[i]);
+        fwrite(len, 4, 1, s->wav_out);
+    }
+    s->wav_out_frames += s->out_len;
+    /* keep the header valid: rate, byte rate, RIFF and data sizes */
+    fseek(s->wav_out, 4, SEEK_SET);
+    stl_le_p(len, 36 + s->wav_out_frames * FRAME_BYTES);
+    fwrite(len, 4, 1, s->wav_out);
+    fseek(s->wav_out, 24, SEEK_SET);
+    stl_le_p(len, dw_i2s_get_sample_rate(s));
+    fwrite(len, 4, 1, s->wav_out);
+    stl_le_p(len, dw_i2s_get_sample_rate(s) * FRAME_BYTES);
+    fwrite(len, 4, 1, s->wav_out);
+    fseek(s->wav_out, 40, SEEK_SET);
+    stl_le_p(len, s->wav_out_frames * FRAME_BYTES);
+    fwrite(len, 4, 1, s->wav_out);
+    fseek(s->wav_out, 0, SEEK_END);
+    fflush(s->wav_out);
+}
+
 static void i2s_flush_out(DWI2SState *s)
 {
     size_t done = 0, total = s->out_len * FRAME_BYTES;
 
+    if (s->out_wav && s->out_len) {
+        i2s_wav_write(s);
+    }
     if (!s->vo) {
         /* no voice: the frames are shifted out to nowhere */
         s->out_len = 0;
@@ -322,7 +371,15 @@ static void i2s_rx_pump(DWI2SState *s)
             if (!want) {
                 break;
             }
-            if (s->vi) {
+            if (s->wav_in) {
+                size_t n = MIN(want, s->wav_in_frames - s->wav_in_pos);
+
+                memcpy(s->inbuf, s->wav_in + s->wav_in_pos * 2,
+                       n * FRAME_BYTES);
+                memset(s->inbuf + n * 2, 0, (want - n) * FRAME_BYTES);
+                s->wav_in_pos += n;
+                got = want;
+            } else if (s->vi) {
                 got = audio_be_read(s->audio_be, s->vi, s->inbuf,
                                     want * FRAME_BYTES) / FRAME_BYTES;
             } else {
@@ -470,8 +527,10 @@ static void i2s_update_audio(DWI2SState *s)
         .big_endian = HOST_BIG_ENDIAN,
     };
 
+    bool bench = s->in_wav || s->out_wav;
+
     /* (re)open a voice once per rate; without one, i2s_clk_timer_cb paces */
-    if (tx && s->vo_rate != rate && i2s_audio_ready(s)) {
+    if (tx && !bench && s->vo_rate != rate && i2s_audio_ready(s)) {
         if (s->vo && s->out_len) {
             i2s_flush_out(s);
         }
@@ -480,7 +539,7 @@ static void i2s_update_audio(DWI2SState *s)
                                   i2s_out_cb, &as);
         s->vo_rate = rate;
     }
-    if (rx && s->vi_rate != rate && i2s_audio_ready(s)) {
+    if (rx && !bench && s->vi_rate != rate && i2s_audio_ready(s)) {
         trace_dw_i2s_open("in", rate);
         s->vi = audio_be_open_in(s->audio_be, s->vi, "dw-i2s.in", s,
                                  i2s_in_cb, &as);
@@ -925,6 +984,46 @@ static void i2s_reset_hold(Object *obj, ResetType type)
     i2s_update(s);
 }
 
+/* in-wav: a PCM (or extensible PCM) WAV file, 2 channels, 32 bits */
+static bool i2s_load_wav(DWI2SState *s, Error **errp)
+{
+    g_autofree uint8_t *buf = NULL;
+    size_t len, pos = 12;
+    bool fmt_ok = false;
+
+    if (!g_file_get_contents(s->in_wav, (char **)&buf, &len, NULL) ||
+        len < 12 || memcmp(buf, "RIFF", 4) || memcmp(buf + 8, "WAVE", 4)) {
+        error_setg(errp, "dw-i2s: in-wav: cannot read WAV file %s",
+                   s->in_wav);
+        return false;
+    }
+    while (pos + 8 <= len) {
+        uint32_t n = ldl_le_p(buf + pos + 4);
+
+        if (n > len - pos - 8) {
+            n = len - pos - 8;
+        }
+        if (!memcmp(buf + pos, "fmt ", 4) && n >= 16) {
+            uint16_t tag = lduw_le_p(buf + pos + 8);
+
+            fmt_ok = (tag == 1 || tag == 0xfffe) &&
+                     lduw_le_p(buf + pos + 10) == 2 &&
+                     lduw_le_p(buf + pos + 22) == 32;
+        } else if (!memcmp(buf + pos, "data", 4) && fmt_ok) {
+            s->wav_in_frames = n / FRAME_BYTES;
+            s->wav_in = g_new(int32_t, s->wav_in_frames * 2);
+            for (size_t i = 0; i < s->wav_in_frames * 2; i++) {
+                s->wav_in[i] = ldl_le_p(buf + pos + 8 + i * 4);
+            }
+            return true;
+        }
+        pos += 8 + n + (n & 1);
+    }
+    error_setg(errp, "dw-i2s: in-wav: %s is not 32-bit stereo PCM",
+               s->in_wav);
+    return false;
+}
+
 static void i2s_realize(DeviceState *dev, Error **errp)
 {
     DWI2SState *s = DW_I2S(dev);
@@ -940,6 +1039,9 @@ static void i2s_realize(DeviceState *dev, Error **errp)
         return;
     }
     if (s->audio_be && !audio_be_check(&s->audio_be, errp)) {
+        return;
+    }
+    if (s->in_wav && !i2s_load_wav(s, errp)) {
         return;
     }
     s->ext_rate = s->default_rate;
@@ -1033,6 +1135,8 @@ static const Property i2s_properties[] = {
     DEFINE_PROP_UINT32("fifo-depth", DWI2SState, fifo_depth, 16),
     DEFINE_PROP_UINT32("sample-rate", DWI2SState, default_rate, 48000),
     DEFINE_PROP_BOOL("clock-producer", DWI2SState, clock_producer, false),
+    DEFINE_PROP_STRING("in-wav", DWI2SState, in_wav),
+    DEFINE_PROP_STRING("out-wav", DWI2SState, out_wav),
 };
 
 static void i2s_class_init(ObjectClass *klass, const void *data)
