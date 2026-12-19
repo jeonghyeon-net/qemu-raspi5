@@ -2104,4 +2104,12 @@ bool arm_cpu_match_cpreg_mig_tolerance(ARMCPU *cpu, uint64_t kvmidx,
  */
 void arm_set_cpu_power_state(ARMCPU *cpu, ARMPSCIState state);
 
+/**
+ * arm_cpu_set_halt_reason() - set halt_reason, timing the halts
+ *
+ * NOT_HALTED ends a halt, any other reason begins one if the CPU was
+ * running; arm_cpu_idle_ns() sums them.
+ */
+void arm_cpu_set_halt_reason(ARMCPU *cpu, ARMHaltReason reason);
+
 #endif

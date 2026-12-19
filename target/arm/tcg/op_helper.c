@@ -398,7 +398,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
                         target_el);
     }
 
-    qatomic_set(&env->halt_reason, HALT_WFI);
+    arm_cpu_set_halt_reason(env_archcpu(env), HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);
@@ -454,7 +454,7 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
     }
     /* beyond the QEMUTimer range, gt_ticks_to_ns() lets it expire early */
     timer_mod_ns(cpu->wfxt_timer, gt_ticks_to_ns(cpu, nexttick));
-    qatomic_set(&env->halt_reason, HALT_WFI);
+    arm_cpu_set_halt_reason(env_archcpu(env), HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);
@@ -622,7 +622,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
         }
     }
 
-    qatomic_set(&env->halt_reason, HALT_WFE);
+    arm_cpu_set_halt_reason(env_archcpu(env), HALT_WFE);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);
@@ -711,7 +711,7 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
         timer_mod_ns(cpu->wfxt_timer, next_ns);
     }
 
-    qatomic_set(&env->halt_reason, HALT_WFE);
+    arm_cpu_set_halt_reason(env_archcpu(env), HALT_WFE);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);

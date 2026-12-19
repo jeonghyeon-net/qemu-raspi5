@@ -1018,6 +1018,15 @@ struct ArchCPU {
     /* Current power state, access guarded by BQL */
     ARMPSCIState power_state;
 
+    /*
+     * Idle time (arm_cpu_idle_ns()) up to the QEMU_CLOCK_VIRTUAL time the
+     * current halt began (halted_since) or the CPU last left one
+     * (running_since); -1 when not in that state
+     */
+    int64_t idle_ns;
+    int64_t halted_since;
+    int64_t running_since;
+
     /* CPU has virtualization extension */
     bool has_el2;
     /* CPU has security extension */
@@ -2769,5 +2778,26 @@ extern const uint64_t pred_esz_masks[5];
 /* We associate one allocation tag per 16 bytes, the minimum.  */
 #define LOG2_TAG_GRANULE 4
 #define TAG_GRANULE      (1 << LOG2_TAG_GRANULE)
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * Under TCG a CPU needs some 10-30 us of QEMU_CLOCK_VIRTUAL time to leave
+ * a halt and go back to it, which hardware does in a few ns: a core that
+ * waits in WFE, woken by the timer event stream every 19 us, appears
+ * busy half of the time. The first ARM_CPU_WAKE_NS of each run between
+ * halts counts as idle.
+ */
+#define ARM_CPU_WAKE_NS         100000  /* 100 us */
+
+/**
+ * arm_cpu_idle_ns:
+ * @cpu: the CPU
+ *
+ * Returns the QEMU_CLOCK_VIRTUAL time @cpu has spent halted, in WFI or
+ * WFE or powered off, plus up to ARM_CPU_WAKE_NS of each run between two
+ * halts, since it was created: what a power model takes for idle time.
+ */
+int64_t arm_cpu_idle_ns(ARMCPU *cpu);
+#endif
 
 #endif

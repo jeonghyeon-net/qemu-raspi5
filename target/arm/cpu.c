@@ -893,9 +893,52 @@ static void arm_cpu_leaving_halt(CPUState *cs)
         timer_del(cpu->wfxt_timer);
     }
     /* clear the halt reason */
-    qatomic_set(&cpu->env.halt_reason, NOT_HALTED);
+    arm_cpu_set_halt_reason(cpu, NOT_HALTED);
 }
 #endif
+
+/* What a halt or a run that began at @since adds to the idle time */
+static int64_t arm_cpu_idle_part(int64_t now, int64_t since, bool halted)
+{
+    if (since < 0) {
+        return 0;
+    }
+    return halted ? MAX(now - since, 0)
+                  : MIN(MAX(now - since, 0), ARM_CPU_WAKE_NS);
+}
+
+/*
+ * The vCPU thread and, for power state changes, the BQL holder write
+ * these; a reader racing with them may count a halt once too often or
+ * too few, which the next reading puts right.
+ */
+void arm_cpu_set_halt_reason(ARMCPU *cpu, ARMHaltReason reason)
+{
+    int64_t halted = qatomic_read(&cpu->halted_since);
+    int64_t running = qatomic_read(&cpu->running_since);
+    bool halt = reason != NOT_HALTED;
+
+    if (halt != (halted >= 0)) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        qatomic_set(&cpu->idle_ns, cpu->idle_ns +
+                    arm_cpu_idle_part(now, halt ? running : halted, !halt));
+        qatomic_set(&cpu->halted_since, halt ? now : -1);
+        qatomic_set(&cpu->running_since, halt ? -1 : now);
+    }
+    qatomic_set(&cpu->env.halt_reason, reason);
+}
+
+int64_t arm_cpu_idle_ns(ARMCPU *cpu)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t halted = qatomic_read(&cpu->halted_since);
+    int64_t running = qatomic_read(&cpu->running_since);
+    int64_t ns = qatomic_read(&cpu->idle_ns);
+
+    return ns + (halted >= 0 ? arm_cpu_idle_part(now, halted, true)
+                             : arm_cpu_idle_part(now, running, false));
+}
 
 /*
  * Unlike almost everything else that messes with the halt_reason and
@@ -1254,6 +1297,8 @@ static void arm_cpu_initfn(Object *obj)
     QLIST_INIT(&cpu->pre_el_change_hooks);
     QLIST_INIT(&cpu->el_change_hooks);
     QLIST_INIT(&cpu->cpreg_mig_tolerances);
+    cpu->halted_since = -1;
+    cpu->running_since = -1;
 
 #ifdef CONFIG_USER_ONLY
 # ifdef TARGET_AARCH64
