@@ -147,6 +147,7 @@ htif_uart_unknown_device_command(uint8_t device, uint8_t cmd, uint64_t payload) 
 bcm43xx_bt_cmd(uint16_t opcode, uint8_t plen) "HCI command 0x%04x plen %u"
 bcm43xx_bt_conn(uint16_t handle, int peer, int up, uint8_t reason) "handle 0x%03x peer %d up %d reason 0x%02x"
 bcm43xx_bt_acl(uint16_t handle, int in, uint16_t len) "handle 0x%03x host->ctrl %d len %u"
+bcm43xx_bt_sco(uint16_t handle, int up, int transparent) "synchronous link 0x%03x up %d transparent %d"
 
 # bt_virt_peer.c
 bt_virt_peer_tx(int kind, uint16_t cid, size_t len) "peer %d -> host cid 0x%04x len %zu"
@@ -167,3 +168,8 @@ bt_virt_peer_smp_adopt_ltk(void) "SMP: adopting the host's Secure Connections LT
 bt_a2dp_state(const char *from, const char *to) "stream %s -> %s"
 bt_a2dp_avdtp(uint8_t sig, uint8_t label, const char *state) "AVDTP signal 0x%02x label %u (stream %s)"
 bt_a2dp_avrcp(uint8_t pdu, uint8_t ctype) "AVRCP pdu 0x%02x ctype %u"
+
+# bt_hfp.c
+bt_hfp_at(int to_ag, const char *line) "HFP %d (1: to the gateway) %s"
+bt_hfp_slc(uint32_t ag_features) "HFP service level connection up, AG features 0x%x"
+bt_hfp_sco(int up, int transparent) "HFP audio link up %d, transparent (mSBC) %d"

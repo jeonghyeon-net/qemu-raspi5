@@ -19,6 +19,7 @@
 typedef struct BTVirtPeer BTVirtPeer;
 
 #include "bt_a2dp.h"
+#include "bt_hfp.h"
 
 typedef enum BTVirtPeerKind {
     BT_PEER_HID_KEYBOARD,       /* BR/EDR */
@@ -59,6 +60,8 @@ typedef struct BTVirtPeerOps {
     void (*pair_reply)(void *opaque, bool ok, uint32_t passkey);
     /* The bonds changed (to be saved) */
     void (*bonds_changed)(void *opaque);
+    /* One packet on the synchronous (SCO/eSCO) link to the host */
+    void (*sco_send)(void *opaque, const uint8_t *data, size_t len);
 } BTVirtPeerOps;
 
 BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
@@ -156,9 +159,18 @@ bool bt_virt_peer_spp_send(BTVirtPeer *p, const char *text, Error **errp);
 bool bt_virt_peer_le_mouse(BTVirtPeer *p, int dx, int dy, int buttons,
                            int wheel, Error **errp);
 
-/* The speaker's A2DP sink, and its microphone */
+/* The speaker's A2DP sink, hands-free unit and microphone */
 BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p);
+BTHfp *bt_virt_peer_hfp(BTVirtPeer *p);
 BTMic *bt_virt_peer_mic(BTVirtPeer *p);
+
+/*
+ * The host set up a synchronous link to the peer (@transparent: mSBC
+ * air mode, else CVSD); false if the peer has no use for one
+ */
+bool bt_virt_peer_sco_connected(BTVirtPeer *p, bool transparent);
+void bt_virt_peer_sco_disconnected(BTVirtPeer *p);
+void bt_virt_peer_sco_recv(BTVirtPeer *p, const uint8_t *data, size_t len);
 
 /*
  * LE: GAP Appearance (advertised and in GATT).  Desktop Bluetooth UIs

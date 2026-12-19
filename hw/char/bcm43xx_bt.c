@@ -22,7 +22,12 @@
  *     (Just Works, numeric comparison or passkey entry, depending on the
  *     peers' IO capability), link keys, authentication and encryption, LE
  *     encryption with the key the host got through SMP, ACL
- *     fragmentation/reassembly and host flow control.
+ *     fragmentation/reassembly and host flow control;
+ *   - synchronous (eSCO) links to the speaker's hands-free unit: Setup
+ *     Synchronous Connection (CVSD or transparent air mode), SCO data over
+ *     HCI unless the host routes SCO to the PCM pins (vendor command
+ *     0xfc1c; by default SCO goes over HCI, which is what BlueZ/PipeWire
+ *     need, as bthelper used to set on older Raspberry Pi OS).
  *
  * The air interface is not modelled: there is no real link-layer
  * encryption, the controller simply checks keys against what the virtual
@@ -41,6 +46,8 @@
  *   a2dp-codecs    the codecs it offers (default: all it decodes)
  *   a2dp-raw       file the speaker writes the received codec frames to
  *   mic            the headset's microphone: tone[:FREQ[:DBFS]], wav:FILE
+ *   hfp-wav        file the hands-free unit writes what it receives to
+ *   hfp-status     its service level connection, codec and audio link
  *   le-mouse       "dx dy [buttons [wheel]]": move/click the LE mouse
  *   le-type        text typed on the LE mouse's keyboard part
  *   le-hid-connected  whether the LE HID device reports are subscribed
@@ -110,6 +117,7 @@
 #define EVT_PKT_TYPE_CHANGE         0x1d
 #define EVT_INQUIRY_RESULT_RSSI     0x22
 #define EVT_REMOTE_EXT_FEATURES     0x23
+#define EVT_SYNC_CONN_COMPLETE      0x2c
 #define EVT_EXT_INQUIRY_RESULT      0x2f
 #define EVT_KEY_REFRESH_COMPLETE    0x30
 #define EVT_IO_CAPA_REQUEST         0x31
@@ -140,6 +148,7 @@
 /* ACL links to the virtual peers: one per peer, handle = base + index */
 enum { PEER_KBD, PEER_LE, PEER_SPK, PEER_HOG, BT_NUM_PEERS };
 #define CONN_HANDLE_BASE            0x0040
+#define SCO_HANDLE_BASE             0x0080  /* the synchronous link, if any */
 
 #define ACL_MTU_BREDR               1021
 #define ACL_MTU_LE                  251
@@ -161,7 +170,7 @@ typedef struct BTPeerDesc {
     uint8_t addr[6];            /* LSB first; LE: static random */
     uint8_t cod[3];             /* BR/EDR class of device */
     uint8_t nuuids;
-    uint16_t uuids[3];          /* advertised 16-bit service UUIDs */
+    uint16_t uuids[4];          /* advertised 16-bit service UUIDs */
 } BTPeerDesc;
 
 static const BTPeerDesc bt_peers[BT_NUM_PEERS] = {
@@ -178,7 +187,7 @@ static const BTPeerDesc bt_peers[BT_NUM_PEERS] = {
     [PEER_SPK] = {
         BT_PEER_A2DP_SINK, false, "QEMU Virtual Speaker",
         { 0x03, 0xee, 0xff, 0x54, 0x00, 0x52 },     /* 52:00:54:FF:EE:03 */
-        { 0x04, 0x04, 0x24 }, 3, { 0x110b, 0x110c, 0x110e }
+        { 0x04, 0x04, 0x24 }, 4, { 0x110b, 0x110c, 0x110e, 0x111e }
     },
     [PEER_HOG] = {
         BT_PEER_LE_HID, true, "QEMU LE Mouse",
@@ -206,6 +215,7 @@ typedef struct BTConn {
     uint8_t ssp_key_type;
     QEMUTimer *page_timer;
     GByteArray *rx;             /* L2CAP frame reassembly */
+    bool sco_up;                /* the synchronous link too */
 } BTConn;
 
 struct BCM43xxBTChardev {
@@ -233,6 +243,7 @@ struct BCM43xxBTChardev {
     bool le_create_pending;
     uint8_t le_accept_list;     /* bitmap of LE peers in the list */
     char *bond_file;
+    uint8_t sco_pcm[5];         /* SCO PCM Int Params; [0]: routing */
     BTVirtPeer *peers[BT_NUM_PEERS];
     BTConn conns[BT_NUM_PEERS];
 };
@@ -270,6 +281,7 @@ static const uint8_t bt_supported_cmds[][2] = {
     { 13, 0 }, { 13, 1 },
     { 14, 3 }, { 14, 5 }, { 14, 6 }, { 14, 7 },
     { 15, 1 }, { 15, 5 },
+    { 16, 3 }, { 16, 4 }, { 16, 5 },                       /* sync conn */
     { 17, 0 }, { 17, 1 }, { 17, 5 }, { 17, 6 },
     { 18, 0 }, { 18, 7 },
     { 19, 0 }, { 19, 1 }, { 19, 2 }, { 19, 3 },
@@ -528,6 +540,102 @@ static void bt_peer_send(void *opaque, uint16_t cid, const uint8_t *data,
     qemu_bh_schedule(s->flush_bh);
 }
 
+/* ---- synchronous links (the hands-free unit's audio) ---- */
+
+#define SCO_ROUTE_HCI               0x01
+
+static uint16_t bt_sco_handle(BTConn *c)
+{
+    return SCO_HANDLE_BASE + c->idx;
+}
+
+static BTConn *bt_sco_by_handle(BCM43xxBTChardev *s, uint16_t handle)
+{
+    int i = handle - SCO_HANDLE_BASE;
+
+    if (i < 0 || i >= BT_NUM_PEERS || !s->conns[i].sco_up) {
+        return NULL;
+    }
+    return &s->conns[i];
+}
+
+static void bt_sco_down(BCM43xxBTChardev *s, BTConn *c, uint8_t reason,
+                        bool notify)
+{
+    uint8_t ev[4] = { 0 };
+
+    if (!c->sco_up) {
+        return;
+    }
+    trace_bcm43xx_bt_sco(bt_sco_handle(c), 0, 0);
+    c->sco_up = false;
+    bt_virt_peer_sco_disconnected(s->peers[c->idx]);
+    if (notify) {
+        stw_le_p(&ev[1], bt_sco_handle(c));
+        ev[3] = reason;
+        bt_send_event(s, EVT_DISCONN_COMPLETE, ev, sizeof(ev));
+    }
+}
+
+/* Setup Synchronous Connection on the ACL link @c */
+static void bt_sco_setup(BCM43xxBTChardev *s, BTConn *c, uint16_t voice)
+{
+    bool transparent = (voice & 0x0003) == 0x0003;
+    uint8_t ev[17] = { 0 };
+
+    memcpy(&ev[3], bt_peers[c->idx].addr, 6);
+    ev[9] = 0x02;                       /* eSCO */
+    if (!bt_virt_peer_sco_connected(s->peers[c->idx], transparent)) {
+        ev[0] = 0x1a;                   /* unsupported remote feature */
+        bt_send_event(s, EVT_SYNC_CONN_COMPLETE, ev, sizeof(ev));
+        return;
+    }
+    c->sco_up = true;
+    trace_bcm43xx_bt_sco(bt_sco_handle(c), 1, transparent);
+    stw_le_p(&ev[1], bt_sco_handle(c));
+    if (transparent) {                  /* T2: 2-EV3, 7.5 ms */
+        ev[10] = 12;
+        ev[11] = 2;
+        stw_le_p(&ev[12], 60);
+        stw_le_p(&ev[14], 60);
+        ev[16] = 0x03;                  /* transparent */
+    } else {                            /* S3: 2-EV3, 3.75 ms */
+        ev[10] = 6;
+        ev[11] = 2;
+        stw_le_p(&ev[12], 30);
+        stw_le_p(&ev[14], 30);
+        ev[16] = 0x02;                  /* CVSD */
+    }
+    bt_send_event(s, EVT_SYNC_CONN_COMPLETE, ev, sizeof(ev));
+}
+
+/* Peer -> host: SCO data, if SCO is routed over HCI */
+static void bt_peer_sco_send(void *opaque, const uint8_t *data, size_t len)
+{
+    BTConn *c = opaque;
+    BCM43xxBTChardev *s = c->s;
+    uint8_t hdr[4] = { H4_SCO };
+
+    if (!c->sco_up || s->sco_pcm[0] != SCO_ROUTE_HCI || len > 255) {
+        return;
+    }
+    stw_le_p(&hdr[1], bt_sco_handle(c));
+    hdr[3] = len;
+    g_byte_array_append(s->out, hdr, sizeof(hdr));
+    g_byte_array_append(s->out, data, len);
+    qemu_bh_schedule(s->flush_bh);
+}
+
+/* Host -> peer SCO data (no flow control: nothing completes) */
+static void bt_handle_sco(BCM43xxBTChardev *s, const uint8_t *pkt)
+{
+    BTConn *c = bt_sco_by_handle(s, lduw_le_p(pkt) & 0x0fff);
+
+    if (c && s->sco_pcm[0] == SCO_ROUTE_HCI) {
+        bt_virt_peer_sco_recv(s->peers[c->idx], pkt + 3, pkt[2]);
+    }
+}
+
 static void bt_conn_down(BCM43xxBTChardev *s, BTConn *c, uint8_t reason,
                          bool notify)
 {
@@ -536,6 +644,7 @@ static void bt_conn_down(BCM43xxBTChardev *s, BTConn *c, uint8_t reason,
     if (!c->up) {
         return;
     }
+    bt_sco_down(s, c, reason, notify);
     trace_bcm43xx_bt_conn(bt_conn_handle(c), c->idx, 0, reason);
     c->up = false;
     c->encrypted = false;
@@ -642,6 +751,7 @@ static const BTVirtPeerOps bt_peer_ops = {
     .page_host = bt_peer_page_host,
     .pair_reply = bt_peer_pair_reply,
     .bonds_changed = bt_peer_bonds_changed,
+    .sco_send = bt_peer_sco_send,
 };
 
 static void bt_conn_up(BCM43xxBTChardev *s, BTConn *c,
@@ -905,10 +1015,28 @@ static bool bt_handle_link_cmd(BCM43xxBTChardev *s, uint16_t op,
         return true;
 
     case 0x0406: /* Disconnect */
+        c = bt_sco_by_handle(s, handle);
+        if (c) {
+            bt_cmd_status(s, op, 0);
+            bt_sco_down(s, c, HCI_ERR_LOCAL_HOST_TERM, true);
+            return true;
+        }
         c = bt_conn_by_handle(s, handle);
         bt_cmd_status(s, op, c ? 0 : HCI_ERR_UNKNOWN_CONN);
         if (c) {
             bt_conn_down(s, c, HCI_ERR_LOCAL_HOST_TERM, true);
+        }
+        return true;
+
+    case 0x0428: /* Setup Synchronous Connection */
+        c = plen >= 17 ? bt_conn_by_handle(s, handle) : NULL;
+        if (!c) {
+            bt_cmd_status(s, op, HCI_ERR_UNKNOWN_CONN);
+        } else if (c->sco_up) {
+            bt_cmd_status(s, op, HCI_ERR_ACL_EXISTS);
+        } else {
+            bt_cmd_status(s, op, 0);
+            bt_sco_setup(s, c, lduw_le_p(&p[12]));
         }
         return true;
 
@@ -1481,11 +1609,16 @@ static void bt_handle_cmd(BCM43xxBTChardev *s, const uint8_t *cmd)
     case 0xfc18: /* Update UART Baud Rate */
     case 0xfc45: /* Write UART Clock Setting */
     case 0xfc27: /* Set Sleep Mode */
-    case 0xfc1c: /* Write PCM Int Params */
-    case 0xfc6d: /* Write SCO PCM Int Param */
-    case 0xfc1e: /* Write PCM Data Format */
+    case 0xfc1e: /* Write PCM Data Format Param */
+    case 0xfc6d: /* Write I2S PCM Interface Param */
         break;
-    case 0xfc1d: /* Read PCM Int Params */
+    case 0xfc1c: /* Write SCO PCM Int Param: routing, clock, frame... */
+        if (plen >= 5) {
+            memcpy(s->sco_pcm, p, 5);
+        }
+        break;
+    case 0xfc1d: /* Read SCO PCM Int Param */
+        memcpy(&r[1], s->sco_pcm, 5);
         rlen = 6;
         break;
     case 0xfc2e: /* Download Minidriver */
@@ -1598,6 +1731,7 @@ static void bt_process_input(BCM43xxBTChardev *s)
             if (s->in->len < need) {
                 return;
             }
+            bt_handle_sco(s, &s->in->data[1]);
             break;
         default:
             /*
@@ -1654,7 +1788,14 @@ static bool bt_chr_open(Chardev *chr, ChardevBackend *backend, Error **errp)
         0xac, 0x1f, 0x00, 0xc0, 0x45, 0x43
     };
 
+    /*
+     * SCO over HCI, 512 kHz short frame PCM clock master: what bthelper
+     * (pi-bluetooth) wrote on older Raspberry Pi OS
+     */
+    static const uint8_t default_sco_pcm[5] = { 0x01, 0x02, 0x00, 0x01, 0x01 };
+
     memcpy(s->bdaddr, default_bdaddr, 6);
+    memcpy(s->sco_pcm, default_sco_pcm, 5);
     pstrcpy(s->local_name, sizeof(s->local_name), "BCM4345C0");
     return true;
 }
@@ -1797,6 +1938,29 @@ static void bt_prop_set_mic(Object *obj, const char *v, Error **errp)
     BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
 
     bt_mic_set(bt_virt_peer_mic(s->peers[PEER_SPK]), v, errp);
+}
+
+static char *bt_prop_get_hfp_wav(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return g_strdup(bt_hfp_get_wav(bt_virt_peer_hfp(s->peers[PEER_SPK])));
+}
+
+static void bt_prop_set_hfp_wav(Object *obj, const char *path, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_hfp_set_wav(bt_virt_peer_hfp(s->peers[PEER_SPK]), path);
+}
+
+static char *bt_prop_get_hfp_status(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+    g_autofree char *st = bt_hfp_status(bt_virt_peer_hfp(s->peers[PEER_SPK]));
+
+    return g_strdup_printf("%s; SCO routed to %s", st,
+                           s->sco_pcm[0] == SCO_ROUTE_HCI ? "HCI" : "PCM");
 }
 
 static char *bt_prop_get_a2dp_status(Object *obj, Error **errp)
@@ -2341,6 +2505,13 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
                                   bt_prop_set_a2dp_raw);
     object_class_property_set_description(oc, "a2dp-raw",
         "File the virtual speaker writes the received codec frames to");
+    object_class_property_add_str(oc, "hfp-wav", bt_prop_get_hfp_wav,
+                                  bt_prop_set_hfp_wav);
+    object_class_property_set_description(oc, "hfp-wav",
+        "WAV file the virtual headset's hands-free unit writes what it "
+        "receives to (8 kHz CVSD or 16 kHz mSBC, mono)");
+    object_class_property_add_str(oc, "hfp-status", bt_prop_get_hfp_status,
+                                  NULL);
     object_class_property_add_str(oc, "mic", bt_prop_get_mic,
                                   bt_prop_set_mic);
     object_class_property_set_description(oc, "mic",

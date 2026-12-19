@@ -36,6 +36,7 @@
 #include "bt_virt_peer.h"
 #include "bt_crypto.h"
 #include "bt_mic.h"
+#include "bt_hfp.h"
 #include "trace.h"
 
 /* ---- L2CAP ---- */
@@ -70,6 +71,7 @@
 #define PSM_RFCOMM              0x0003
 
 #define SPP_CHANNEL             1
+#define HFP_CHANNEL             1       /* the speaker has no serial port */
 #define SPP_DLCI                (SPP_CHANNEL << 1)
 
 #define MAX_CHANS               8
@@ -116,7 +118,7 @@ typedef struct GattAttr {
 #define ATT_SERVER_MTU          247
 
 /* ---- SDP ---- */
-#define SDP_MAX_RECORDS         5
+#define SDP_MAX_RECORDS         6
 #define SDP_MAX_ATTRS           24
 
 typedef struct SdpAttr {
@@ -149,7 +151,7 @@ struct BTVirtPeer {
     L2CAPChan *hid_ctrl;
     L2CAPChan *hid_intr;
     bool initiator;             /* we paged the host: we open HIDP */
-    /* RFCOMM serial port (echo service) */
+    /* RFCOMM serial port (echo service) or hands-free unit */
     L2CAPChan *rfcomm;
     bool rfc_mux_open;
     bool rfc_dlc_open;
@@ -165,6 +167,7 @@ struct BTVirtPeer {
     /* speaker */
     BTA2dpSink *a2dp;
     BTMic *mic;
+    BTHfp *hfp;                 /* on RFCOMM channel 1, instead of SPP */
 
     /* LE */
     GattAttr gatt[GATT_MAX_ATTRS];
@@ -913,6 +916,56 @@ static void sdp_add_str(SdpRecord *r, uint16_t id, const char *v)
     sdp_add_attr(r, id, &d);
 }
 
+/* A service on RFCOMM channel @channel */
+static SdpRecord *sdp_rfcomm_record(BTVirtPeer *p, uint16_t svclass,
+                                    uint16_t svclass2, uint8_t channel,
+                                    uint16_t profile_version, const char *name)
+{
+    SdpRecord *r = &p->sdp[p->nsdp];
+    DEBuf d;
+
+    assert(p->nsdp < SDP_MAX_RECORDS);
+    r->handle = 0x00010000 + p->nsdp - 1;
+    p->nsdp++;
+    sdp_attr_begin(&d);
+    de_u32(&d, r->handle);
+    sdp_add_attr(r, 0x0000, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_uuid16(&d, svclass);
+    if (svclass2) {
+        de_uuid16(&d, svclass2);
+    }
+    de_end(&d);
+    sdp_add_attr(r, 0x0001, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0100);          /* L2CAP */
+    de_end(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x0003);          /* RFCOMM */
+    de_u8(&d, channel);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0004, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_uuid16(&d, 0x1002);          /* PublicBrowseRoot */
+    de_end(&d);
+    sdp_add_attr(r, 0x0005, &d);
+    sdp_attr_begin(&d);
+    de_seq(&d);
+    de_seq(&d);
+    de_uuid16(&d, svclass);
+    de_u16(&d, profile_version);
+    de_end(&d);
+    de_end(&d);
+    sdp_add_attr(r, 0x0009, &d);
+    sdp_add_str(r, 0x0100, name);
+    return r;
+}
+
 /* The SDP server's own record (handle 0) */
 static void sdp_build_server(BTVirtPeer *p)
 {
@@ -960,6 +1013,12 @@ static void sdp_build_speaker(BTVirtPeer *p)
                    0x0106);
     sdp_add_u16(r, 0x0311, 0x0001);     /* category 1: player/recorder */
     sdp_add_str(r, 0x0100, "AVRCP CT");
+
+    /* Hands-Free unit 1.7 (with Generic Audio) */
+    r = sdp_rfcomm_record(p, 0x111e, 0x1203, HFP_CHANNEL, 0x0107,
+                          "Hands-Free unit");
+    /* SupportedFeatures: CLI presentation, remote volume, wide band */
+    sdp_add_u16(r, 0x0311, 0x0034);
 
     sdp_build_device_id(p, 0x0248);
 }
@@ -1066,44 +1125,7 @@ static void sdp_build_keyboard(BTVirtPeer *p)
     sdp_add_attr(r, 0x020e, &d);
 
     /* Serial Port (RFCOMM channel 1) */
-    r = &p->sdp[p->nsdp];
-    r->handle = 0x00010000 + p->nsdp - 1;
-    p->nsdp++;
-    sdp_attr_begin(&d);
-    de_u32(&d, r->handle);
-    sdp_add_attr(r, 0x0000, &d);
-    sdp_attr_begin(&d);
-    de_seq(&d);
-    de_uuid16(&d, 0x1101);
-    de_end(&d);
-    sdp_add_attr(r, 0x0001, &d);
-    sdp_attr_begin(&d);
-    de_seq(&d);
-    de_seq(&d);
-    de_uuid16(&d, 0x0100);
-    de_end(&d);
-    de_seq(&d);
-    de_uuid16(&d, 0x0003);
-    de_u8(&d, SPP_CHANNEL);
-    de_end(&d);
-    de_end(&d);
-    sdp_add_attr(r, 0x0004, &d);
-    sdp_attr_begin(&d);
-    de_seq(&d);
-    de_uuid16(&d, 0x1002);
-    de_end(&d);
-    sdp_add_attr(r, 0x0005, &d);
-    sdp_attr_begin(&d);
-    de_seq(&d);
-    de_seq(&d);
-    de_uuid16(&d, 0x1101);
-    de_u16(&d, 0x0102);
-    de_end(&d);
-    de_end(&d);
-    sdp_add_attr(r, 0x0009, &d);
-    sdp_attr_begin(&d);
-    de_str(&d, "QEMU Serial Port");
-    sdp_add_attr(r, 0x0100, &d);
+    sdp_rfcomm_record(p, 0x1101, 0, SPP_CHANNEL, 0x0102, "QEMU Serial Port");
 
     sdp_build_device_id(p, 0x0246);
 }
@@ -1669,7 +1691,8 @@ bool bt_virt_peer_hid_type(BTVirtPeer *p, const char *text, Error **errp)
 }
 
 /* ------------------------------------------------------------------ */
-/* RFCOMM serial port: a loopback that echoes what the host sends     */
+/* RFCOMM: serial port (a loopback that echoes what the host sends),  */
+/* or the hands-free unit's AT channel                                */
 
 #define RFCOMM_SABM             0x2f
 #define RFCOMM_UA               0x63
@@ -1761,6 +1784,9 @@ static void rfcomm_flush(BTVirtPeer *p)
 
 static void rfcomm_reset(BTVirtPeer *p)
 {
+    if (p->hfp && p->rfc_dlc_open) {
+        bt_hfp_disconnected(p->hfp);
+    }
     p->rfc_mux_open = p->rfc_dlc_open = p->rfc_cfc = false;
     p->rfc_mtu = 127;
     p->rfc_tx_credits = 0;
@@ -1853,6 +1879,9 @@ static void rfcomm_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
             msc[0] = (dlci << 2) | 3;   /* our modem status: RTC RTR DV */
             msc[1] = 0x8d;
             rfcomm_mcc(p, RFCOMM_MCC_MSC, true, msc, 2);
+            if (p->hfp) {
+                bt_hfp_connected(p->hfp);
+            }
             rfcomm_flush(p);
         } else {
             rfcomm_send(p, dlci, RFCOMM_DM | RFCOMM_PF, true, -1, NULL, 0);
@@ -1863,6 +1892,9 @@ static void rfcomm_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         if (dlci == 0) {
             rfcomm_reset(p);
         } else if (dlci == SPP_DLCI) {
+            if (p->hfp && p->rfc_dlc_open) {
+                bt_hfp_disconnected(p->hfp);
+            }
             p->rfc_dlc_open = false;
             g_byte_array_set_size(p->rfc_txq, 0);
         }
@@ -1877,8 +1909,12 @@ static void rfcomm_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
         }
         p->rfc_tx_credits += credits;
         if (flen) {
-            trace_bt_virt_peer_spp(flen);
-            g_byte_array_append(p->rfc_txq, d, flen);   /* echo */
+            if (p->hfp) {
+                bt_hfp_at_recv(p->hfp, d, flen);
+            } else {
+                trace_bt_virt_peer_spp(flen);
+                g_byte_array_append(p->rfc_txq, d, flen);   /* echo */
+            }
             if (p->rfc_cfc) {
                 /* the host used one of our credits: hand it back */
                 rfcomm_send(p, SPP_DLCI, RFCOMM_UIH, false, 1, NULL, 0);
@@ -2030,7 +2066,8 @@ static bool peer_psm_ok(BTVirtPeer *p, uint16_t psm)
         return true;
     }
     if (p->kind == BT_PEER_A2DP_SINK) {
-        return psm == PSM_AVDTP || psm == PSM_AVCTP;
+        return psm == PSM_AVDTP || psm == PSM_AVCTP ||
+               (psm == PSM_RFCOMM && !p->rfcomm);
     }
     return psm == PSM_HID_CTRL || psm == PSM_HID_INTR ||
            (psm == PSM_RFCOMM && !p->rfcomm);
@@ -3369,6 +3406,7 @@ void bt_virt_peer_connected(BTVirtPeer *p, const uint8_t host_addr[6],
     if (p->a2dp) {
         bt_a2dp_disconnected(p->a2dp);
     }
+    bt_virt_peer_sco_disconnected(p);
 }
 
 void bt_virt_peer_link_ready(BTVirtPeer *p)
@@ -3455,6 +3493,47 @@ static void a2dp_send(void *opaque, uint16_t rcid, const uint8_t *d,
     peer_send(opaque, rcid, d, len);
 }
 
+static void hfp_at_send(void *opaque, const uint8_t *d, size_t len)
+{
+    BTVirtPeer *p = opaque;
+
+    g_byte_array_append(p->rfc_txq, d, len);
+    rfcomm_flush(p);
+}
+
+static void hfp_sco_send(void *opaque, const uint8_t *d, size_t len)
+{
+    BTVirtPeer *p = opaque;
+
+    if (p->ops->sco_send) {
+        p->ops->sco_send(p->opaque, d, len);
+    }
+}
+
+BTHfp *bt_virt_peer_hfp(BTVirtPeer *p)
+{
+    return p->hfp;
+}
+
+bool bt_virt_peer_sco_connected(BTVirtPeer *p, bool transparent)
+{
+    return p->hfp && bt_hfp_sco_connected(p->hfp, transparent);
+}
+
+void bt_virt_peer_sco_disconnected(BTVirtPeer *p)
+{
+    if (p->hfp) {
+        bt_hfp_sco_disconnected(p->hfp);
+    }
+}
+
+void bt_virt_peer_sco_recv(BTVirtPeer *p, const uint8_t *d, size_t len)
+{
+    if (p->hfp) {
+        bt_hfp_sco_recv(p->hfp, d, len);
+    }
+}
+
 BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p)
 {
     return p->a2dp;
@@ -3492,6 +3571,7 @@ BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
         sdp_build_speaker(p);
         p->mic = bt_mic_new();
         p->a2dp = bt_a2dp_sink_new(a2dp_send, p, p->mic);
+        p->hfp = bt_hfp_new(hfp_at_send, hfp_sco_send, p, p->mic);
         break;
     default:
         gatt_build(p);
@@ -3514,6 +3594,9 @@ void bt_virt_peer_free(BTVirtPeer *p)
     }
     if (p->a2dp) {
         bt_a2dp_sink_free(p->a2dp);
+    }
+    if (p->hfp) {
+        bt_hfp_free(p->hfp);
     }
     bt_mic_free(p->mic);
     timer_free(p->hid_timer);
