@@ -285,7 +285,10 @@ static void pisound_set_button_prop(Object *obj, bool value, Error **errp)
 {
     PisoundState *s = PISOUND(obj);
 
-    timer_del(s->button_timer);
+    /* the timer exists once the device is realized */
+    if (s->button_timer) {
+        timer_del(s->button_timer);
+    }
     pisound_set_button(s, value);
 }
 
@@ -296,6 +299,10 @@ static void pisound_set_click(Object *obj, Visitor *v, const char *name,
     uint32_t ms;
 
     if (!visit_type_uint32(v, name, &ms, errp)) {
+        return;
+    }
+    if (!s->button_timer) {
+        error_setg(errp, "pisound: the device is not realized");
         return;
     }
     pisound_set_button(s, true);
