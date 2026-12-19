@@ -527,7 +527,7 @@ static void color_decode(uint32_t fmt, const uint8_t *in, V3DColor *c,
 /* Common walk over the pixels of the tile for a load or store */
 typedef struct TileXfer {
     uint32_t buffer, layout, fmt, addr, stride_or_ub, height;
-    bool rb_swap, reverse, flip_y, clear_after, force_a1;
+    bool rb_swap, reverse, flip_y, clear_after, force_a1, all_samples;
 } TileXfer;
 
 static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
@@ -546,6 +546,7 @@ static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
         x->flip_y = st.flip_y;
         x->clear_after = st.clear_buffer_being_stored;
         x->force_a1 = false;
+        x->all_samples = st.decimate_mode == V3D_DECIMATE_MODE_ALL_SAMPLES;
     } else {
         struct V3D71_LOAD_TILE_BUFFER_GENERAL ld;
         V3D71_LOAD_TILE_BUFFER_GENERAL_unpack(p, &ld);
@@ -560,6 +561,120 @@ static void xfer_unpack(const uint8_t *p, TileXfer *x, bool store)
         x->flip_y = ld.flip_y;
         x->clear_after = false;
         x->force_a1 = ld.force_alpha_1;
+        x->all_samples = ld.decimate_mode == V3D_DECIMATE_MODE_ALL_SAMPLES;
+    }
+}
+
+/* Move one pixel (tile buffer index idx) to or from memory at va */
+static void xfer_pixel(V3DMem *mem, V3DTile *t, const V3DFrame *f,
+                       const TileXfer *x0, bool store, int idx, uint32_t va,
+                       uint32_t cpp)
+{
+    const TileXfer *xp = x0;
+    uint8_t buf[16];
+
+    if (xp->buffer < V3D_MAX_RT) {
+        const V3DRTConfig *rt = &f->rt[xp->buffer];
+        bool is_int = type_is_int(rt->type);
+        V3DColor c;
+        if (store) {
+            c = t->color[xp->buffer][idx];
+            if (xp->rb_swap) {
+                uint32_t tmp = c.u[0];
+                c.u[0] = c.u[2];
+                c.u[2] = tmp;
+            }
+            color_encode(xp->fmt, &c, is_int, buf);
+            v3d_mem_write(mem, va, buf, cpp);
+        } else {
+            v3d_mem_read(mem, va, buf, cpp);
+            color_decode(xp->fmt, buf, &c, is_int);
+            if (xp->rb_swap) {
+                uint32_t tmp = c.u[0];
+                c.u[0] = c.u[2];
+                c.u[2] = tmp;
+            }
+            if (xp->force_a1) {
+                if (is_int) {
+                    c.u[3] = 1;
+                } else {
+                    c.f[3] = 1.0f;
+                }
+            }
+            rt_quantize(rt, &c);
+            t->color[xp->buffer][idx] = c;
+        }
+        return;
+    }
+
+    /* depth / stencil */
+    bool do_z = xp->buffer == 9 || xp->buffer == 11;
+    bool do_s = xp->buffer == 10 || xp->buffer == 11;
+    if (store) {
+        uint32_t v;
+        switch (xp->fmt) {
+        case OF_D32F:
+            if (do_z) {
+                v = v3d_fui(t->z[idx]);
+                v3d_mem_write(mem, va, &v, 4);
+            }
+            break;
+        case OF_D16:
+            if (do_z) {
+                uint16_t hv = to_unorm(t->z[idx], 16);
+                v3d_mem_write(mem, va, &hv, 2);
+            }
+            break;
+        case OF_S8:
+            if (do_s) {
+                v3d_mem_write(mem, va, &t->st[idx], 1);
+            }
+            break;
+        default:        /* d24s8, d24 */
+            v = (do_z && do_s) ? 0 : v3d_ld32(mem, va);
+            if (do_z) {
+                v = (v & 0xff) | to_unorm(t->z[idx], 24) << 8;
+            }
+            if (do_s) {
+                v = (v & ~0xffu) | t->st[idx];
+            }
+            v3d_st32(mem, va, v);
+            break;
+        }
+    } else {
+        switch (xp->fmt) {
+        case OF_D32F:
+            if (do_z) {
+                t->z[idx] = v3d_depth_quantize(f->depth_type,
+                                v3d_uif(v3d_ld32(mem, va)));
+            }
+            break;
+        case OF_D16: {
+            uint16_t hv;
+            v3d_mem_read(mem, va, &hv, 2);
+            if (do_z) {
+                t->z[idx] = v3d_depth_quantize(f->depth_type,
+                                unorm(le16_to_cpu(hv), 16));
+            }
+            break;
+        }
+        case OF_S8:
+            if (do_s) {
+                v3d_mem_read(mem, va, &t->st[idx], 1);
+            }
+            break;
+        default: {
+            uint32_t v = v3d_ld32(mem, va);
+            if (do_z) {
+                t->z[idx] = v3d_depth_quantize(f->depth_type,
+                                               unorm(v >> 8, 24));
+            }
+            if (do_s) {
+                t->st[idx] = v;
+            }
+            break;
+        }
+        }
     }
 }
 
@@ -587,119 +702,32 @@ static void tlb_xfer(V3DMem *mem, V3DTile *t, const V3DFrame *f,
         mb_h = x.stride_or_ub;
     }
 
+    /*
+     * The tile buffer is single-sampled.  A 4x multisampled image in memory
+     * (decimate mode "all samples") keeps each pixel's samples as a 2x2
+     * block: stores replicate the pixel, loads take sample 0.
+     */
+    unsigned ns = x.all_samples ? 2 : 1;
+
     for (uint32_t py = 0; py < h; py++) {
-        uint32_t y = t->y0 + py;
-        if (x.flip_y && x.height) {
-            y = x.height - 1 - y;
-        }
         for (uint32_t px = 0; px < w; px++) {
-            uint32_t xx = t->x0 + px;
-            uint32_t va = x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
-                                                    stride, mb_h);
             int idx = py * V3D_MAX_TILE_DIM + px;
-            uint8_t buf[16];
-
-            if (x.buffer < V3D_MAX_RT) {
-                const V3DRTConfig *rt = &f->rt[x.buffer];
-                bool is_int = type_is_int(rt->type);
-                V3DColor c;
-                if (store) {
-                    c = t->color[x.buffer][idx];
-                    if (x.rb_swap) {
-                        uint32_t tmp = c.u[0];
-                        c.u[0] = c.u[2];
-                        c.u[2] = tmp;
+            for (unsigned sy = 0; sy < ns; sy++) {
+                for (unsigned sx = 0; sx < ns; sx++) {
+                    uint32_t xx = (t->x0 + px) * ns + sx;
+                    uint32_t y = (t->y0 + py) * ns + sy;
+                    if (x.flip_y && x.height) {
+                        y = x.height - 1 - y;
                     }
-                    color_encode(x.fmt, &c, is_int, buf);
-                    v3d_mem_write(mem, va, buf, cpp);
-                } else {
-                    v3d_mem_read(mem, va, buf, cpp);
-                    color_decode(x.fmt, buf, &c, is_int);
-                    if (x.rb_swap) {
-                        uint32_t tmp = c.u[0];
-                        c.u[0] = c.u[2];
-                        c.u[2] = tmp;
+                    xfer_pixel(mem, t, f, &x, store, idx,
+                               x.addr + v3d_tiled_offset(x.layout, cpp, xx, y,
+                                                         stride, mb_h), cpp);
+                    if (!store) {
+                        break;
                     }
-                    if (x.force_a1) {
-                        if (is_int) {
-                            c.u[3] = 1;
-                        } else {
-                            c.f[3] = 1.0f;
-                        }
-                    }
-                    rt_quantize(rt, &c);
-                    t->color[x.buffer][idx] = c;
                 }
-                continue;
-            }
-
-            /* depth / stencil */
-            bool do_z = x.buffer == 9 || x.buffer == 11;
-            bool do_s = x.buffer == 10 || x.buffer == 11;
-            if (store) {
-                uint32_t v;
-                switch (x.fmt) {
-                case OF_D32F:
-                    if (do_z) {
-                        v = v3d_fui(t->z[idx]);
-                        v3d_mem_write(mem, va, &v, 4);
-                    }
+                if (!store) {
                     break;
-                case OF_D16:
-                    if (do_z) {
-                        uint16_t hv = to_unorm(t->z[idx], 16);
-                        v3d_mem_write(mem, va, &hv, 2);
-                    }
-                    break;
-                case OF_S8:
-                    if (do_s) {
-                        v3d_mem_write(mem, va, &t->st[idx], 1);
-                    }
-                    break;
-                default:        /* d24s8, d24 */
-                    v = (do_z && do_s) ? 0 : v3d_ld32(mem, va);
-                    if (do_z) {
-                        v = (v & 0xff) | to_unorm(t->z[idx], 24) << 8;
-                    }
-                    if (do_s) {
-                        v = (v & ~0xffu) | t->st[idx];
-                    }
-                    v3d_st32(mem, va, v);
-                    break;
-                }
-            } else {
-                switch (x.fmt) {
-                case OF_D32F:
-                    if (do_z) {
-                        t->z[idx] = v3d_depth_quantize(f->depth_type,
-                                        v3d_uif(v3d_ld32(mem, va)));
-                    }
-                    break;
-                case OF_D16: {
-                    uint16_t hv;
-                    v3d_mem_read(mem, va, &hv, 2);
-                    if (do_z) {
-                        t->z[idx] = v3d_depth_quantize(f->depth_type,
-                                        unorm(le16_to_cpu(hv), 16));
-                    }
-                    break;
-                }
-                case OF_S8:
-                    if (do_s) {
-                        v3d_mem_read(mem, va, &t->st[idx], 1);
-                    }
-                    break;
-                default: {
-                    uint32_t v = v3d_ld32(mem, va);
-                    if (do_z) {
-                        t->z[idx] = v3d_depth_quantize(f->depth_type,
-                                                       unorm(v >> 8, 24));
-                    }
-                    if (do_s) {
-                        t->st[idx] = v;
-                    }
-                    break;
-                }
                 }
             }
         }
