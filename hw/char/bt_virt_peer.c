@@ -35,6 +35,7 @@
 #include "crypto/aes.h"
 #include "bt_virt_peer.h"
 #include "bt_crypto.h"
+#include "bt_mic.h"
 #include "trace.h"
 
 /* ---- L2CAP ---- */
@@ -60,6 +61,8 @@
 #define L2CAP_LE_CONN_RSP       0x15
 
 #define L2CAP_DEFAULT_MTU       672
+/* AVDTP (media): what headphones take, for 3 LDAC 990 kbit/s frames */
+#define L2CAP_AVDTP_MTU         1005
 
 #define PSM_SDP                 0x0001
 #define PSM_HID_CTRL            0x0011
@@ -161,6 +164,7 @@ struct BTVirtPeer {
 
     /* speaker */
     BTA2dpSink *a2dp;
+    BTMic *mic;
 
     /* LE */
     GattAttr gatt[GATT_MAX_ATTRS];
@@ -1959,7 +1963,7 @@ static void chan_send_conf_req(BTVirtPeer *p, L2CAPChan *c)
     stw_le_p(&r[2], 0);
     r[4] = 0x01;                        /* MTU */
     r[5] = 2;
-    stw_le_p(&r[6], L2CAP_DEFAULT_MTU);
+    stw_le_p(&r[6], c->psm == PSM_AVDTP ? L2CAP_AVDTP_MTU : L2CAP_DEFAULT_MTU);
     l2cap_sig_send(p, L2CAP_CID_SIGNALING, L2CAP_CONF_REQ, next_ident(p),
                    r, 8);
 }
@@ -1979,7 +1983,7 @@ static void chan_opened(BTVirtPeer *p, L2CAPChan *c)
         p->rfcomm = c;
         rfcomm_reset(p);
     } else if (c->psm == PSM_AVDTP || c->psm == PSM_AVCTP) {
-        bt_a2dp_chan_opened(p->a2dp, c->psm, c->lcid, c->rcid);
+        bt_a2dp_chan_opened(p->a2dp, c->psm, c->lcid, c->rcid, c->rmtu);
     }
     if (hid_ready(p) && p->hid_queue->len) {
         /* give the host a moment to create its input device */
@@ -3456,6 +3460,11 @@ BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p)
     return p->a2dp;
 }
 
+BTMic *bt_virt_peer_mic(BTVirtPeer *p)
+{
+    return p->mic;
+}
+
 BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
                              const char *name, const BTVirtPeerOps *ops,
                              void *opaque)
@@ -3481,7 +3490,8 @@ BTVirtPeer *bt_virt_peer_new(BTVirtPeerKind kind, const uint8_t addr[6],
         break;
     case BT_PEER_A2DP_SINK:
         sdp_build_speaker(p);
-        p->a2dp = bt_a2dp_sink_new(a2dp_send, p);
+        p->mic = bt_mic_new();
+        p->a2dp = bt_a2dp_sink_new(a2dp_send, p, p->mic);
         break;
     default:
         gatt_build(p);
@@ -3505,6 +3515,7 @@ void bt_virt_peer_free(BTVirtPeer *p)
     if (p->a2dp) {
         bt_a2dp_sink_free(p->a2dp);
     }
+    bt_mic_free(p->mic);
     timer_free(p->hid_timer);
     g_byte_array_free(p->hid_queue, true);
     g_byte_array_free(p->rfc_txq, true);

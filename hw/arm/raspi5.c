@@ -66,6 +66,8 @@ struct Raspi5bMachineState {
     char *midi;                 /* chardev id for the HAT's MIDI port */
     char *bt_audiodev;          /* what the virtual BT speaker plays to */
     char *bt_wav;               /* ...and the WAV file it writes */
+    char *bt_codecs;            /* the A2DP codecs it offers */
+    char *bt_mic;               /* its microphone (HFP, duplex codecs) */
     char *bt_bond_file;         /* where the virtual BT devices keep bonds */
     char *bt_io_cap;            /* ...and what they can show/input */
     char *cam[2];               /* camera module on the CAM/DISP 0/1 port */
@@ -483,6 +485,14 @@ static void raspi5_init(MachineState *machine)
             object_property_set_str(OBJECT(bt), "a2dp-wav", s->bt_wav,
                                     &error_fatal);
         }
+        if (s->bt_codecs) {
+            object_property_set_str(OBJECT(bt), "a2dp-codecs", s->bt_codecs,
+                                    &error_fatal);
+        }
+        if (s->bt_mic) {
+            object_property_set_str(OBJECT(bt), "mic", s->bt_mic,
+                                    &error_fatal);
+        }
     }
     qdev_prop_set_chr(DEVICE(&s->soc.uarta), "chardev", bt);
 
@@ -710,6 +720,32 @@ static void raspi5_set_bt_wav(Object *obj, const char *v, Error **errp)
 
     g_free(s->bt_wav);
     s->bt_wav = g_strdup(v);
+}
+
+static char *raspi5_get_bt_codecs(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->bt_codecs);
+}
+
+static void raspi5_set_bt_codecs(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->bt_codecs);
+    s->bt_codecs = g_strdup(v);
+}
+
+static char *raspi5_get_bt_mic(Object *obj, Error **errp)
+{
+    return g_strdup(RASPI5B_MACHINE(obj)->bt_mic);
+}
+
+static void raspi5_set_bt_mic(Object *obj, const char *v, Error **errp)
+{
+    Raspi5bMachineState *s = RASPI5B_MACHINE(obj);
+
+    g_free(s->bt_mic);
+    s->bt_mic = g_strdup(v);
 }
 
 static char *raspi5_get_cam(Raspi5bMachineState *s, int i)
@@ -963,6 +999,17 @@ static void raspi5_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "bt-wav",
         "Also write what the virtual Bluetooth speaker receives to this WAV "
         "file (decoded, not paced by an audio clock)");
+    object_class_property_add_str(oc, "bt-codecs", raspi5_get_bt_codecs,
+                                  raspi5_set_bt_codecs);
+    object_class_property_set_description(oc, "bt-codecs",
+        "A2DP codecs the virtual Bluetooth speaker offers: comma separated "
+        "sbc, aptx, aptx_hd, aptx_ll, faststream, ldac, opus_05, opus_g; "
+        "default: all it decodes (all but ldac); all");
+    object_class_property_add_str(oc, "bt-mic", raspi5_get_bt_mic,
+                                  raspi5_set_bt_mic);
+    object_class_property_set_description(oc, "bt-mic",
+        "Microphone of the virtual Bluetooth headset: tone[:FREQ[:DBFS]] "
+        "(default tone:1000:-12), wav:FILE (looped) or silence");
     object_class_property_add_str(oc, "cam0", raspi5_get_cam0,
                                   raspi5_set_cam0);
     object_class_property_set_description(oc, "cam0",

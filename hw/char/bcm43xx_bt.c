@@ -37,7 +37,10 @@
  *   a2dp-audiodev  audiodev the speaker plays to (default: the default one)
  *   a2dp-wav       file the speaker also writes the decoded stream to
  *   a2dp-volume    the speaker's AVRCP absolute volume, 0..127
- *   a2dp-status    the speaker's stream state, codec and frame count
+ *   a2dp-status    the speaker's stream state, codec, bitrate, frame count
+ *   a2dp-codecs    the codecs it offers (default: all it decodes)
+ *   a2dp-raw       file the speaker writes the received codec frames to
+ *   mic            the headset's microphone: tone[:FREQ[:DBFS]], wav:FILE
  *   le-mouse       "dx dy [buttons [wheel]]": move/click the LE mouse
  *   le-type        text typed on the LE mouse's keyboard part
  *   le-hid-connected  whether the LE HID device reports are subscribed
@@ -78,6 +81,7 @@
 #include "qapi/qapi-builtin-type-infos.h"
 #include "hw/char/bcm43xx_bt.h"
 #include "bt_virt_peer.h"
+#include "bt_mic.h"
 #include "trace.h"
 
 #define H4_CMD      0x01
@@ -1753,6 +1757,48 @@ static void bt_prop_set_a2dp_wav(Object *obj, const char *path, Error **errp)
     bt_a2dp_set_wav(bt_virt_peer_a2dp(s->peers[PEER_SPK]), path);
 }
 
+static char *bt_prop_get_a2dp_codecs(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return bt_a2dp_get_codecs(bt_virt_peer_a2dp(s->peers[PEER_SPK]));
+}
+
+static void bt_prop_set_a2dp_codecs(Object *obj, const char *v, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_a2dp_set_codecs(bt_virt_peer_a2dp(s->peers[PEER_SPK]), v, errp);
+}
+
+static char *bt_prop_get_a2dp_raw(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return g_strdup(bt_a2dp_get_raw(bt_virt_peer_a2dp(s->peers[PEER_SPK])));
+}
+
+static void bt_prop_set_a2dp_raw(Object *obj, const char *path, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_a2dp_set_raw(bt_virt_peer_a2dp(s->peers[PEER_SPK]), path);
+}
+
+static char *bt_prop_get_mic(Object *obj, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    return g_strdup(bt_mic_get(bt_virt_peer_mic(s->peers[PEER_SPK])));
+}
+
+static void bt_prop_set_mic(Object *obj, const char *v, Error **errp)
+{
+    BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
+
+    bt_mic_set(bt_virt_peer_mic(s->peers[PEER_SPK]), v, errp);
+}
+
 static char *bt_prop_get_a2dp_status(Object *obj, Error **errp)
 {
     BCM43xxBTChardev *s = CHARDEV_BCM43XX_BT(obj);
@@ -2285,6 +2331,22 @@ static void bt_chr_class_init(ObjectClass *oc, const void *data)
         "AVRCP absolute volume of the virtual speaker (0..127)");
     object_class_property_add_str(oc, "a2dp-status", bt_prop_get_a2dp_status,
                                   NULL);
+    object_class_property_add_str(oc, "a2dp-codecs", bt_prop_get_a2dp_codecs,
+                                  bt_prop_set_a2dp_codecs);
+    object_class_property_set_description(oc, "a2dp-codecs",
+        "A2DP codecs the virtual speaker offers: comma list of sbc, aptx, "
+        "aptx_hd, aptx_ll, faststream, ldac, opus_05, opus_g; \"default\" "
+        "(all that are decoded: all but ldac) or \"all\"");
+    object_class_property_add_str(oc, "a2dp-raw", bt_prop_get_a2dp_raw,
+                                  bt_prop_set_a2dp_raw);
+    object_class_property_set_description(oc, "a2dp-raw",
+        "File the virtual speaker writes the received codec frames to");
+    object_class_property_add_str(oc, "mic", bt_prop_get_mic,
+                                  bt_prop_set_mic);
+    object_class_property_set_description(oc, "mic",
+        "Microphone of the virtual headset (HFP, duplex A2DP codecs): "
+        "tone[:FREQ[:DBFS]] (default 1000 Hz, -12 dBFS), wav:FILE or "
+        "silence");
     object_class_property_add_str(oc, "le-mouse", bt_prop_get_hid_type,
                                   bt_prop_set_le_mouse);
     object_class_property_set_description(oc, "le-mouse",

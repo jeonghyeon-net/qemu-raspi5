@@ -1358,6 +1358,11 @@ if not get_option('sndio').auto() or have_system
   sndio = dependency('sndio', required: get_option('sndio'),
                     method: 'pkg-config')
 endif
+# Opus decoder for the emulated Bluetooth headset (optional)
+opus = not_found
+if have_system
+  opus = dependency('opus', required: false, method: 'pkg-config')
+endif
 
 spice_protocol = not_found
 if not get_option('spice_protocol').auto() or have_system
@@ -2497,6 +2502,7 @@ config_host_data.set('CONFIG_PIXMAN', pixman.found())
 config_host_data.set('CONFIG_PASST', enable_passt)
 config_host_data.set('CONFIG_SLIRP', slirp.found())
 config_host_data.set('CONFIG_SNAPPY', snappy.found())
+config_host_data.set('CONFIG_OPUS', opus.found())
 config_host_data.set('CONFIG_SOLARIS', host_os == 'sunos')
 if have_tcg
   config_host_data.set('CONFIG_TCG', 1)
@@ -4997,6 +5003,7 @@ if host_os == 'linux'
 endif
 summary_info += {'PipeWire support':  pipewire}
 summary_info += {'JACK support':      jack}
+summary_info += {'Opus (Bluetooth)':  opus}
 summary(summary_info, bool_yn: true, section: 'Audio backends')
 
 # Network backends

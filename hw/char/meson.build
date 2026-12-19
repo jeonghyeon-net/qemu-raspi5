@@ -42,6 +42,7 @@ system_ss.add(when: 'CONFIG_DW8250', if_true: files('dw8250.c'))
 
 specific_ss.add(when: 'CONFIG_TERMINAL3270', if_true: files('terminal3270.c'))
 specific_ss.add(when: 'CONFIG_PSERIES', if_true: files('spapr_vty.c'))
-system_ss.add(when: 'CONFIG_BCM43XX_BT', if_true: files('bcm43xx_bt.c', 'bt_virt_peer.c',
-                                                    'bt_a2dp.c', 'bt_sbc.c', 'bt_aptx.c',
-                                                    'bt_crypto.c'))
+system_ss.add(when: 'CONFIG_BCM43XX_BT', if_true: [files('bcm43xx_bt.c', 'bt_virt_peer.c',
+                                                    'bt_a2dp.c', 'bt_a2dp_codec.c',
+                                                    'bt_sbc.c', 'bt_aptx.c', 'bt_mic.c',
+                                                    'bt_crypto.c'), opus])

@@ -156,8 +156,9 @@ bool bt_virt_peer_spp_send(BTVirtPeer *p, const char *text, Error **errp);
 bool bt_virt_peer_le_mouse(BTVirtPeer *p, int dx, int dy, int buttons,
                            int wheel, Error **errp);
 
-/* The speaker's A2DP sink */
+/* The speaker's A2DP sink, and its microphone */
 BTA2dpSink *bt_virt_peer_a2dp(BTVirtPeer *p);
+BTMic *bt_virt_peer_mic(BTVirtPeer *p);
 
 /*
  * LE: GAP Appearance (advertised and in GATT).  Desktop Bluetooth UIs

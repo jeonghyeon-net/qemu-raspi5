@@ -1,12 +1,15 @@
 /*
  * A2DP sink and AVRCP target of the virtual Bluetooth speaker
  *
- *   - AVDTP signalling (1.3): one SBC sink stream end point; discover,
- *     (all) capabilities, set/get configuration, reconfigure, open, start,
+ *   - AVDTP signalling (1.3): one sink stream end point per codec (SBC,
+ *     aptX, aptX HD, aptX LL, FastStream, LDAC, Opus 05, Opus G: see
+ *     bt_a2dp_codec.c), of which one at a time streams; discover, (all)
+ *     capabilities, set/get configuration, reconfigure, open, start,
  *     suspend, close, abort, delay report
- *   - the AVDTP media channel: RTP + A2DP SBC payload, decoded (bt_sbc.c)
- *     and played through a QEMU audio backend, and/or written as received
- *     to a WAV file (not paced by any audio clock: handy for tests)
+ *   - the AVDTP media channel: decoded and played through a QEMU audio
+ *     backend, and/or written as received to a WAV file (not paced by any
+ *     audio clock: handy for tests), and/or the codec frames written raw;
+ *     duplex codecs get the microphone (bt_mic.c) sent back
  *   - AVCTP/AVRCP 1.6 target (category 2, amplifier): unit/subunit info,
  *     pass through, GetCapabilities, absolute volume with notifications
  *
@@ -21,8 +24,10 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qemu/audio.h"
+#include "qemu/timer.h"
 #include "bt_a2dp.h"
-#include "bt_sbc.h"
+#include "bt_a2dp_codec.h"
+#include "bt_mic.h"
 #include "trace.h"
 
 /* ---- AVDTP ---- */
@@ -56,11 +61,11 @@
 #define AVDTP_CAT_MEDIA_CODEC       0x07
 #define AVDTP_CAT_DELAY_REPORTING   0x08
 
-#define SEID                        1
+/* Stream end point of codec c: SEID c + 1 */
+#define SEID(c)                     ((c) + 1)
+#define SEID_CODEC(seid)            ((seid) - 1)
 #define DELAY_REPORT                1500    /* 150 ms, in 1/10 ms */
-
-/* SBC capabilities: all modes, 2..53 bitpool */
-static const uint8_t sbc_caps[4] = { 0xff, 0xff, 2, 53 };
+#define MIC_RETURN                  1       /* bt_mic stream of return audio */
 
 typedef enum {
     STREAM_IDLE, STREAM_CONFIGURED, STREAM_OPEN, STREAM_STREAMING
@@ -99,20 +104,25 @@ static const char *const state_names[] = {
 struct BTA2dpSink {
     BTA2dpSendFn *send;
     void *opaque;
+    BTMic *mic;
 
     /* AVDTP */
+    uint32_t codecs;                    /* the SEPs we have, by codec */
     uint16_t sig_lcid, sig_rcid;
-    uint16_t media_lcid, media_rcid;
+    uint16_t media_lcid, media_rcid, media_rmtu;
     StreamState state;
+    int codec;                          /* of the configured SEP, or -1 */
     uint8_t int_seid;
     uint8_t label;                      /* of our own commands */
     bool delay_reporting;
-    uint8_t cfg[4];                     /* SBC configuration */
-    SbcDecoder sbc;
-    uint64_t frames;
-    uint64_t bad_packets;
+    uint8_t cfg[A2DP_CODEC_ELEM_MAX];   /* Media Codec configuration */
+    uint8_t cfg_len;
+    A2dpStream *stream;
+    uint64_t packets;
     uint64_t dropped;                   /* PCM frames, host ahead */
     uint64_t underruns;
+    QEMUTimer *ret_timer;               /* return direction audio */
+    int64_t ret_next;                   /* ns */
 
     /* AVCTP */
     uint16_t avctp_lcid, avctp_rcid;
@@ -133,6 +143,11 @@ struct BTA2dpSink {
     FILE *wav;
     int wav_rate;
     uint32_t wav_bytes;
+
+    /* raw codec frames */
+    char *raw_path;
+    FILE *raw;
+    GByteArray *raw_buf;
 };
 
 /* ------------------------------------------------------------------ */
@@ -140,15 +155,7 @@ struct BTA2dpSink {
 
 static int a2dp_rate(BTA2dpSink *a)
 {
-    static const int rates[4] = { 48000, 44100, 32000, 16000 };
-    int i;
-
-    for (i = 0; i < 4; i++) {
-        if (a->cfg[0] & (0x10 << i)) {
-            return rates[i];
-        }
-    }
-    return 44100;
+    return a->stream ? a2dp_stream_rate(a->stream) : 44100;
 }
 
 static void a2dp_audio_cb(void *opaque, int avail)
@@ -228,7 +235,7 @@ static void a2dp_audio_stop(BTA2dpSink *a)
     a->primed = false;
 }
 
-static void a2dp_queue(BTA2dpSink *a, const int16_t *pcm, int n, int nch)
+static void a2dp_queue(BTA2dpSink *a, const int16_t *pcm, int n)
 {
     unsigned max = a2dp_rate(a) * MAX_BUFFER_MS / 1000, wr;
     int i;
@@ -240,8 +247,8 @@ static void a2dp_queue(BTA2dpSink *a, const int16_t *pcm, int n, int nch)
             a->dropped++;
         }
         wr = (a->rd + a->fill) % RING_FRAMES;
-        a->ring[wr * 2] = pcm[i * nch];
-        a->ring[wr * 2 + 1] = pcm[i * nch + nch - 1];
+        a->ring[wr * 2] = pcm[i * 2];
+        a->ring[wr * 2 + 1] = pcm[i * 2 + 1];
         a->fill++;
     }
 }
@@ -278,9 +285,9 @@ static void a2dp_wav_close(BTA2dpSink *a)
 }
 
 /* Stereo S16LE; a new file whenever the sampling rate changes */
-static void a2dp_wav_write(BTA2dpSink *a, const int16_t *pcm, int n, int nch)
+static void a2dp_wav_write(BTA2dpSink *a, const int16_t *pcm, int n)
 {
-    uint8_t buf[4 * SBC_MAX_SAMPLES];
+    g_autofree uint8_t *buf = NULL;
     int i;
 
     if (!a->wav_path) {
@@ -301,49 +308,77 @@ static void a2dp_wav_write(BTA2dpSink *a, const int16_t *pcm, int n, int nch)
         a->wav_bytes = 0;
         a2dp_wav_header(a);
     }
-    for (i = 0; i < n; i++) {
-        stw_le_p(&buf[4 * i], pcm[i * nch]);
-        stw_le_p(&buf[4 * i + 2], pcm[i * nch + nch - 1]);
+    buf = g_malloc(4 * n);
+    for (i = 0; i < 2 * n; i++) {
+        stw_le_p(&buf[2 * i], pcm[i]);
     }
     if (fwrite(buf, 4, n, a->wav) == n) {
         a->wav_bytes += 4 * n;
     }
 }
 
-/* RTP packet with an A2DP SBC payload */
+static void a2dp_pcm(void *opaque, const int16_t *pcm, int n)
+{
+    BTA2dpSink *a = opaque;
+
+    if (a->voice) {
+        a2dp_queue(a, pcm, n);
+    }
+    a2dp_wav_write(a, pcm, n);
+}
+
+static void a2dp_raw_flush(BTA2dpSink *a)
+{
+    if (a->raw && a->raw_buf->len) {
+        if (fwrite(a->raw_buf->data, 1, a->raw_buf->len, a->raw) !=
+            a->raw_buf->len || fflush(a->raw)) {
+            warn_report("bt-a2dp: cannot write %s", a->raw_path);
+        }
+    }
+    g_byte_array_set_size(a->raw_buf, 0);
+}
+
 static void a2dp_media_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
 {
-    int16_t pcm[2 * SBC_MAX_SAMPLES];
-    SbcFrameInfo fi;
-    size_t hl;
-    int nframes, n;
+    if (a->state != STREAM_STREAMING || !a->stream) {
+        return;
+    }
+    a->packets++;
+    if (a->raw_path && !a->raw) {
+        a->raw = fopen(a->raw_path, "wb");
+        if (!a->raw) {
+            warn_report("bt-a2dp: cannot create %s", a->raw_path);
+            g_free(a->raw_path);
+            a->raw_path = NULL;
+        }
+    }
+    a2dp_stream_recv(a->stream, d, len, a2dp_pcm, a,
+                     a->raw ? a->raw_buf : NULL);
+    a2dp_raw_flush(a);
+}
 
-    if (a->state != STREAM_STREAMING || len < 13 || (d[0] >> 6) != 2) {
-        a->bad_packets++;
+/* Duplex codecs: send the microphone back on the media channel */
+static void a2dp_return_cb(void *opaque)
+{
+    BTA2dpSink *a = opaque;
+    int rate, n;
+    int16_t pcm[2048];
+    uint8_t pkt[1024];
+    size_t len;
+
+    if (a->state != STREAM_STREAMING || !a->stream || !a->media_lcid) {
         return;
     }
-    hl = 12 + 4 * (d[0] & 0x0f);
-    if (len <= hl || (d[hl] & 0x80)) {  /* fragmented frames: unsupported */
-        a->bad_packets++;
-        return;
+    rate = a2dp_stream_return_rate(a->stream);
+    n = MIN(a2dp_stream_return_samples(a->stream), ARRAY_SIZE(pcm));
+    bt_mic_read(a->mic, MIC_RETURN, rate, pcm, n);
+    len = a2dp_stream_return_packet(a->stream, pcm, pkt,
+                                    MIN(sizeof(pkt), a->media_rmtu));
+    if (len) {
+        a->send(a->opaque, a->media_rcid, pkt, len);
     }
-    nframes = d[hl] & 0x0f;
-    d += hl + 1;
-    len -= hl + 1;
-    while (nframes-- && len) {
-        n = sbc_decode_frame(&a->sbc, d, len, pcm, &fi);
-        if (n < 0) {
-            a->bad_packets++;
-            return;
-        }
-        if (a->voice) {
-            a2dp_queue(a, pcm, fi.samples, fi.channels);
-        }
-        a2dp_wav_write(a, pcm, fi.samples, fi.channels);
-        a->frames++;
-        d += n;
-        len -= n;
-    }
+    a->ret_next += (int64_t)n * NANOSECONDS_PER_SECOND / rate;
+    timer_mod(a->ret_timer, a->ret_next);
 }
 
 /* ------------------------------------------------------------------ */
@@ -352,7 +387,7 @@ static void a2dp_media_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
 static void avdtp_send(BTA2dpSink *a, uint8_t label, uint8_t msg, uint8_t sig,
                        const uint8_t *params, size_t len)
 {
-    uint8_t buf[32];
+    uint8_t buf[64];
 
     assert(len <= sizeof(buf) - 2);
     buf[0] = label << 4 | msg;
@@ -361,18 +396,22 @@ static void avdtp_send(BTA2dpSink *a, uint8_t label, uint8_t msg, uint8_t sig,
     a->send(a->opaque, a->sig_rcid, buf, len + 2);
 }
 
-static size_t avdtp_caps(BTA2dpSink *a, uint8_t *r, bool all, bool config)
+static size_t avdtp_caps(BTA2dpSink *a, int codec, uint8_t *r, bool all,
+                         bool config)
 {
     size_t n = 0;
 
     r[n++] = AVDTP_CAT_MEDIA_TRANSPORT;
     r[n++] = 0;
     r[n++] = AVDTP_CAT_MEDIA_CODEC;
-    r[n++] = 6;
-    r[n++] = 0x00;                      /* audio */
-    r[n++] = 0x00;                      /* SBC */
-    memcpy(&r[n], config ? a->cfg : sbc_caps, 4);
-    n += 4;
+    if (config) {
+        r[n++] = a->cfg_len;
+        memcpy(&r[n], a->cfg, a->cfg_len);
+        n += a->cfg_len;
+    } else {
+        r[n] = a2dp_codec_caps(codec, &r[n + 1]);
+        n += 1 + r[n];
+    }
     if (all) {
         r[n++] = AVDTP_CAT_DELAY_REPORTING;
         r[n++] = 0;
@@ -380,20 +419,11 @@ static size_t avdtp_caps(BTA2dpSink *a, uint8_t *r, bool all, bool config)
     return n;
 }
 
-/* Exactly one bit of each field, bitpool within our range */
-static bool sbc_config_ok(const uint8_t *c)
-{
-    return ctpop8(c[0] & 0xf0) == 1 && ctpop8(c[0] & 0x0f) == 1 &&
-           ctpop8(c[1] & 0xf0) == 1 && ctpop8(c[1] & 0x0c) == 1 &&
-           ctpop8(c[1] & 0x03) == 1 && c[2] >= 2 && c[2] <= c[3] &&
-           c[3] <= 250;
-}
-
 /* Parse the service capabilities of (RE)SET_CONFIGURATION */
-static uint8_t avdtp_parse_config(BTA2dpSink *a, const uint8_t *d, size_t len,
-                                  uint8_t *bad_cat)
+static uint8_t avdtp_parse_config(BTA2dpSink *a, int codec, const uint8_t *d,
+                                  size_t len, uint8_t *bad_cat)
 {
-    bool codec = false;
+    bool have_codec = false;
 
     while (len >= 2) {
         uint8_t cat = d[0], l = d[1];
@@ -405,13 +435,14 @@ static uint8_t avdtp_parse_config(BTA2dpSink *a, const uint8_t *d, size_t len,
         if (cat == AVDTP_CAT_DELAY_REPORTING) {
             a->delay_reporting = true;
         } else if (cat == AVDTP_CAT_MEDIA_CODEC) {
-            if (l != 6 || d[2] != 0x00 || d[3] != 0x00 ||
-                !sbc_config_ok(d + 4)) {
+            if (l > sizeof(a->cfg) ||
+                !a2dp_codec_config_ok(codec, d + 2, l)) {
                 *bad_cat = cat;
                 return AVDTP_ERR_INVALID_CODEC;
             }
-            memcpy(a->cfg, d + 4, 4);
-            codec = true;
+            memcpy(a->cfg, d + 2, l);
+            a->cfg_len = l;
+            have_codec = true;
         } else if (cat != AVDTP_CAT_MEDIA_TRANSPORT) {
             *bad_cat = cat;
             return AVDTP_ERR_UNSUPPORTED_CFG;
@@ -419,11 +450,19 @@ static uint8_t avdtp_parse_config(BTA2dpSink *a, const uint8_t *d, size_t len,
         d += 2 + l;
         len -= 2 + l;
     }
-    if (!codec) {
+    if (!have_codec) {
         *bad_cat = AVDTP_CAT_MEDIA_CODEC;
         return AVDTP_ERR_INVALID_CODEC;
     }
     return 0;
+}
+
+/* (Re)create the stream for the configured codec */
+static void a2dp_new_stream(BTA2dpSink *a, int codec)
+{
+    a2dp_stream_free(a->stream);
+    a->codec = codec;
+    a->stream = a2dp_stream_new(codec, a->cfg, a->cfg_len);
 }
 
 static void a2dp_set_state(BTA2dpSink *a, StreamState st)
@@ -433,21 +472,38 @@ static void a2dp_set_state(BTA2dpSink *a, StreamState st)
     }
     trace_bt_a2dp_state(state_names[a->state], state_names[st]);
     if (st == STREAM_STREAMING) {
-        sbc_decoder_reset(&a->sbc);
+        a2dp_stream_reset(a->stream);
         a2dp_audio_start(a);
+        if (a2dp_stream_return_rate(a->stream)) {
+            a->ret_next = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            timer_mod(a->ret_timer, a->ret_next);
+        }
     } else if (a->state == STREAM_STREAMING) {
         a2dp_audio_stop(a);
+        timer_del(a->ret_timer);
         if (a->wav) {
             a2dp_wav_header(a);         /* a valid file between streams */
         }
     }
     a->state = st;
+    if (st == STREAM_IDLE) {
+        a2dp_stream_free(a->stream);
+        a->stream = NULL;
+        a->codec = -1;
+    }
+}
+
+static bool a2dp_has_seid(BTA2dpSink *a, int seid)
+{
+    return seid >= 1 && seid <= A2DP_NUM_CODECS &&
+           (a->codecs & (1u << SEID_CODEC(seid)));
 }
 
 static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
 {
-    uint8_t label, sig, r[32], err = 0, cat = 0;
+    uint8_t label, sig, r[64], err = 0, cat = 0, seid;
     size_t n = 0;
+    int c;
 
     if (len < 2) {
         return;
@@ -461,21 +517,41 @@ static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
     d += 2;
     len -= 2;
 
-    /* all but DISCOVER name our SEP first */
+    /* all but DISCOVER name a SEP first */
+    seid = len ? d[0] >> 2 : 0;
+    c = SEID_CODEC(seid);
     if (sig != AVDTP_DISCOVER && sig <= AVDTP_DELAYREPORT &&
-        (len < 1 || (d[0] >> 2) != SEID)) {
+        (len < 1 || !a2dp_has_seid(a, seid))) {
         err = len < 1 ? AVDTP_ERR_BAD_LENGTH : AVDTP_ERR_BAD_ACP_SEID;
+        goto reject;
+    }
+    /* ...and all but these the one that is configured */
+    if (sig != AVDTP_DISCOVER && sig != AVDTP_GET_CAPABILITIES &&
+        sig != AVDTP_GET_ALL_CAPABILITIES && sig != AVDTP_SET_CONFIGURATION &&
+        sig != AVDTP_ABORT && sig <= AVDTP_DELAYREPORT && c != a->codec) {
+        err = AVDTP_ERR_BAD_STATE;
+        if (sig == AVDTP_START || sig == AVDTP_SUSPEND) {
+            r[0] = seid << 2;
+            r[1] = err;
+            avdtp_send(a, label, AVDTP_MSG_REJECT, sig, r, 2);
+            return;
+        }
         goto reject;
     }
 
     switch (sig) {
     case AVDTP_DISCOVER:
-        r[n++] = SEID << 2 | (a->state != STREAM_IDLE) << 1;
-        r[n++] = 0x00 << 4 | 1 << 3;    /* audio, sink */
+        for (c = 0; c < A2DP_NUM_CODECS; c++) {
+            if (a->codecs & (1u << c)) {
+                r[n++] = SEID(c) << 2 |
+                         (a->state != STREAM_IDLE && c == a->codec) << 1;
+                r[n++] = 0x00 << 4 | 1 << 3;    /* audio, sink */
+            }
+        }
         break;
     case AVDTP_GET_CAPABILITIES:
     case AVDTP_GET_ALL_CAPABILITIES:
-        n = avdtp_caps(a, r, sig == AVDTP_GET_ALL_CAPABILITIES, false);
+        n = avdtp_caps(a, c, r, sig == AVDTP_GET_ALL_CAPABILITIES, false);
         break;
     case AVDTP_SET_CONFIGURATION:
         if (len < 2) {
@@ -484,7 +560,7 @@ static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
             err = AVDTP_ERR_SEP_IN_USE;
         } else {
             a->delay_reporting = false;
-            err = avdtp_parse_config(a, d + 2, len - 2, &cat);
+            err = avdtp_parse_config(a, c, d + 2, len - 2, &cat);
         }
         if (err) {
             r[0] = cat;
@@ -493,6 +569,7 @@ static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
             return;
         }
         a->int_seid = d[1] >> 2;
+        a2dp_new_stream(a, c);
         a2dp_set_state(a, STREAM_CONFIGURED);
         avdtp_send(a, label, AVDTP_MSG_ACCEPT, sig, NULL, 0);
         if (a->delay_reporting) {
@@ -507,13 +584,13 @@ static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
             err = AVDTP_ERR_BAD_STATE;
             goto reject;
         }
-        n = avdtp_caps(a, r, false, true);
+        n = avdtp_caps(a, c, r, false, true);
         break;
     case AVDTP_RECONFIGURE:
         if (a->state != STREAM_OPEN) {
             err = AVDTP_ERR_BAD_STATE;
         } else {
-            err = avdtp_parse_config(a, d + 1, len - 1, &cat);
+            err = avdtp_parse_config(a, c, d + 1, len - 1, &cat);
         }
         if (err) {
             r[0] = cat;
@@ -521,6 +598,7 @@ static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
             avdtp_send(a, label, AVDTP_MSG_REJECT, sig, r, 2);
             return;
         }
+        a2dp_new_stream(a, c);
         break;
     case AVDTP_OPEN:
         if (a->state != STREAM_CONFIGURED) {
@@ -532,7 +610,7 @@ static void avdtp_sig_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
     case AVDTP_START:
     case AVDTP_SUSPEND:
         if (a->state != (sig == AVDTP_START ? STREAM_OPEN : STREAM_STREAMING)) {
-            r[0] = SEID << 2;
+            r[0] = seid << 2;
             r[1] = AVDTP_ERR_BAD_STATE;
             avdtp_send(a, label, AVDTP_MSG_REJECT, sig, r, 2);
             return;
@@ -698,7 +776,7 @@ static void avctp_recv(BTA2dpSink *a, const uint8_t *d, size_t len)
 /* Channels                                                           */
 
 void bt_a2dp_chan_opened(BTA2dpSink *a, uint16_t psm, uint16_t lcid,
-                         uint16_t rcid)
+                         uint16_t rcid, uint16_t rmtu)
 {
     if (psm == PSM_AVCTP) {
         a->avctp_lcid = lcid;
@@ -710,6 +788,7 @@ void bt_a2dp_chan_opened(BTA2dpSink *a, uint16_t psm, uint16_t lcid,
     } else {
         a->media_lcid = lcid;
         a->media_rcid = rcid;
+        a->media_rmtu = rmtu;
     }
 }
 
@@ -806,34 +885,95 @@ const char *bt_a2dp_get_wav(BTA2dpSink *a)
 
 char *bt_a2dp_status(BTA2dpSink *a)
 {
-    static const char *const modes[4] = {
-        "joint-stereo", "stereo", "dual-channel", "mono"
-    };
-    const char *mode = "?";
-    int i;
+    g_autofree char *info = NULL;
 
-    if (a->state == STREAM_IDLE) {
-        return g_strdup_printf("idle, %" PRIu64 " frames", a->frames);
+    if (a->state == STREAM_IDLE || !a->stream) {
+        return g_strdup_printf("idle, %" PRIu64 " packets", a->packets);
     }
-    for (i = 0; i < 4; i++) {
-        if (a->cfg[0] & (1 << i)) {
-            mode = modes[i];
-        }
-    }
-    return g_strdup_printf("%s SBC %d Hz %s bitpool %d-%d, %" PRIu64
-                           " frames, %" PRIu64 " bad packets, %" PRIu64
-                           " samples dropped, %" PRIu64 " underruns",
-                           state_names[a->state], a2dp_rate(a), mode,
-                           a->cfg[2], a->cfg[3], a->frames, a->bad_packets,
+    info = a2dp_stream_info(a->stream);
+    return g_strdup_printf("%s %s, %" PRIu64 " samples dropped, %" PRIu64
+                           " underruns", state_names[a->state], info,
                            a->dropped, a->underruns);
 }
 
-BTA2dpSink *bt_a2dp_sink_new(BTA2dpSendFn *send, void *opaque)
+bool bt_a2dp_set_codecs(BTA2dpSink *a, const char *list, Error **errp)
+{
+    g_auto(GStrv) names = NULL;
+    uint32_t mask = 0;
+    int i, c;
+
+    if (!list || !*list || !strcmp(list, "default")) {
+        for (c = 0; c < A2DP_NUM_CODECS; c++) {
+            if (a2dp_codec_decoded(c)) {
+                mask |= 1u << c;
+            }
+        }
+    } else if (!strcmp(list, "all")) {
+        for (c = 0; c < A2DP_NUM_CODECS; c++) {
+            if (a2dp_codec_supported(c)) {
+                mask |= 1u << c;
+            }
+        }
+    } else {
+        names = g_strsplit(list, ",", -1);
+        for (i = 0; names[i]; i++) {
+            c = a2dp_codec_by_name(g_strstrip(names[i]));
+            if (c < 0 || !a2dp_codec_supported(c)) {
+                error_setg(errp, "unknown or unsupported A2DP codec '%s'",
+                           names[i]);
+                return false;
+            }
+            mask |= 1u << c;
+        }
+    }
+    if (!(mask & (1u << A2DP_CODEC_SBC))) {
+        error_setg(errp, "SBC is mandatory for an A2DP sink");
+        return false;
+    }
+    a->codecs = mask;
+    return true;
+}
+
+char *bt_a2dp_get_codecs(BTA2dpSink *a)
+{
+    GString *s = g_string_new(NULL);
+    int c;
+
+    for (c = 0; c < A2DP_NUM_CODECS; c++) {
+        if (a->codecs & (1u << c)) {
+            g_string_append_printf(s, "%s%s", s->len ? "," : "",
+                                   a2dp_codec_name(c));
+        }
+    }
+    return g_string_free(s, false);
+}
+
+void bt_a2dp_set_raw(BTA2dpSink *a, const char *path)
+{
+    if (a->raw) {
+        fclose(a->raw);
+        a->raw = NULL;
+    }
+    g_free(a->raw_path);
+    a->raw_path = path && *path ? g_strdup(path) : NULL;
+}
+
+const char *bt_a2dp_get_raw(BTA2dpSink *a)
+{
+    return a->raw_path ?: "";
+}
+
+BTA2dpSink *bt_a2dp_sink_new(BTA2dpSendFn *send, void *opaque, BTMic *mic)
 {
     BTA2dpSink *a = g_new0(BTA2dpSink, 1);
 
     a->send = send;
     a->opaque = opaque;
+    a->mic = mic;
+    a->codec = -1;
+    bt_a2dp_set_codecs(a, NULL, &error_abort);
+    a->ret_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a2dp_return_cb, a);
+    a->raw_buf = g_byte_array_new();
     a->volume = 100;
     a->vol_label = -1;
     a->ring = g_new0(int16_t, RING_FRAMES * 2);
@@ -846,6 +986,10 @@ void bt_a2dp_sink_free(BTA2dpSink *a)
         audio_be_close_out(a->be, a->voice);
     }
     a2dp_wav_close(a);
+    bt_a2dp_set_raw(a, NULL);
+    timer_free(a->ret_timer);
+    a2dp_stream_free(a->stream);
+    g_byte_array_free(a->raw_buf, true);
     g_free(a->wav_path);
     g_free(a->audiodev);
     g_free(a->ring);

@@ -1040,7 +1040,9 @@ S: Odd Fixes
 F: hw/arm/raspi*.c
 F: hw/arm/raspi5_thermal.c
 F: hw/*/bcm283*
+F: hw/char/bt_a2dp_codec.*
 F: hw/char/bt_aptx.*
+F: hw/char/bt_mic.*
 F: include/hw/arm/rasp*
 F: include/hw/*/bcm283*
 F: docs/system/arm/raspi.rst
