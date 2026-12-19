@@ -78,3 +78,18 @@ Three concurrent decodes also match.  Long-term reference pictures are
 implemented but have not been tested.  Tiles together with WPP are not
 handled; Main and Main 10 do not allow that combination, and the driver
 does not support it either.
+
+## Display
+
+With vc4 KMS the decoded pictures can be shown without a copy: the HVS
+(`bcm2712_hvs.c`) scans out NV12 in SAND128/SAND256 columns and P030
+(10-bit SAND128), the layouts the decoder writes, through `iommu4`.  For
+example, with the Raspberry Pi FFmpeg's DRM output device:
+
+    ffmpeg -hwaccel drm -hwaccel_output_format drm_prime -i clip.mkv -f vout_drm -
+
+imports the decoder's capture buffers as `NV12`/`P030` frame buffers with
+`DRM_FORMAT_MOD_BROADCOM_SAND128` (column height from the pitch) on an
+overlay plane, scaled to the HDMI mode.  Screen dumps of 720p and 1080p
+8-bit and 360p and 2160p 10-bit clips match the software-decoded frames
+(PSNR 59-68 dB, the difference being the HVS model's 8-bit conversion).

@@ -18,8 +18,11 @@
  * complete), counts STATUS.FRCNT and pulses its end-of-frame line
  * (disp_intr bits 2, 9, 16).  Planes are composited when a console
  * refreshes, not per frame: linear RGB332/4444/5551/565/888/8888/
- * 2101010 and 2/3-plane YUV 4:2:0/4:2:2 (BT.601/709/2020, limited or
- * full range, as CTL2 selects), nearest-neighbour scaling, flips, per-pixel
+ * 2101010; 2/3-plane YUV 4:2:0/4:2:2, 8-bit or in 16-bit containers
+ * (P010/S010...), linear or in 128/256-byte SAND columns (the HEVC
+ * decoder's NV12 output), and 10-bit SAND128 (P030), all taken at 8 bits
+ * per sample (BT.601/709/2020, limited or full range, as CTL2 selects);
+ * nearest-neighbour scaling, flips, per-pixel
  * and plane alpha (premultiplied or not), background fill.  Buffers are
  * fetched through iommu4 (the "dma-mr" view), as the HVS's are.
  *
@@ -36,7 +39,7 @@
  * MOP and MOPLET (the writeback "TXP"s on channels 2 and 1) composite
  * one frame into memory when DST_CTRL.GO is written, then interrupt.
  *
- * Not modelled: SAND/UIF tiled buffers (the HEVC decoder's), palette and
+ * Not modelled: UIF/MAP8 tiled buffers, SAND for RGB, palette and
  * colour keying, HVS dither/gamma/HDR, interlaced timings (treated as
  * progressive), underflow.
  */
@@ -108,13 +111,24 @@ enum {
 #define PTR0_VFLIP                  BIT(31)
 #define PTR0_UPPER(v)               extract32(v, 0, 8)
 #define PTR2_PITCH(v)               extract32(v, 0, 17)
+#define PTR2_TILE_LSKIP(v)          extract32(v, 29, 3)
+/*
+ * vc4_regs.h has TILE_HEIGHT as bits [16:0], overlapping FETCH_COUNT at
+ * [26:16]; column heights fit in 16 bits (SCALER_TILE_HEIGHT_MASK)
+ */
+#define PTR2_TILE_HEIGHT(v)         extract32(v, 0, 16)
+
+/* CTL0 address modes */
+enum { ADDR_LINEAR = 0, ADDR_SAND128 = 1, ADDR_SAND256 = 2 };
 
 /* Pixel formats and orders (HVS_PIXEL_FORMAT_*, HVS_PIXEL_ORDER_*) */
 enum {
     FMT_RGB332 = 0, FMT_RGBA4444 = 1, FMT_RGB555 = 2, FMT_RGBA5551 = 3,
     FMT_RGB565 = 4, FMT_RGB888 = 5, FMT_RGBA6666 = 6, FMT_RGBA8888 = 7,
     FMT_YUV420_3 = 8, FMT_YUV420_2 = 9, FMT_YUV422_3 = 10, FMT_YUV422_2 = 11,
-    FMT_RGBA1010102 = 16,
+    FMT_RGBA1010102 = 16, FMT_YUV10_SAND = 17,
+    /* 24-31: YUV 4:2:0 in 16-bit containers, 2-/3-plane (bit 0) */
+    FMT_YUV420_15_6_2 = 24, FMT_YUV420_9_0_3 = 31,
 };
 enum { ORD_RGBA = 0, ORD_BGRA = 1, ORD_ARGB = 2, ORD_ABGR = 3 };
 
@@ -271,7 +285,11 @@ typedef struct HVSPlane {
     bool hflip, vflip;
     int nplanes;
     uint64_t ptr[3];
-    uint32_t pitch[3];
+    uint32_t pitch[3];          /* linear: bytes per line */
+    /* SAND (CTL0 address mode 1/2): column width, bytes between columns */
+    uint32_t tile_w;
+    uint64_t col_stride[3];
+    int lstep;                  /* lines per fetched line (LSKIP + 1) */
 } HVSPlane;
 
 /* Y'CbCr -> R'G'B' (x 1024): Y gain, Cr->R, Cb->G, Cr->G, Cb->B */
@@ -292,9 +310,10 @@ static int hvs_plane_count(uint32_t fmt)
         return 3;
     case FMT_YUV420_2:
     case FMT_YUV422_2:
+    case FMT_YUV10_SAND:
         return 2;
     }
-    if (fmt >= 24 && fmt <= 31) {
+    if (fmt >= FMT_YUV420_15_6_2 && fmt <= FMT_YUV420_9_0_3) {
         return (fmt & 1) ? 3 : 2;
     }
     return 1;
@@ -303,7 +322,15 @@ static int hvs_plane_count(uint32_t fmt)
 static bool hvs_fmt_is_yuv(uint32_t fmt)
 {
     return (fmt >= FMT_YUV420_3 && fmt <= FMT_YUV422_2) ||
-           (fmt >= 24 && fmt <= 31);
+           fmt == FMT_YUV10_SAND ||
+           (fmt >= FMT_YUV420_15_6_2 && fmt <= FMT_YUV420_9_0_3);
+}
+
+static bool hvs_fmt_is_420(uint32_t fmt)
+{
+    return fmt == FMT_YUV420_3 || fmt == FMT_YUV420_2 ||
+           fmt == FMT_YUV10_SAND ||
+           (fmt >= FMT_YUV420_15_6_2 && fmt <= FMT_YUV420_9_0_3);
 }
 
 static int hvs_fmt_bpp(uint32_t fmt)
@@ -520,20 +547,50 @@ static int hvs_parse_plane(BCM2712HVSState *s, unsigned i, HVSPlane *p)
         p->nplanes = 0;
         return size;
     }
+    switch (CTL0_ADDR_MODE(ctl0)) {
+    case ADDR_LINEAR:
+        if (p->fmt == FMT_YUV10_SAND) {
+            goto unsupported;
+        }
+        break;
+    case ADDR_SAND128:
+        p->tile_w = 128;
+        break;
+    case ADDR_SAND256:
+        if (p->fmt == FMT_YUV10_SAND) {
+            goto unsupported;
+        }
+        p->tile_w = 256;
+        break;
+    default:
+        goto unsupported;
+    }
+    if (p->tile_w && !hvs_fmt_is_yuv(p->fmt)) {
+        goto unsupported;
+    }
+    p->lstep = 1;
     for (int n = 0; n < p->nplanes; n++, k += 3) {
-        uint32_t ptr0 = dl[i + k];
+        uint32_t ptr0 = dl[i + k], ptr2 = dl[i + k + 2];
 
         p->ptr[n] = (uint64_t)PTR0_UPPER(ptr0) << 32 | dl[i + k + 1];
-        p->pitch[n] = PTR2_PITCH(dl[i + k + 2]);
+        if (p->tile_w) {
+            p->col_stride[n] = (uint64_t)PTR2_TILE_HEIGHT(ptr2) * p->tile_w;
+            if (!n) {
+                p->lstep = PTR2_TILE_LSKIP(ptr2) + 1;
+            }
+        } else {
+            p->pitch[n] = PTR2_PITCH(ptr2);
+        }
         if (!n) {
             p->vflip = ptr0 & PTR0_VFLIP;
         }
     }
-    if (CTL0_ADDR_MODE(ctl0) != 0) {
-        qemu_log_mask(LOG_UNIMP, "bcm2712-hvs: tiled plane (mode %u) "
-                      "not drawn\n", CTL0_ADDR_MODE(ctl0));
-        p->nplanes = 0;
-    }
+    return size;
+
+unsupported:
+    qemu_log_mask(LOG_UNIMP, "bcm2712-hvs: format %u in address mode %u "
+                  "not drawn\n", p->fmt, CTL0_ADDR_MODE(ctl0));
+    p->nplanes = 0;
     return size;
 }
 
@@ -542,6 +599,107 @@ static uint64_t hvs_row_addr(const HVSPlane *p, int n, int row)
     int64_t off = (int64_t)row * p->pitch[n];
 
     return p->vflip ? p->ptr[n] - off : p->ptr[n] + off;
+}
+
+/*
+ * SAND: the image is cut into columns tile_w bytes wide, stored one after
+ * the other col_stride bytes apart, lines tile_w bytes apart within a
+ * column.  PTR0/1 address the first sample: column, line and byte within
+ * the line; for the 10-bit format (three samples in each 32-bit word, 96
+ * per 128-byte line) bits [4:0] instead select one of the 24 samples of
+ * the 256-bit word that bits [31:5] address.
+ */
+static uint64_t hvs_sand_line(const HVSPlane *p, int n, int row)
+{
+    uint64_t base = p->ptr[n] & ~(uint64_t)(p->tile_w - 1);
+    int64_t off = (int64_t)row * p->lstep * p->tile_w;
+
+    return p->vflip ? base - off : base + off;
+}
+
+/* Read @count 8-bit samples of line @row of SAND plane @n */
+static void hvs_sand8_read(BCM2712HVSState *s, const HVSPlane *p, int n,
+                           int row, int count, uint8_t *out)
+{
+    uint64_t line = hvs_sand_line(p, n, row);
+    uint32_t pos = p->ptr[n] & (p->tile_w - 1);
+
+    while (count > 0) {
+        uint32_t within = pos % p->tile_w;
+        int len = MIN(count, p->tile_w - within);
+
+        hvs_dma_rw(s, line + pos / p->tile_w * p->col_stride[n] + within,
+                   out, len, false);
+        pos += len;
+        out += len;
+        count -= len;
+    }
+}
+
+/* Read @count 10-bit samples (as 8-bit) of line @row of P030 plane @n */
+static void hvs_sand10_read(BCM2712HVSState *s, const HVSPlane *p, int n,
+                            int row, int count, uint8_t *out)
+{
+    uint64_t line = hvs_sand_line(p, n, row);
+    uint32_t e = extract32(p->ptr[n], 5, 2) * 24 + MIN(p->ptr[n] & 31, 23);
+    uint32_t words[32];
+
+    while (count > 0) {
+        uint32_t ee = e % 96;
+        int len = MIN(count, 96 - ee);
+
+        hvs_dma_rw(s, line + e / 96 * p->col_stride[n], words, 128, false);
+        for (int k = 0; k < len; k++, ee++) {
+            *out++ = extract32(le32_to_cpu(words[ee / 3]), 10 * (ee % 3) + 2,
+                               8);
+        }
+        e += len;
+        count -= len;
+    }
+}
+
+/* Read @count samples (as 8-bit) of line @row of YUV plane @n */
+static void hvs_yuv_read(BCM2712HVSState *s, const HVSPlane *p, int n,
+                         int row, int count, uint8_t *out, uint8_t *tmp)
+{
+    if (p->fmt == FMT_YUV10_SAND) {
+        hvs_sand10_read(s, p, n, row, count, out);
+    } else if (p->tile_w) {
+        hvs_sand8_read(s, p, n, row, count, out);
+    } else if (p->fmt >= FMT_YUV420_15_6_2) {
+        /* 10-16 bits in bits [15:6], [13:4], [11:2] or [9:0] */
+        int shift = 8 - (p->fmt - FMT_YUV420_15_6_2) / 2 * 2;
+
+        hvs_dma_rw(s, hvs_row_addr(p, n, row), tmp, 2 * count, false);
+        for (int k = 0; k < count; k++) {
+            out[k] = MIN(lduw_le_p(tmp + 2 * k) >> shift, 255);
+        }
+    } else {
+        hvs_dma_rw(s, hvs_row_addr(p, n, row), out, count, false);
+    }
+}
+
+/* Fetch source line @sy of YUV plane @p as 8-bit Y, Cb and Cr samples */
+static void hvs_yuv_fetch(BCM2712HVSState *s, const HVSPlane *p, int sy,
+                          uint8_t *y, uint8_t *cb, uint8_t *cr, uint8_t *tmp)
+{
+    int cw = (p->sw + 1) / 2;
+    int cy = hvs_fmt_is_420(p->fmt) ? sy / 2 : sy;
+
+    hvs_yuv_read(s, p, 0, sy, p->sw, y, tmp);
+    if (p->nplanes == 3) {
+        hvs_yuv_read(s, p, 1, cy, cw, cb, tmp);
+        hvs_yuv_read(s, p, 2, cy, cw, cr, tmp);
+    } else {
+        uint8_t *c = tmp + 4 * cw;
+        bool crcb = p->order & 1;           /* XYCRCB */
+
+        hvs_yuv_read(s, p, 1, cy, 2 * cw, c, tmp);
+        for (int k = 0; k < cw; k++) {
+            cb[k] = c[2 * k + crcb];
+            cr[k] = c[2 * k + !crcb];
+        }
+    }
 }
 
 static void hvs_ensure_src(BCM2712HVSState *s, size_t size)
@@ -594,11 +752,12 @@ static void hvs_draw_plane(BCM2712HVSState *s, const HVSPlane *p,
     }
 
     row_bytes = (size_t)p->sw * bpp;
-    hvs_ensure_src(s, row_bytes + 4 * cw + 16);
+    /* RGB line or Y; Cb; Cr; scratch for hvs_yuv_fetch() */
+    hvs_ensure_src(s, row_bytes + 2 * cw + 10 * cw + 16);
     ysrc = s->src;
     if (yuv) {
         usrc = ysrc + row_bytes;
-        vsrc = usrc + 2 * cw;
+        vsrc = usrc + cw;
     }
     fast = !yuv && p->fmt == FMT_RGBA8888 && p->order == ORD_ARGB &&
            fixed && palpha == 0xff && p->dw == p->sw && !p->hflip;
@@ -608,18 +767,10 @@ static void hvs_draw_plane(BCM2712HVSState *s, const HVSPlane *p,
         uint32_t *d = dst + (size_t)y * stride;
 
         if (sy != last_sy) {
-            hvs_dma_rw(s, hvs_row_addr(p, 0, sy), ysrc, row_bytes, false);
             if (yuv) {
-                bool v420 = p->fmt == FMT_YUV420_3 || p->fmt == FMT_YUV420_2 ||
-                            p->fmt >= 24;
-                int cy = v420 ? sy / 2 : sy;
-
-                if (p->nplanes == 3) {
-                    hvs_dma_rw(s, hvs_row_addr(p, 1, cy), usrc, cw, false);
-                    hvs_dma_rw(s, hvs_row_addr(p, 2, cy), vsrc, cw, false);
-                } else {
-                    hvs_dma_rw(s, hvs_row_addr(p, 1, cy), usrc, 2 * cw, false);
-                }
+                hvs_yuv_fetch(s, p, sy, ysrc, usrc, vsrc, vsrc + cw);
+            } else {
+                hvs_dma_rw(s, hvs_row_addr(p, 0, sy), ysrc, row_bytes, false);
             }
             last_sy = sy;
         }
@@ -635,19 +786,8 @@ static void hvs_draw_plane(BCM2712HVSState *s, const HVSPlane *p,
                 sx = p->sw - 1 - sx;
             }
             if (yuv) {
-                int cb, cr, ci = sx / 2;
-
-                if (p->nplanes == 3) {
-                    cb = usrc[ci];
-                    cr = vsrc[ci];
-                } else if (p->order & 1) {      /* XYCRCB */
-                    cr = usrc[2 * ci];
-                    cb = usrc[2 * ci + 1];
-                } else {
-                    cb = usrc[2 * ci];
-                    cr = usrc[2 * ci + 1];
-                }
-                px = hvs_yuv(hvs_csc[csc], full, ysrc[sx], cb, cr);
+                px = hvs_yuv(hvs_csc[csc], full, ysrc[sx], usrc[sx / 2],
+                             vsrc[sx / 2]);
             } else {
                 px = hvs_unpack(p->fmt, p->order, ysrc + sx * bpp);
             }
