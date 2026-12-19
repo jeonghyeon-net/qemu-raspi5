@@ -1271,7 +1271,8 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
         }
         dev = DEVICE(&s->spi[i]);
         qdev_prop_set_uint32(dev, "num-cs", rp1_spi_info[i].num_cs);
-        qdev_prop_set_uint32(dev, "ssi-id", i);
+        /* IDR reads all ones on a Pi 5 (SPI0, read bare-metal) */
+        qdev_prop_set_uint32(dev, "ssi-id", 0xffffffff);
         qdev_prop_set_string(dev, "bus-name", bus);
         sbd = SYS_BUS_DEVICE(dev);
         if (!sysbus_realize(sbd, errp)) {

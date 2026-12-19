@@ -413,8 +413,11 @@ static void ssi_write(void *opaque, hwaddr addr, uint64_t val64,
 
     switch (reg) {
     case CTRLR0:
-        /* with SSI_MAX_XFER_SIZE=32 the low DFS field is read-only zero */
-        s->ctrlr0 = v & (s->dfs32 ? 0x01fffff0 : 0x01ffffff);
+        /*
+         * with SSI_MAX_XFER_SIZE=32 the low DFS field is read-only zero;
+         * FRF (bits 4-5) is read-only Motorola SPI on RP1, as read on a Pi 5
+         */
+        s->ctrlr0 = v & (s->dfs32 ? 0x01ffffc0 : 0x01ffffcf);
         break;
     case CTRLR1:
         s->ctrlr1 = v & 0xffff;
@@ -475,7 +478,7 @@ static const MemoryRegionOps ssi_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 1,
-        .max_access_size = 4,
+        .max_access_size = 8,         /* split in two, as RP1 accepts */
     },
     .impl = {
         .min_access_size = 1,
