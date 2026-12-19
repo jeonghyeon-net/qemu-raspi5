@@ -11,8 +11,8 @@
 #include "libqtest.h"
 #include "qobject/qdict.h"
 
-/* RP1 as the firmware leaves it (rp1-preinit): BAR1 at PCI 0 */
-#define RP1             0x1f00000000ULL
+/* RP1 as the firmware leaves it with pciex4_reset=0 */
+#define RP1             0x1c00000000ULL
 #define RP1_SRAM        (RP1 + 0x400000)
 #define SYSINFO         (RP1 + 0x000000)
 #define SYSCFG          (RP1 + 0x008000)
@@ -50,7 +50,8 @@ static uint32_t pio_op_base;
 
 static QTestState *rp1_start(void)
 {
-    QTestState *qts = qtest_init("-M raspi5b");
+    QTestState *qts = qtest_init("-M raspi5b "
+                                "-global bcm2712-firmware.config=pciex4_reset=0");
 
     g_assert_cmphex(qtest_readl(qts, SYSINFO), ==, 0x20001927);
     return qts;
@@ -280,11 +281,15 @@ static void test_fan(void)
     qtest_writel(qts, IO_BANK2 + (45 - 34) * 8 + 4, 0); /* FUNCSEL PWM1 */
     qtest_writel(qts, PADS_BANK2 + 4 + (45 - 34) * 4, 0x52);
 
-    /* channel disabled, not inverted: the pin is low, full speed */
+    /*
+     * channel disabled, not inverted: the pin is low, full speed; a Pi 5's
+     * Active Cooler turns at 9000 rpm after 6 s (9640 once settled)
+     */
     qtest_clock_step(qts, 6000000000LL);
-    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), ==, 8000);
-    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), >=, 7800);
-    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), <=, 8200);
+    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), >=, 8900);
+    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), <=, 9150);
+    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), >=, 8800);
+    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), <=, 9250);
 
     /* as pwm-fan at cooling state 0: inverted and disabled, fan stops */
     qtest_writel(qts, PWM1 + 0x44, 0x109);
@@ -293,15 +298,15 @@ static void test_fan(void)
     /* (the last second's measurement may catch the last turn) */
     g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), <=, 60);
 
-    /* cooling level 125 of 255 */
+    /* cooling level 125 of 255: 5550 rpm once settled */
     qtest_writel(qts, PWM1 + 0x48, 2078);           /* 41566 ns */
     qtest_writel(qts, PWM1 + 0x50, 2078 * 125 / 255);
     qtest_writel(qts, PWM1 + 0x00, 1u << 31 | 1 << 3);
     qtest_clock_step(qts, 6000000000LL);
-    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), >=, 3800);
-    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), <=, 4050);
-    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), >=, 3700);
-    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), <=, 4100);
+    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), >=, 5200);
+    g_assert_cmpuint(rp1_prop(qts, "fan-rpm"), <=, 5650);
+    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), >=, 5100);
+    g_assert_cmpuint(qtest_readl(qts, PWM1 + 0x3c), <=, 5750);
     qtest_quit(qts);
 }
 
