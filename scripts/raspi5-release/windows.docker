@@ -1,0 +1,5 @@
+FROM registry.fedoraproject.org/fedora:43
+RUN dnf -q -y install bison bzip2 diffutils file findutils flex gcc git make mingw64-gcc mingw64-winpthreads-static mingw64-win-iconv-static \
+      ninja-build pkgconf-pkg-config python3 python3-pip tar which xz && dnf -q clean all
+COPY *.whl /tmp/
+RUN python3 -m venv /opt/meson && /opt/meson/bin/pip -q install /tmp/meson-*.whl packaging
