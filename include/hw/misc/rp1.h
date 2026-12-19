@@ -26,7 +26,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RP1State, RP1)
 
 #define RP1_VENDOR_ID           0x1de4
 #define RP1_DEVICE_ID           0x0001
-#define RP1_REVISION            2           /* C0 silicon */
+#define RP1_REVISION            0           /* "rev 00" on C0 silicon */
 #define RP1_C0_CHIP_ID          0x20001927
 
 #define RP1_NUM_IRQS            61          /* RP1_INT_END, MSI-X vectors */

@@ -1099,8 +1099,13 @@ static bool rp1_realize_children(RP1State *s, Error **errp)
         BUS(s->i2c[i].bus)->name = g_strdup_printf("rp1-i2c%d", i);
     }
 
-    /* Ethernet: a BCM54213PE at MDIO address 1 on the real board */
+    /*
+     * Ethernet: GEM revision 0x00070109, with a BCM54213PE at MDIO
+     * address 1 on the real board
+     */
+    qdev_prop_set_uint32(gem, "revision", 0x00070109);
     qdev_prop_set_uint8(gem, "phy-addr", 1);
+    qdev_prop_set_uint32(gem, "phy-id", 0x600d84a2);
     object_property_set_link(OBJECT(gem), "dma", OBJECT(&s->dma_root),
                              &error_abort);
     sbd = SYS_BUS_DEVICE(gem);
@@ -1345,15 +1350,14 @@ static void rp1_realize(PCIDevice *pdev, Error **errp)
         return;
     }
 
-    if (pci_pm_init(pdev, RP1_PM_CAP, errp) < 0) {
-        return;
-    }
-    if (pcie_endpoint_cap_init(pdev, RP1_EXP_CAP) < 0) {
-        error_setg(errp, "rp1: failed to add the PCIe capability");
-        return;
-    }
-    pcie_cap_fill_link_ep_usp(pdev, QEMU_PCI_EXP_LNK_X4,
-                              QEMU_PCI_EXP_LNK_5GT, false);
+    /* no subsystem IDs */
+    pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID, 0);
+    pci_set_word(pdev->config + PCI_SUBSYSTEM_ID, 0);
+
+    /*
+     * Capabilities, listed PM (0x40), Express (0x70), MSI-X (0xb0) as on
+     * the chip: each one added goes to the front of the list
+     */
     if (msix_init(pdev, RP1_NUM_IRQS, &s->bar0, 0, 0, &s->bar0, 0,
                   RP1_MSIX_PBA, RP1_MSIX_CAP, errp) < 0) {
         return;
@@ -1361,10 +1365,34 @@ static void rp1_realize(PCIDevice *pdev, Error **errp)
     for (i = 0; i < RP1_NUM_IRQS; i++) {
         msix_vector_use(pdev, i);
     }
+    if (pcie_endpoint_cap_init(pdev, RP1_EXP_CAP) < 0) {
+        error_setg(errp, "rp1: failed to add the PCIe capability");
+        return;
+    }
+    pcie_cap_fill_link_ep_usp(pdev, QEMU_PCI_EXP_LNK_X4,
+                              QEMU_PCI_EXP_LNK_5GT, false);
+    rp1_pcie_cap_init(pdev);
+    if (pci_pm_init(pdev, RP1_PM_CAP, errp) < 0) {
+        return;
+    }
+    /* PM version 3: D1, 375 mA aux current, PME from D0, D1, D3 */
+    pci_set_word(pdev->config + pdev->pm_cap + PCI_PM_PMC,
+                 3 | PCI_PM_CAP_D1 | 7 << 6 | PCI_PM_CAP_PME_D0 |
+                 PCI_PM_CAP_PME_D1 | PCI_PM_CAP_PME_D3hot |
+                 PCI_PM_CAP_PME_D3cold);
+    pci_set_word(pdev->config + pdev->pm_cap + PCI_PM_CTRL,
+                 PCI_PM_CTRL_NO_SOFT_RESET);
+    pci_set_word(pdev->wmask + pdev->pm_cap + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
+    pci_set_word(pdev->w1cmask + pdev->pm_cap + PCI_PM_CTRL,
+                 PCI_PM_CTRL_PME_STATUS);
     if (pcie_aer_init(pdev, PCI_ERR_VER, RP1_AER_CAP, PCI_ERR_SIZEOF,
                       errp) < 0) {
         return;
     }
+    pci_long_test_and_clear_mask(pdev->config + RP1_AER_CAP +
+                                 PCI_ERR_UNCOR_MASK,
+                                 PCI_ERR_UNC_TLP_PRF_BLOCKED);
 
     /* Register blocks */
     memory_region_init_io(&s->sysinfo_mr, obj, &rp1_sysinfo_ops, s,
@@ -1456,6 +1484,7 @@ static void rp1_reset_hold(Object *obj, ResetType type)
     s->adc_cs = 0;
     s->adc_result = 0;
     memory_region_set_enabled(&s->bar0, true);
+    rp1_pcie_cap_reset(PCI_DEVICE(s));
     s->intx = false;
     s->fw_busy = false;
     pci_set_irq(PCI_DEVICE(s), 0);
