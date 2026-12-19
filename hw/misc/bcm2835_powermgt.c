@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/misc/bcm2835_powermgt.h"
@@ -165,6 +166,25 @@ static const MemoryRegionOps bcm2835_powermgt_ops = {
     .impl.max_access_size = 4,
 };
 
+static bool bcm2835_powermgt_pd_needed(void *opaque)
+{
+    BCM2835PowerMgtState *s = opaque;
+
+    return !buffer_is_zero(s->pd, sizeof(s->pd));
+}
+
+/* The power domain words, zero until the guest writes them */
+static const VMStateDescription vmstate_bcm2835_powermgt_pd = {
+    .name = TYPE_BCM2835_POWERMGT "/power-domains",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = bcm2835_powermgt_pd_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(pd, BCM2835PowerMgtState, 0x400 / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_bcm2835_powermgt = {
     .name = TYPE_BCM2835_POWERMGT,
     .version_id = 2,
@@ -175,6 +195,10 @@ static const VMStateDescription vmstate_bcm2835_powermgt = {
         VMSTATE_UINT32(wdog, BCM2835PowerMgtState),
         VMSTATE_TIMER_PTR(wdog_timer, BCM2835PowerMgtState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_bcm2835_powermgt_pd,
+        NULL
     }
 };
 
