@@ -131,6 +131,33 @@ typedef struct V3DBinList {
     uint64_t seq;
 } V3DBinList;
 
+/*
+ * Transform feedback state of a bin job: the specs pick coordinate shader
+ * outputs, written per vertex of each primitive to up to four buffers.
+ */
+#define V3D_TF_MAX_SPECS    16
+#define V3D_TF_BUFFERS      4
+
+enum {                          /* Mesa's V3D_PRIM_COUNTS_* */
+    V3D_PC_TF_WORDS0 = 0,       /* .. 3: words written per buffer */
+    V3D_PC_WRITTEN = 4,         /* primitives generated */
+    V3D_PC_TF_WRITTEN = 5,      /* primitives written to the buffers */
+    V3D_PC_TF_OVERFLOW = 6,     /* primitives that did not fit */
+    V3D_PC_NUM = 7,
+};
+
+typedef struct V3DTFState {
+    bool enable;
+    unsigned nspecs;
+    struct {
+        uint8_t first, count, buf;
+    } spec[V3D_TF_MAX_SPECS];
+    struct {
+        uint32_t addr, size, used;  /* size and used in 32-bit words */
+    } buf[V3D_TF_BUFFERS];
+    uint32_t counts[V3D_PC_NUM];
+} V3DTFState;
+
 /* Bin and render job entry points shared between files */
 V3DBinList *v3d_bin_acquire(BCM2712V3DState *s, uint32_t key);
 void v3d_bin_release(BCM2712V3DState *s, V3DBinList *b, bool consumed);
@@ -153,5 +180,8 @@ V3DRender *v3d_render_new(BCM2712V3DState *s, V3DMem *mem, V3DFrame *f,
                           V3DTile *tile, V3DBinList *bin);
 void v3d_render_tile(V3DRender *r, int tx, int ty);
 void v3d_render_free(V3DRender *r);
+void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
+                 V3DTFState *tf);
+uint32_t v3d_count_prims(V3DMem *mem, const V3DDraw *d);
 
 #endif

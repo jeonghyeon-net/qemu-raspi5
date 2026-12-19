@@ -653,6 +653,60 @@ static uint32_t read_index(V3DMem *mem, const V3DDraw *d, uint32_t i)
     return le32_to_cpu(v);
 }
 
+static void rdraw_unpack(RDraw *rd)
+{
+    const V3DDraw *d = rd->d;
+
+    V3D71_GL_SHADER_STATE_RECORD_unpack(d->rec, &rd->rec);
+    rd->nattr = MIN(d->st.num_attrs, V3D_MAX_ATTRS);
+    for (unsigned a = 0; a < rd->nattr; a++) {
+        V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack(
+            d->rec + V3D_SHADER_REC_LEN + a * V3D_ATTR_REC_LEN, &rd->attr[a]);
+    }
+}
+
+/*
+ * The draw's vertex list: slot[i] is the unique vertex of element i (or
+ * RESTART_SLOT), uniq[] the vertex indices to shade.
+ */
+static uint32_t gather_vertices(V3DMem *mem, const V3DDraw *d,
+                                uint32_t *slot, uint32_t *uniq)
+{
+    uint32_t restart = d->index_size == 1 ? 0xff :
+                       d->index_size == 2 ? 0xffff : 0xffffffff;
+    uint32_t nuniq = 0;
+
+    if (!d->indexed) {
+        for (uint32_t i = 0; i < d->count; i++) {
+            slot[i] = i;
+            uniq[i] = d->first + i;
+        }
+        return d->count;
+    }
+
+    GHashTable *map = g_hash_table_new(NULL, NULL);
+    for (uint32_t i = 0; i < d->count; i++) {
+        uint32_t raw = read_index(mem, d, i);
+        if (d->restart && raw == restart) {
+            slot[i] = RESTART_SLOT;
+            continue;
+        }
+        uint32_t vi = raw + d->st.base_vertex;
+        gpointer val;
+        if (g_hash_table_lookup_extended(map, GUINT_TO_POINTER(vi + 1),
+                                         NULL, &val)) {
+            slot[i] = GPOINTER_TO_UINT(val);
+        } else {
+            slot[i] = nuniq;
+            uniq[nuniq++] = vi;
+            g_hash_table_insert(map, GUINT_TO_POINTER(vi + 1),
+                                GUINT_TO_POINTER(slot[i]));
+        }
+    }
+    g_hash_table_destroy(map);
+    return nuniq;
+}
+
 static void prepare_draw(V3DRender *r, RDraw *rd)
 {
     const V3DDraw *d = rd->d;
@@ -660,16 +714,9 @@ static void prepare_draw(V3DRender *r, RDraw *rd)
     bool first_pv = st->cfg & (1u << 29);
     unsigned rows;
     uint32_t *slot = g_new(uint32_t, d->count);
-    uint32_t restart = d->index_size == 1 ? 0xff :
-                       d->index_size == 2 ? 0xffff : 0xffffffff;
 
     rd->prepared = true;
-    V3D71_GL_SHADER_STATE_RECORD_unpack(d->rec, &rd->rec);
-    rd->nattr = MIN(st->num_attrs, V3D_MAX_ATTRS);
-    for (unsigned a = 0; a < rd->nattr; a++) {
-        V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack(
-            d->rec + V3D_SHADER_REC_LEN + a * V3D_ATTR_REC_LEN, &rd->attr[a]);
-    }
+    rdraw_unpack(rd);
     rd->nvary = rd->rec.number_of_varyings_in_fragment_shader;
     rd->vary_row = 4 + (rd->rec.point_size_in_shaded_vertex_data ? 1 : 0);
     rows = rd->vary_row + rd->nvary;
@@ -677,37 +724,19 @@ static void prepare_draw(V3DRender *r, RDraw *rd)
     rd->vary = g_array_new(false, false, sizeof(uint32_t));
     rd->prims = g_array_new(false, false, sizeof(RPrim));
 
-    /* Gather the vertex indices once; they are the same per instance */
-    uint32_t nuniq = 0;
-    uint32_t *uniq = g_new(uint32_t, d->count);
-    if (!d->indexed) {
-        for (uint32_t i = 0; i < d->count; i++) {
-            slot[i] = i;
-            uniq[i] = d->first + i;
-        }
-        nuniq = d->count;
-    } else {
-        GHashTable *map = g_hash_table_new(NULL, NULL);
-        for (uint32_t i = 0; i < d->count; i++) {
-            uint32_t raw = read_index(r->mem, d, i);
-            if (d->restart && raw == restart) {
-                slot[i] = RESTART_SLOT;
-                continue;
-            }
-            uint32_t vi = raw + st->base_vertex;
-            gpointer val;
-            if (g_hash_table_lookup_extended(map, GUINT_TO_POINTER(vi + 1),
-                                             NULL, &val)) {
-                slot[i] = GPOINTER_TO_UINT(val);
-            } else {
-                slot[i] = nuniq;
-                uniq[nuniq++] = vi;
-                g_hash_table_insert(map, GUINT_TO_POINTER(vi + 1),
-                                    GUINT_TO_POINTER(slot[i]));
-            }
-        }
-        g_hash_table_destroy(map);
+    /*
+     * Points and lines need forward facing primitives enabled; with both
+     * facings disabled (rasterizer discard) nothing is drawn.
+     */
+    if (!(st->cfg & (1u << 8)) &&
+        (d->mode < 4 || !(st->cfg & (1u << 9)))) {
+        g_free(slot);
+        return;
     }
+
+    /* Gather the vertex indices once; they are the same per instance */
+    uint32_t *uniq = g_new(uint32_t, d->count);
+    uint32_t nuniq = gather_vertices(r->mem, d, slot, uniq);
 
     uint32_t *vs_out = g_new(uint32_t, (size_t)MAX(nuniq, 1) * rows);
     int zmode = (st->cfg >> 30) & 3;
@@ -1455,4 +1484,217 @@ void v3d_render_free(V3DRender *r)
     g_free(r->vpm_out);
     g_free(r->draws);
     g_free(r);
+}
+
+/* ------------------------------------------------------------------ */
+/* Transform feedback and primitive counts (at bin time) */
+
+typedef void (*PrimFn)(void *opaque, unsigned nv, const uint32_t *v);
+
+/*
+ * Split a draw into independent primitives in the order OpenGL defines
+ * for transform feedback (it keeps the provoking vertex convention).
+ */
+static void decompose(const uint32_t *slot, uint32_t count, uint8_t mode,
+                      bool first_pv, PrimFn fn, void *opaque)
+{
+    uint32_t start = 0;
+
+    while (start < count) {
+        uint32_t end = start;
+        while (end < count && slot[end] != RESTART_SLOT) {
+            end++;
+        }
+        const uint32_t *s = slot + start;
+        uint32_t n = end - start;
+        uint32_t v[3];
+
+        switch (mode) {
+        case 0:
+            for (uint32_t i = 0; i < n; i++) {
+                fn(opaque, 1, &s[i]);
+            }
+            break;
+        case 1:
+            for (uint32_t i = 0; i + 1 < n; i += 2) {
+                fn(opaque, 2, &s[i]);
+            }
+            break;
+        case 2:
+        case 3:
+            for (uint32_t i = 0; i + 1 < n; i++) {
+                fn(opaque, 2, &s[i]);
+            }
+            if (mode == 2 && n > 2) {
+                v[0] = s[n - 1];
+                v[1] = s[0];
+                fn(opaque, 2, v);
+            }
+            break;
+        case 4:
+            for (uint32_t i = 0; i + 2 < n; i += 3) {
+                fn(opaque, 3, &s[i]);
+            }
+            break;
+        case 5:
+            for (uint32_t i = 0; i + 2 < n; i++) {
+                if (first_pv) {
+                    v[0] = s[i];
+                    v[1] = s[i + 1 + (i & 1)];
+                    v[2] = s[i + 2 - (i & 1)];
+                } else {
+                    v[0] = s[i + (i & 1)];
+                    v[1] = s[i + 1 - (i & 1)];
+                    v[2] = s[i + 2];
+                }
+                fn(opaque, 3, v);
+            }
+            break;
+        case 6:
+            for (uint32_t i = 0; i + 2 < n; i++) {
+                if (first_pv) {
+                    v[0] = s[i + 1];
+                    v[1] = s[i + 2];
+                    v[2] = s[0];
+                } else {
+                    v[0] = s[0];
+                    v[1] = s[i + 1];
+                    v[2] = s[i + 2];
+                }
+                fn(opaque, 3, v);
+            }
+            break;
+        default:
+            break;
+        }
+        start = end + 1;
+    }
+}
+
+static void count_prim(void *opaque, unsigned nv, const uint32_t *v)
+{
+    (*(uint32_t *)opaque)++;
+}
+
+/* Number of primitives a draw generates (all instances) */
+uint32_t v3d_count_prims(V3DMem *mem, const V3DDraw *d)
+{
+    uint32_t n = 0, *slot;
+
+    if (!d->indexed || !d->restart) {
+        uint32_t c = d->count, per;
+        switch (d->mode) {
+        case 0:
+            per = c;
+            break;
+        case 1:
+            per = c / 2;
+            break;
+        case 2:
+            per = c < 2 ? 0 : c > 2 ? c : 1;
+            break;
+        case 3:
+            per = c < 2 ? 0 : c - 1;
+            break;
+        case 4:
+            per = c / 3;
+            break;
+        case 5:
+        case 6:
+            per = c < 3 ? 0 : c - 2;
+            break;
+        default:
+            per = 0;
+            break;
+        }
+        return per * d->instances;
+    }
+    slot = g_new(uint32_t, d->count);
+    uint32_t *uniq = g_new(uint32_t, d->count);
+    gather_vertices(mem, d, slot, uniq);
+    decompose(slot, d->count, d->mode, false, count_prim, &n);
+    g_free(uniq);
+    g_free(slot);
+    return n * d->instances;
+}
+
+typedef struct TFCtx {
+    V3DMem *mem;
+    V3DTFState *tf;
+    const uint32_t *out;        /* coordinate shader outputs */
+    unsigned rows;
+} TFCtx;
+
+static void tf_prim(void *opaque, unsigned nv, const uint32_t *v)
+{
+    TFCtx *c = opaque;
+    V3DTFState *tf = c->tf;
+    uint32_t words[V3D_TF_BUFFERS] = { 0 };
+
+    for (unsigned i = 0; i < tf->nspecs; i++) {
+        words[tf->spec[i].buf] += tf->spec[i].count;
+    }
+    for (unsigned b = 0; b < V3D_TF_BUFFERS; b++) {
+        if (words[b] &&
+            (uint64_t)tf->buf[b].used + nv * words[b] > tf->buf[b].size) {
+            tf->counts[V3D_PC_TF_OVERFLOW]++;
+            return;
+        }
+    }
+    for (unsigned k = 0; k < nv; k++) {
+        const uint32_t *o = c->out + (size_t)v[k] * c->rows;
+        for (unsigned i = 0; i < tf->nspecs; i++) {
+            unsigned b = tf->spec[i].buf, n = tf->spec[i].count;
+            uint32_t data[16];
+            for (unsigned j = 0; j < n; j++) {
+                data[j] = cpu_to_le32(o[tf->spec[i].first + j]);
+            }
+            v3d_mem_write(c->mem, tf->buf[b].addr + tf->buf[b].used * 4,
+                          data, n * 4);
+            tf->buf[b].used += n;
+            tf->counts[V3D_PC_TF_WORDS0 + b] += n;
+        }
+    }
+    tf->counts[V3D_PC_TF_WRITTEN]++;
+}
+
+/*
+ * Run a draw's coordinate shader and write the transform feedback outputs.
+ * The specs index the coordinate shader's VPM output (Xc, Yc, Zc, Wc, Xs,
+ * Ys, [point size], varyings).
+ */
+void v3d_tf_draw(BCM2712V3DState *s, V3DMem *mem, const V3DDraw *d,
+                 V3DTFState *tf)
+{
+    RDraw rd = { .d = d };
+    V3DRender r = { .s = s, .mem = mem };
+    unsigned rows = 1;
+
+    for (unsigned i = 0; i < tf->nspecs; i++) {
+        rows = MAX(rows, tf->spec[i].first + tf->spec[i].count);
+    }
+    if (rows > VPM_ROWS || !d->count) {
+        return;
+    }
+    rdraw_unpack(&rd);
+    r.vpm_in = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+    r.vpm_out = g_malloc0(sizeof(uint32_t) * V3D_LANES * VPM_ROWS);
+
+    uint32_t *slot = g_new(uint32_t, d->count);
+    uint32_t *uniq = g_new(uint32_t, d->count);
+    uint32_t nuniq = gather_vertices(mem, d, slot, uniq);
+    uint32_t *out = g_new(uint32_t, (size_t)MAX(nuniq, 1) * rows);
+    TFCtx c = { .mem = mem, .tf = tf, .out = out, .rows = rows };
+
+    for (uint32_t inst = 0; inst < d->instances; inst++) {
+        shade_vertices(&r, &rd, true, uniq, nuniq,
+                       d->first_instance_id + inst, rows, out);
+        decompose(slot, d->count, d->mode, d->st.cfg & (1u << 29),
+                  tf_prim, &c);
+    }
+    g_free(out);
+    g_free(uniq);
+    g_free(slot);
+    g_free(r.vpm_in);
+    g_free(r.vpm_out);
 }

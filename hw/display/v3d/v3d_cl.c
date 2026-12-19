@@ -63,6 +63,7 @@ enum {
     OP_VERTEX_ARRAY_SINGLE_INSTANCE = 39, OP_BASE_VERTEX_BASE_INSTANCE = 43,
     OP_INDEX_BUFFER_SETUP = 44, OP_GL_SHADER_STATE = 64,
     OP_GL_SHADER_STATE_TS_GS = 67, OP_TF_SPECS = 74,
+    OP_PRIM_COUNTS_FEEDBACK = 72, OP_TF_BUFFER = 73,
     OP_STENCIL_CFG = 80, OP_BLEND_ENABLES = 83, OP_BLEND_CFG = 84,
     OP_BLEND_CONSTANT_COLOR = 86, OP_COLOR_WRITE_MASKS = 87,
     OP_ZERO_ALL_CENTROID = 88, OP_CENTROID_FLAGS = 89,
@@ -89,6 +90,8 @@ typedef struct CLReader {
     int sp;
     uint32_t count;
     uint8_t pkt[16];
+    V3DTFState *tf;             /* bin: transform feedback state */
+    uint32_t counted;           /* bin: draws counted into the prim counts */
 } CLReader;
 
 /* Fetch the next packet; false at the end of the list or on error */
@@ -447,6 +450,40 @@ static void bin_add_draw(CLReader *r, V3DBinList *bl, V3DDrawState *st,
     g_array_append_val(bl->draws, d);
     v3d_dbg(r->s, V3D_DBG_CL, "draw mode %u count %u first %u inst %u%s\n",
             d.mode, count, first, instances, indexed ? " indexed" : "");
+    if (r->tf && r->tf->enable && r->tf->nspecs) {
+        /* the buffers are written during binning, before later draws */
+        v3d_tf_draw(r->s, r->mem, &d, r->tf);
+    }
+}
+
+/* PRIMITIVE_COUNTS_FEEDBACK: store the job's primitive counters */
+static void bin_prim_counts(CLReader *r, V3DBinList *bl, const uint8_t *p)
+{
+    struct V3D71_PRIMITIVE_COUNTS_FEEDBACK v;
+    V3DTFState *tf = r->tf;
+    uint32_t buf[V3D_PC_NUM + 1] = { 0 };
+
+    V3D71_PRIMITIVE_COUNTS_FEEDBACK_unpack(p, &v);
+    for (; r->counted < bl->draws->len; r->counted++) {
+        tf->counts[V3D_PC_WRITTEN] +=
+            v3d_count_prims(r->mem, &g_array_index(bl->draws, V3DDraw,
+                                                   r->counted));
+    }
+    switch (v.op) {
+    case 0:     /* store */
+    case 1:     /* store and zero */
+        for (int i = 0; i < V3D_PC_NUM; i++) {
+            buf[i] = cpu_to_le32(tf->counts[i]);
+        }
+        v3d_mem_write(r->mem, v.address, buf, sizeof(buf));
+        if (v.op == 1) {
+            memset(tf->counts, 0, sizeof(tf->counts));
+        }
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "v3d: primitive counts op %u\n", v.op);
+        break;
+    }
 }
 
 void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
@@ -455,12 +492,15 @@ void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
     CLReader r = { .s = s, .mem = &mem, .ct = 0 };
     V3DBinList *bl;
     V3DDrawState *st = g_new(V3DDrawState, 1);
+    V3DTFState *tf = g_new0(V3DTFState, 1);
 
     v3d_mem_init(&mem, s, job);
     r.addr = job->r[0];
     r.end = job->r[1];
+    r.tf = tf;
     bl = bin_new(s, job->r[2]);
     if (!bl) {
+        g_free(tf);
         g_free(st);
         v3d_mem_finish(&mem);
         return;
@@ -584,11 +624,38 @@ void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
             }
             break;
         }
-        case OP_TF_SPECS:
-            if (p[1] & 0x80) {
-                qemu_log_mask(LOG_UNIMP,
-                              "v3d: transform feedback not supported\n");
+        case OP_TF_SPECS: {
+            /* followed by n 16-bit TRANSFORM_FEEDBACK_OUTPUT_DATA_SPECs */
+            unsigned n = p[1] & 0x1f;
+            tf->enable = p[1] & 0x80;
+            tf->nspecs = 0;
+            for (unsigned i = 0; i < n; i++) {
+                uint8_t b[2];
+                struct V3D71_TRANSFORM_FEEDBACK_OUTPUT_DATA_SPEC sp;
+                v3d_mem_read(&mem, r.addr + 2 * i, b, 2);
+                V3D71_TRANSFORM_FEEDBACK_OUTPUT_DATA_SPEC_unpack(b, &sp);
+                if (i < V3D_TF_MAX_SPECS) {
+#define NVALUES number_of_consecutive_vertex_values_to_output_as_32_bit_values
+                    tf->spec[i].first = sp.first_shaded_vertex_value_to_output;
+                    tf->spec[i].count = sp.NVALUES;
+#undef NVALUES
+                    tf->spec[i].buf = sp.output_buffer_to_write_to;
+                    tf->nspecs = i + 1;
+                }
             }
+            r.addr += 2 * n;
+            break;
+        }
+        case OP_TF_BUFFER: {
+            struct V3D71_TRANSFORM_FEEDBACK_BUFFER v;
+            V3D71_TRANSFORM_FEEDBACK_BUFFER_unpack(p, &v);
+            tf->buf[v.buffer_number].addr = v.buffer_address;
+            tf->buf[v.buffer_number].size = v.buffer_size_in_32_bit_words;
+            tf->buf[v.buffer_number].used = 0;
+            break;
+        }
+        case OP_PRIM_COUNTS_FEEDBACK:
+            bin_prim_counts(&r, bl, p);
             break;
         default:
             bin_state(st, p);
@@ -598,6 +665,7 @@ void v3d_exec_bin(BCM2712V3DState *s, V3DJob *job)
 out:
     v3d_dbg(s, V3D_DBG_JOBS, "bin done: %u draws\n", bl->draws->len);
     v3d_bin_release(s, bl, false);
+    g_free(tf);
     g_free(st);
     v3d_mem_finish(&mem);
 }
