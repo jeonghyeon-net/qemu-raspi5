@@ -227,10 +227,20 @@ static bool brcmstb_pcie_link_up(BrcmstbPCIeHostState *s)
     return brcmstb_pcie_link_trained(s) && !brcmstb_pcie_link_in_l23(s);
 }
 
+/*
+ * A Pi 5's PCIe2 reads 0x1e080 with PERST# asserted, as the firmware
+ * leaves it by default, and 0x5e0b0 with the link up under Linux: bits
+ * 13-16 are always set and bit 18 with the link, for reasons unknown.
+ */
+#define BRCMSTB_PCIE_STATUS_FIXED   0x1e000
+#define BRCMSTB_PCIE_STATUS_UP      0x40000
+
 static uint32_t brcmstb_pcie_status(BrcmstbPCIeHostState *s)
 {
     bool up = brcmstb_pcie_link_up(s);
-    uint32_t status = R_MISC_PCIE_STATUS_PORT_MASK;
+    uint32_t status = R_MISC_PCIE_STATUS_PORT_MASK |
+                      BRCMSTB_PCIE_STATUS_FIXED |
+                      (up ? BRCMSTB_PCIE_STATUS_UP : 0);
 
     status = FIELD_DP32(status, MISC_PCIE_STATUS, PHYLINKUP, up);
     status = FIELD_DP32(status, MISC_PCIE_STATUS, DL_ACTIVE, up);
@@ -1000,23 +1010,28 @@ static void brcmstb_pcie_host_realize(DeviceState *dev, Error **errp)
 }
 
 /*
- * What the boot firmware programs when it keeps the link for the OS.
- * Unverified (PLAN.md P08): a register dump taken with pciex4_reset=0.
+ * What the boot firmware programs when it keeps the link for the OS
+ * (pciex4_reset=0): on a Pi 5, outbound window 0 starts at the bottom of
+ * the aperture, 0x1c_0000_0000, and maps it to PCI 0x8000_0000, where
+ * RP1's peripherals (BAR1) are. Unverified (PLAN.md P08): the window's
+ * size (here up to PCI 4 GiB), the inbound window, the root port's
+ * memory window and the other BARs.
  */
-#define BRCMSTB_PCIE_PREINIT_OUT_SIZE   (4 * GiB)
+#define BRCMSTB_PCIE_PREINIT_OUT_PCI    0x80000000ULL
+#define BRCMSTB_PCIE_PREINIT_OUT_SIZE   (2 * GiB)
 #define BRCMSTB_PCIE_PREINIT_IN_BAR     2
 #define BRCMSTB_PCIE_PREINIT_IN_PCI     0x1000000000ULL
 #define BRCMSTB_PCIE_PREINIT_IN_SIZE    21          /* 64 GiB */
 
 /*
  * The firmware enumerates what is behind the root port: memory BARs from
- * PCI address 0 up, the largest first (as Linux would place them: RP1's
- * peripherals at 0, its SRAM at 4 MiB and its MSI-X table after it), and
- * memory decoding and bus mastering on.
+ * the window's PCI address up, the largest first (RP1's peripherals
+ * first, its SRAM 4 MiB above and its MSI-X table after it), and memory
+ * decoding and bus mastering on.
  */
 static void brcmstb_pcie_preinit_device(PCIDevice *dev)
 {
-    uint64_t next = 0;
+    uint64_t next = BRCMSTB_PCIE_PREINIT_OUT_PCI;
     bool done[PCI_NUM_REGIONS] = { false };
 
     for (;;) {
@@ -1053,8 +1068,8 @@ static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
 {
     PCIBus *sec = brcmstb_pcie_sec_bus(s);
     PCIDevice *d = brcmstb_pcie_root(s);
-    uint64_t cpu = s->outbound_base + s->outbound_size -
-                   BRCMSTB_PCIE_PREINIT_OUT_SIZE;
+    uint64_t cpu = s->outbound_base;
+    uint64_t pci = BRCMSTB_PCIE_PREINIT_OUT_PCI;
     uint64_t base_mb = cpu / MiB;
     uint64_t limit_mb = (cpu + BRCMSTB_PCIE_PREINIT_OUT_SIZE) / MiB - 1;
     hwaddr bar = brcmstb_pcie_in_bar(BRCMSTB_PCIE_PREINIT_IN_BAR);
@@ -1063,7 +1078,8 @@ static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
 
     R(s, MISC_PCIE_CTRL) = R_MISC_PCIE_CTRL_PERSTB_MASK;
 
-    /* Window 0 starts at PCI 0: WIN0_LO and WIN0_HI stay zero */
+    R(s, MISC_CPU_2_PCIE_MEM_WIN0_LO) = (uint32_t)pci;
+    R(s, MISC_CPU_2_PCIE_MEM_WIN0_HI) = pci >> 32;
     bl = FIELD_DP32(bl, MISC_MEM_WIN_BASE_LIMIT, BASE, base_mb);
     bl = FIELD_DP32(bl, MISC_MEM_WIN_BASE_LIMIT, LIMIT, limit_mb);
     s->reg[brcmstb_pcie_out_base_limit(0) / 4] = bl;
@@ -1076,13 +1092,12 @@ static void brcmstb_pcie_preinit(BrcmstbPCIeHostState *s)
     s->reg[remap / 4] = R_MISC_UBUS_BAR_CONFIG_REMAP_ACCESS_EN_MASK;
 
     /*
-     * The root port: bus 1 behind it, PCI 0 to 4 GiB forwarded, memory
-     * and bus mastering on. Unverified (PLAN.md P08): the firmware's window.
+     * The root port: its bus numbers left at 0, as on a Pi 5, the window
+     * forwarded, memory and bus mastering on
      */
-    pci_host_config_write_common(d, PCI_PRIMARY_BUS, pci_config_size(d),
-                                 0x010100, 4);
     pci_host_config_write_common(d, PCI_MEMORY_BASE, pci_config_size(d),
-                                 0xfff00000, 4);
+                                 ((pci + BRCMSTB_PCIE_PREINIT_OUT_SIZE - 1) &
+                                  0xfff00000) | (pci >> 16), 4);
     pci_host_config_write_common(d, PCI_COMMAND, pci_config_size(d),
                                  PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
 
