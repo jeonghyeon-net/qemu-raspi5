@@ -40,6 +40,7 @@ struct BCM2835FBState {
     /*< public >*/
 
     uint32_t vcram_base, vcram_size;
+    uint32_t fb_base;
     MemoryRegion *dma_mr;
     AddressSpace dma_as;
     MemoryRegion iomem;
@@ -54,6 +55,14 @@ struct BCM2835FBState {
 };
 
 void bcm2835_fb_reconfigure(BCM2835FBState *s, BCM2835FBConfig *newconfig);
+
+#define BCM2835_FB_OFFSET  0x00100000
+
+/* Where the firmware puts the frame buffer it allocates */
+static inline uint32_t bcm2835_fb_alloc_base(BCM2835FBState *s)
+{
+    return s->fb_base ?: s->vcram_base + BCM2835_FB_OFFSET;
+}
 
 /**
  * bcm2835_fb_get_pitch: return number of bytes per line of the framebuffer

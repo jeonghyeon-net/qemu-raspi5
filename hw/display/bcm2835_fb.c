@@ -37,7 +37,6 @@
 #include "qemu/module.h"
 
 #define DEFAULT_VCRAM_SIZE 0x4000000
-#define BCM2835_FB_OFFSET  0x00100000
 
 /* Maximum permitted framebuffer size; experimentally determined on an rpi2 */
 #define XRES_MAX 3840
@@ -280,7 +279,7 @@ static void bcm2835_fb_mbox_push(BCM2835FBState *s, uint32_t value)
     newconf.xoffset = ldl_le_phys(&s->dma_as, value + 24);
     newconf.yoffset = ldl_le_phys(&s->dma_as, value + 28);
 
-    newconf.base = s->vcram_base + BCM2835_FB_OFFSET;
+    newconf.base = bcm2835_fb_alloc_base(s);
 
     /* Copy fields which we don't want to change from the existing config */
     newconf.pixo = s->config.pixo;
@@ -444,7 +443,7 @@ static void bcm2835_fb_realize(DeviceState *dev, Error **errp)
     s->initial_config.yres_virtual = s->initial_config.yres;
     s->initial_config.xoffset = 0;
     s->initial_config.yoffset = 0;
-    s->initial_config.base = s->vcram_base + BCM2835_FB_OFFSET;
+    s->initial_config.base = bcm2835_fb_alloc_base(s);
 
     s->dma_mr = MEMORY_REGION(obj);
     address_space_init(&s->dma_as, s->dma_mr, TYPE_BCM2835_FB "-memory");
@@ -457,6 +456,8 @@ static void bcm2835_fb_realize(DeviceState *dev, Error **errp)
 
 static const Property bcm2835_fb_props[] = {
     DEFINE_PROP_UINT32("vcram-base", BCM2835FBState, vcram_base, 0),/*required*/
+    /* Where the frame buffer goes; 0: vcram-base + 1 MiB */
+    DEFINE_PROP_UINT32("fb-base", BCM2835FBState, fb_base, 0),
     DEFINE_PROP_UINT32("vcram-size", BCM2835FBState, vcram_size,
                        DEFAULT_VCRAM_SIZE),
     DEFINE_PROP_UINT32("xres", BCM2835FBState, initial_config.xres, 640),

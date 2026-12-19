@@ -116,7 +116,7 @@ static void raspi5_fw_memory(void *fdt, const Raspi5FwDtInfo *fi)
     g_autoptr(GByteArray) reg = g_byte_array_new();
     int off;
 
-    raspi5_fw_add_range(reg, ac, sc, 0, fi->vc_base);
+    raspi5_fw_add_range(reg, ac, sc, 0, raspi5_fw_first_bank(fi));
     if (fi->ram_size > 1 * GiB) {
         raspi5_fw_add_range(reg, ac, sc, 1 * GiB, fi->ram_size - 1 * GiB);
     }
@@ -130,6 +130,14 @@ static void raspi5_fw_memory(void *fdt, const Raspi5FwDtInfo *fi)
         fdt_setprop_string(fdt, off, "device_type", "memory");
     }
     fdt_setprop(fdt, off, "reg", reg->data, reg->len);
+
+    /* What Linux must keep off (the firmware shows it as a property) */
+    {
+        fdt32_t mr[2] = { cpu_to_fdt32(raspi5_fw_first_bank(fi)),
+                          cpu_to_fdt32(1 * GiB - raspi5_fw_first_bank(fi)) };
+
+        fdt_setprop(fdt, 0, "memreserve", mr, sizeof(mr));
+    }
 }
 
 static void raspi5_fw_reserved_memory(void *fdt)
@@ -293,11 +301,13 @@ static bool raspi5_fw_display(void *fdt, const Raspi5FwDtInfo *fi)
                                  "disabled");
         }
     } else if (raspi5_fw_node_enabled(fdt, vc4)) {
-        /* vc4 will own the display: no firmware frame buffer */
+        /*
+         * vc4 takes the display over from the boot console's
+         * simple-framebuffer, as on a Pi 5 with a monitor
+         */
         for (int i = 0; i < ARRAY_SIZE(raspi5_fw_kms_unmodelled); i++) {
             raspi5_fw_disable_compat(fdt, raspi5_fw_kms_unmodelled[i]);
         }
-        return false;
     }
 
     /*

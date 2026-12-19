@@ -965,8 +965,7 @@ static int32_t gencmd_codec_enabled(BCM2712FirmwareState *s, GString *out,
 
 /*
  * "arm" is the first GiB minus what the firmware keeps (linux#6424:
- * arm=1020M gpu=4M on a stock Pi 5); here the carve-out also holds the
- * firmware frame buffer, so it grows with the display.
+ * arm=1020M gpu=4M on a stock Pi 5)
  */
 static int32_t gencmd_get_mem(BCM2712FirmwareState *s, GString *out,
                               int argc, char **argv)
@@ -1607,7 +1606,7 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
         if (id != 0 && arg >= bcm2835_fb_get_size(fb)) {
             fb->base = bcm2712_fw_bus_to_phys(s, id);
         } else {
-            fb->base = s->fbdev->vcram_base + 0x100000;
+            fb->base = bcm2835_fb_alloc_base(s->fbdev);
         }
         *fb_updated = true;
         put32(t, 0, fb->base);

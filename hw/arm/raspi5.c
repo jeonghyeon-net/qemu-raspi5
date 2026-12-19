@@ -385,19 +385,29 @@ static void raspi5_init(MachineState *machine)
                             machine->kernel_cmdline, &error_abort);
 
     /*
-     * fw: the VideoCore carve-out at the top of the first GiB holds the
-     * firmware frame buffer (at +1 MiB); at least the 4 MiB of a real Pi 5
+     * fw: the VideoCore keeps the top 4 MiB of the first GiB; with a
+     * monitor the firmware frame buffer (the boot console) is just below
+     * it, at a MiB boundary, and Linux gets the RAM below that
      */
     {
-        uint64_t fb_size = (uint64_t)s->fb_width * s->fb_height *
-                           (s->fb_bpp / 8);
-        uint32_t vc_size = MAX(4 * MiB, ROUND_UP(1 * MiB + fb_size, 4 * MiB));
+        uint64_t fb_size = ROUND_UP((uint64_t)s->fb_width * s->fb_height *
+                                    (s->fb_bpp / 8), 1 * MiB);
+        uint32_t vc_base = 1 * GiB - RASPI5_FW_VC_SIZE;
+        uint32_t fb_base = vc_base - fb_size;
 
         if (s->fb_bpp != 16 && s->fb_bpp != 32) {
             error_report("raspi5b: fb-bpp must be 16 or 32");
             exit(1);
         }
-        object_property_set_uint(OBJECT(&s->soc), "vcram-size", vc_size,
+        if (fb_size > 256 * MiB) {
+            error_report("raspi5b: fb-width x fb-height too large");
+            exit(1);
+        }
+        object_property_set_uint(OBJECT(&s->soc), "vcram-base", vc_base,
+                                 &error_abort);
+        object_property_set_uint(OBJECT(&s->soc), "vcram-size",
+                                 RASPI5_FW_VC_SIZE, &error_abort);
+        object_property_set_uint(OBJECT(&s->soc.fb), "fb-base", fb_base,
                                  &error_abort);
         object_property_set_uint(OBJECT(&s->soc.fb), "xres", s->fb_width,
                                  &error_abort);
@@ -420,10 +430,10 @@ static void raspi5_init(MachineState *machine)
                                 s->temperature, &error_abort);
 
         s->fw.ram_size = machine->ram_size;
-        s->fw.vc_base = 1 * GiB - vc_size;
+        s->fw.vc_base = vc_base;
         s->fw.serial = s->serial;
         s->fw.board_rev = rev;
-        s->fw.fb_base = s->fw.vc_base + 1 * MiB; /* BCM2835_FB_OFFSET */
+        s->fw.fb_base = fb_base;
         s->fw.fb_width = s->fb_width;
         s->fw.fb_height = s->fb_height;
         s->fw.fb_bpp = s->fb_bpp;
@@ -761,7 +771,7 @@ static void raspi5_instance_init(Object *obj)
     /* fw: display, sensors */
     s->fb_width = 1920;
     s->fb_height = 1080;
-    s->fb_bpp = 32;
+    s->fb_bpp = 16;      /* framebuffer_depth's default */
     s->temperature = 45000;
     s->kms_fallback = false;
     s->boot_mode = 1;
@@ -780,7 +790,7 @@ static void raspi5_instance_init(Object *obj)
     object_property_add_uint32_ptr(obj, "fb-bpp", &s->fb_bpp,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_set_description(obj, "fb-bpp",
-        "Firmware frame buffer depth, 16 or 32 (default 32)");
+        "Firmware frame buffer depth, 16 or 32 (default 16)");
     object_property_add(obj, "temperature", "uint32", NULL,
                         raspi5_get_temperature, raspi5_set_temperature,
                         NULL, NULL);

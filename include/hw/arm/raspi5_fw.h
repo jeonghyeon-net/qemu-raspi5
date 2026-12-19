@@ -10,6 +10,7 @@
 #ifndef HW_ARM_RASPI5_FW_H
 #define HW_ARM_RASPI5_FW_H
 
+#include "qemu/units.h"
 #include "hw/misc/bcm2712_firmware.h"
 #include "hw/misc/bcm2835_powermgt.h"
 
@@ -23,7 +24,10 @@ typedef struct Raspi5FwDtInfo {
     uint32_t bootloader_update_time;
     char duid[BCM2712_DUID_MAX];  /* /chosen/rpi-duid, from OTP */
     uint32_t boot_mode;         /* /chosen/bootloader/boot-mode: 1 SD... */
-    /* firmware frame buffer, used for the simple-framebuffer fallback */
+    /*
+     * The firmware frame buffer (a monitor on HDMI at boot): just below the
+     * carve-out, and simple-framebuffer for the boot console
+     */
     uint32_t fb_base;
     uint32_t fb_width;
     uint32_t fb_height;
@@ -39,6 +43,8 @@ typedef struct Raspi5FwDtInfo {
     bool cooling_fan;
 } Raspi5FwDtInfo;
 
+/* The VideoCore carve-out: the top 4 MiB of the first GiB */
+#define RASPI5_FW_VC_SIZE       (4 * MiB)
 /* VideoCore log ("vclog -m"): /chosen/log, at the bottom of the carve-out */
 #define RASPI5_FW_LOG_SIZE      0x10000
 
@@ -48,7 +54,7 @@ bool raspi5_fw_fixup_fdt(void *fdt, const Raspi5FwDtInfo *info);
 /* Memory size the boot code should describe for the first RAM bank */
 static inline uint64_t raspi5_fw_first_bank(const Raspi5FwDtInfo *info)
 {
-    return info->vc_base;
+    return info->fb_width ? info->fb_base : info->vc_base;
 }
 
 /*
