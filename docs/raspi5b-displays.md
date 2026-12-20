@@ -77,10 +77,9 @@ Machine options: `dsi0-panel` / `dsi1-panel` = `none` (default) |
 `7inch` | `touch2-7inch` | `touch2-5inch` | `touch2-10inch`.  DISP1's I2C is RP1 i2c4 =
 `i2c_csi_dsi`, DISP0's is i2c6.  The connectors are CAM/DISP ports: a
 port takes a camera (`cam0`/`cam1`) or a display; asking for both on one
-port is an error.  (Before Touch Display 2 support DISP1 had a 7" display
-by default; now no display is connected unless asked for, so stock
+port is an error.  No display is connected unless asked for, so stock
 images with `display_auto_detect=1` boot the same as on a Pi 5 without a
-display.)
+display.
 
 ### display_auto_detect
 

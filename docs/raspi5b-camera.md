@@ -1,4 +1,4 @@
-# raspi5b: camera pipeline (IMX219, RP1 CFE, PiSP back end)
+# raspi5b: camera pipeline (sensors, RP1 CFE, PiSP back end)
 
 The Raspberry Pi OS camera stack (libcamera's `rpi/pisp` pipeline handler,
 `rpicam-apps`) runs unmodified on `-M raspi5b,cam1=imx219`.
@@ -40,7 +40,7 @@ converted to the raw response with the inverse of the tuning's CCM at
 | csi1 | RP1 BAR1 0x128000 | RP1 source 48 | same |
 | PiSP BE | 0x10_0088_0000, 0x4000 | GIC SPI 72 | iommu2 |
 
-PCIe2's inbound path (`dma-memory`) now goes through iommu5, the BE's
+PCIe2's inbound path (`dma-memory`) goes through iommu5, the BE's
 through iommu2: both are views where the low 64 GiB pass through the
 BCM2712 MMU model (2-level tables, bypass range, address cap, the default
 page for faults) and everything above (e.g. MSIs to the MIP) does not.
@@ -72,5 +72,5 @@ colour, saturation control and HOG in the BE (their enable bits are
 ignored, TDN/stitch outputs are not written); FE decompression of a
 memory input, decompand, DPC and LSC; embedded data (the IMX219 driver
 uses none); CSI-2 errors.
-Only the IMX219 is provided.  The Lite image's `rpicam-apps` has no
+The Lite image's `rpicam-apps` has no
 software H.264 encoder, so `rpicam-vid` needs `--codec mjpeg` (or yuv420).
