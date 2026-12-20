@@ -9,7 +9,6 @@ modelled by `bcm2712-hevc`.
 |------|----------|
 | `hw/misc/bcm2712_hevc.c`, `include/hw/misc/bcm2712_hevc.h` | device: registers, command FIFO, interrupts, IOMMU, SAND I/O |
 | `hw/misc/bcm2712_hevc_dec.c`, `hw/misc/bcm2712_hevc_dec.h` | HEVC Main/Main 10 slice-data decoder (H.265 6.4, 7.3.8, 8.4-8.7, 9.3) |
-| `contrib/bcm2712-hevc/replay.c` | host tool replaying pictures recorded with the `dump` property |
 
 No external library is used; the device is built whenever `RASPI5` is
 (`config BCM2712_HEVC`, selected by `config RASPI5`).
@@ -24,8 +23,7 @@ No external library is used; the device is built whenever `RASPI5` is
 Interrupt: GIC SPI 98.  The clock (firmware clock 11) is provided by the
 firmware model.  The block masters through `iommu2` (`0x10_0000_5100`):
 the SoC links its `dma` property to `bcm2712_glue_iommu_dma_mr(glue, 2)`,
-the translating view it shares with the PiSP back end.  `raspi5_fw.c` no
-longer disables the decoder's DT node.
+the translating view it shares with the PiSP back end.
 
 ## Operation
 
@@ -52,9 +50,6 @@ The driver runs each picture in two phases.
   32-bit word), so `NV12MT_COL128`, `NV12MT_10_COL128` and the single-plane
   variants all go through the generic `OUTY/OUTC` base and stride registers.
   Then ACTIVE2 is raised from a bottom half.
-
-`-global bcm2712-hevc.dump=FILE` records every picture for
-`contrib/bcm2712-hevc/replay.c`.
 
 ## Results
 

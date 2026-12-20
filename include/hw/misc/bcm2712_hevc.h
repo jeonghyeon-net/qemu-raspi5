@@ -51,8 +51,6 @@ struct BCM2712HevcState {
     MemoryRegion *dma_mr;
     AddressSpace dma_as;
 
-    char *dump_path;
-    FILE *dump;
 };
 
 #endif

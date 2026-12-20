@@ -8,8 +8,7 @@
  * parameters), the initial CABAC context states and the slice segment
  * data.  The core performs entropy decoding, reconstruction, deblocking
  * and SAO, reading reference pictures and collocated motion through the
- * caller.  It has no QEMU dependencies so it can be unit-tested on the
- * host (define HEVCD_STANDALONE).
+ * caller.
  *
  * Copyright (c) 2026 raspi5b QEMU contributors
  *

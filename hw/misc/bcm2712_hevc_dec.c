@@ -9,17 +9,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#ifdef HEVCD_STANDALONE
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-static FILE *hevcd_trace;
-#define TRACE(...) \
-    do { if (hevcd_trace) fprintf(hevcd_trace, __VA_ARGS__); } while (0)
-#else
-#define TRACE(...) do { if (0) { printf(__VA_ARGS__); } } while (0)
 #include "qemu/osdep.h"
-#endif
 
 #include "bcm2712_hevc_dec.h"
 
@@ -386,7 +376,6 @@ static int decode_bin(HevcdCtx *s, int ctx)
     Cabac *c = &s->cc;
     uint8_t st = s->ctx[ctx];
     int pstate = st >> 1, mps = st & 1, bin;
-    int r0 = c->range;
     uint32_t lps = lps_range[pstate][(c->range >> 6) & 3];
 
     c->range -= lps;
@@ -409,7 +398,6 @@ static int decode_bin(HevcdCtx *s, int ctx)
         c->range <<= 1;
         c->offset = (c->offset << 1) | read_bit(c);
     }
-    TRACE("C %d %d\n", bin, r0);
     return bin;
 }
 
@@ -420,10 +408,8 @@ static int decode_bypass(HevcdCtx *s)
     c->offset = (c->offset << 1) | read_bit(c);
     if (c->offset >= c->range) {
         c->offset -= c->range;
-        TRACE("B 1\n");
         return 1;
     }
-    TRACE("B 0\n");
     return 0;
 }
 
@@ -443,14 +429,12 @@ static int decode_terminate(HevcdCtx *s)
 
     c->range -= 2;
     if (c->offset >= c->range) {
-        TRACE("T 1\n");
         return 1;
     }
     while (c->range < 256) {
         c->range <<= 1;
         c->offset = (c->offset << 1) | read_bit(c);
     }
-    TRACE("T 0\n");
     return 0;
 }
 
@@ -2387,13 +2371,6 @@ static void coding_unit(HevcdCtx *s, int x0, int y0, int log2)
             mark_edges(s, x0, y0, n, n, EDGE_TU);
         }
     }
-    TRACE("CU %d %d %d pm %d pred %d modes %d %d %d %d c %d\n", x0, y0, log2,
-          s->cu_part_mode, s->cu_pred_mode == MODE_INTRA,
-          s->intra_mode[idx4(s, x0, y0)],
-          s->intra_mode[idx4(s, x0 + n / 2, y0)],
-          s->intra_mode[idx4(s, x0, y0 + n / 2)],
-          s->intra_mode[idx4(s, x0 + n / 2, y0 + n / 2)],
-          s->intra_chroma_mode);
 
     if (pp->cu_qp_delta && !s->is_cu_qp_delta_coded) {
         update_qpy(s);
@@ -2703,20 +2680,6 @@ static bool decode_segment(HevcdCtx *s, int idx)
         } else {
             memset(&s->sao[rs], 0, sizeof(SaoParams));
         }
-#ifdef HEVCD_STANDALONE
-        if (hevcd_trace) {
-            SaoParams *p = &s->sao[rs];
-
-            TRACE("SAO %d %d", xc, yc);
-            for (int c = 0; c < 3; c++) {
-                TRACE(" | %d %d %d %d %d %d %d", p->type[c],
-                      p->type[c] == 1 ? p->band_pos[c] : p->eo_class[c],
-                      p->offset[c][1], p->offset[c][2], p->offset[c][3],
-                      p->offset[c][4], 0);
-            }
-            TRACE("\n");
-        }
-#endif
         coding_quadtree(s, xc << s->pp->log2_ctb, yc << s->pp->log2_ctb,
                         s->pp->log2_ctb, 0);
         if (s->error || s->cc.pos > s->cc.size * 8 + 32) {
@@ -2741,9 +2704,6 @@ static bool decode_segment(HevcdCtx *s, int idx)
             s->ctb_slice_addr[rs] = sl->slice_addr_rs;
             init_contexts(s, xc, yc, new_tile, row_start, false);
             s->first_qg = true;
-            TRACE("REINIT %d %02x %02x\n", (int)(s->cc.pos / 8 - 2),
-                  sl->data[s->cc.pos / 8 - 2], sl->data[s->cc.pos / 8 - 1]);
-            TRACE("STATES SAO %d %d\n", s->ctx[0], s->ctx[1]);
         }
     }
     memcpy(s->ctx_ds, s->ctx, HEVCD_NUM_CTX);
@@ -3330,12 +3290,6 @@ int hevcd_decode(HevcdCtx *s, const HevcdPicParams *pp,
     memset(s->sao, 0, s->nctb * sizeof(SaoParams));
     setup_maps(s);
 
-#ifdef HEVCD_STANDALONE
-    if (getenv("HEVCD_TRACE") && !hevcd_trace) {
-        hevcd_trace = fopen(getenv("HEVCD_TRACE"), "w");
-    }
-    TRACE("PIC poc %d\n", pp->cur_poc);
-#endif
     memset(s->ctx_init, 0, sizeof(s->ctx_init));
     memset(s->ctx_ds, 0, sizeof(s->ctx_ds));
     memset(s->ctx_wpp, 0, sizeof(s->ctx_wpp));
@@ -3346,13 +3300,8 @@ int hevcd_decode(HevcdCtx *s, const HevcdPicParams *pp,
             errors++;
         }
     }
-#ifdef HEVCD_STANDALONE
-    if (!getenv("HEVCD_NOLF"))
-#endif
-    {
-        deblock(s);
-        sao_apply(s);
-    }
+    deblock(s);
+    sao_apply(s);
     if (mv_out) {
         store_motion(s, mv_out, mv_stride);
     }

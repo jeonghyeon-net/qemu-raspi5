@@ -713,32 +713,6 @@ static void frame_free(HevcdFrame *f)
 
 #define P2(r) (j->p2[((r) - 0x8000) / 4])
 
-static void dump_job(BCM2712HevcState *s, BCM2712HevcJob *j,
-                     const HevcdPicParams *pp)
-{
-    uint32_t hdr[4] = { 0x31435648 /* "HVC1" */, j->nsegs,
-                        sizeof(HevcdPicParams), sizeof(HevcdSliceParams) };
-
-    if (!s->dump) {
-        return;
-    }
-    fwrite(hdr, sizeof(hdr), 1, s->dump);
-    fwrite(j->p2, sizeof(j->p2), 1, s->dump);
-    fwrite(j->refy, sizeof(j->refy), 1, s->dump);
-    fwrite(pp, sizeof(*pp), 1, s->dump);
-    fwrite(j->scaling, sizeof(j->scaling), 1, s->dump);
-    for (int i = 0; i < j->nsegs; i++) {
-        uint32_t sz = j->segs[i].p.size;
-
-        fwrite(&j->segs[i].p, sizeof(HevcdSliceParams), 1, s->dump);
-        fwrite(&sz, 4, 1, s->dump);
-        if (sz) {
-            fwrite(j->segs[i].p.data, sz, 1, s->dump);
-        }
-    }
-    fflush(s->dump);
-}
-
 /* Runs on the worker thread */
 static void phase2_run(BCM2712HevcState *s, BCM2712HevcJob *j)
 {
@@ -762,7 +736,6 @@ static void phase2_run(BCM2712HevcState *s, BCM2712HevcJob *j)
     w = pp.width;
     h = pp.height;
     bd = pp.bit_depth;
-    dump_job(s, j, &pp);
 
     sl = g_new(HevcdSliceParams, j->nsegs);
     for (int i = 0; i < j->nsegs; i++) {
@@ -1018,14 +991,6 @@ static void hevc_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "bcm2712-hevc: out of memory");
         return;
     }
-    if (s->dump_path) {
-        s->dump = fopen(s->dump_path, "wb");
-        if (!s->dump) {
-            error_setg_errno(errp, errno, "bcm2712-hevc: cannot open %s",
-                             s->dump_path);
-            return;
-        }
-    }
     qemu_mutex_init(&s->lock);
     qemu_cond_init(&s->cond);
     s->p2_done_bh = qemu_bh_new(hevc_p2_done, s);
@@ -1045,9 +1010,6 @@ static void hevc_unrealize(DeviceState *dev)
     qemu_bh_delete(s->p2_done_bh);
     hevcd_free(s->dec);
     address_space_destroy(&s->dma_as);
-    if (s->dump) {
-        fclose(s->dump);
-    }
 }
 
 static int hevc_pre_save(void *opaque)
@@ -1079,7 +1041,6 @@ static const VMStateDescription vmstate_bcm2712_hevc = {
 static const Property hevc_props[] = {
     DEFINE_PROP_LINK("dma", BCM2712HevcState, dma_mr, TYPE_MEMORY_REGION,
                      MemoryRegion *),
-    DEFINE_PROP_STRING("dump", BCM2712HevcState, dump_path),
 };
 
 static void hevc_class_init(ObjectClass *oc, const void *data)
