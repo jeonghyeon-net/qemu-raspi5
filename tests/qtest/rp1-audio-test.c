@@ -1,6 +1,5 @@
 /*
- * QTest for the RP1 DesignWare AXI DMAC, I2S, APB SSI and Pisound models
- * (machine "rp1-audio-testbench", see hw/arm/rp1_audio_testbench.c)
+ * QTest for the RP1 DMA controller, I2S and SPI on raspi5b
  *
  * Copyright (c) 2026 QEMU raspi5b contributors
  *
@@ -11,24 +10,22 @@
 #include "qemu/bswap.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
-#include <sys/socket.h>
 
-#define BAR1            0x1f00000000ULL     /* CPU view of RP1 peripherals */
-#define DMA_RAM         0x1000000000ULL     /* RP1 bus view of host RAM */
+/* RP1 as the firmware leaves it with pciex4_reset=0 */
+#define BAR1            0x1c00000000ULL     /* CPU view of RP1 peripherals */
+#define DMA_RAM         0ULL                /* RP1 bus view of host RAM */
 #define DMA_PERIPH      0xc040000000ULL     /* RP1 bus view of peripherals */
 
+#define CLOCKS          (BAR1 + 0x018000)
 #define SPI0            (BAR1 + 0x050000)
 #define I2S0            (BAR1 + 0x0a0000)
 #define I2S1            (BAR1 + 0x0a4000)
 #define I2S2            (BAR1 + 0x0a8000)
+#define GPIO_CTRL(n)    (BAR1 + 0x0d0004 + (n) * 8)
 #define DMAC            (BAR1 + 0x188000)
 #define CH(n)           (DMAC + 0x100 + (n) * 0x100)
 
-/* probe lines */
-#define IRQ_DMAC        0
-#define IRQ_SPI0        4
-#define LINE_PS_DA      6
-#define LINE_PS_BUTTON  7
+#define RP1_QOM         "/machine/soc/rp1"
 
 /* DMAC */
 #define DMAC_COMPVER    0x008
@@ -66,6 +63,13 @@
 #define CFG_SRC_PER(p)  ((uint64_t)(p) << 4)
 #define CFG_DST_PER(p)  ((uint64_t)(p) << 11)
 #define CFG_TT_FC(t)    ((uint64_t)(t) << 32)
+
+/* Clocks: I2S0 runs from the audio PLL */
+#define CLK_I2S_CTRL    0x00b4
+#define CLK_I2S_DIV_INT 0x00b8
+#define PLL_AUDIO_FBDIV_INT  0xc008
+#define PLL_AUDIO_FBDIV_FRAC 0xc00c
+#define PLL_AUDIO_PRIM  0xc010
 
 /* I2S */
 #define IER             0x000
@@ -108,11 +112,14 @@
 
 #define MS              1000000LL
 
-static QTestState *tb_init(const char *extra)
+/* Starts the board and watches the interrupt line of one of RP1's blocks */
+static QTestState *rp1_start(const char *irq_from, const char *extra)
 {
-    QTestState *qts = qtest_initf("-machine rp1-audio-testbench %s", extra);
+    QTestState *qts = qtest_initf("-M raspi5b "
+        "-global bcm2712-firmware.config=pciex4_reset=0 %s", extra);
+    g_autofree char *path = g_strdup_printf(RP1_QOM "/%s", irq_from);
 
-    qtest_irq_intercept_in(qts, "/machine/probe");
+    qtest_irq_intercept_out_named(qts, path, "sysbus-irq");
     return qts;
 }
 
@@ -127,15 +134,6 @@ static int64_t qom_get_int(QTestState *qts, const char *path,
     v = qdict_get_int(rsp, "return");
     qobject_unref(rsp);
     return v;
-}
-
-static void qom_set_int(QTestState *qts, const char *path, const char *prop,
-                        int64_t v)
-{
-    qobject_unref(qtest_qmp_assert_success_ref(qts,
-                  "{ 'execute': 'qom-set', 'arguments': "
-                  "{ 'path': %s, 'property': %s, 'value': %" PRId64 " } }",
-                  path, prop, v));
 }
 
 static void write_lli(QTestState *qts, uint64_t addr, uint64_t sar,
@@ -184,7 +182,7 @@ static void settle(QTestState *qts, int n)
 
 static void test_dmac_regs(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac", "");
 
     g_assert_cmphex(qtest_readl(qts, DMAC + DMAC_COMPVER), ==, 0x3130322a);
     g_assert_cmphex(qtest_readl(qts, DMAC + DMAC_CFG), ==, 0);
@@ -211,7 +209,7 @@ static void test_dmac_regs(void)
 
 static void test_dmac_m2m_lli(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac", "");
     const uint64_t src = 0x100000, dst = 0x200000, lli = 0x10000;
     const size_t len = 8192;
     g_autofree uint8_t *buf = g_malloc(len);
@@ -236,7 +234,7 @@ static void test_dmac_m2m_lli(void)
     qtest_writeq(qts, CH(0) + CH_CFG, CFG_LL | CFG_TT_FC(0));
     qtest_writeq(qts, CH(0) + CH_LLP, DMA_RAM + lli);
     ch_setup_irq(qts, 0);
-    g_assert_false(qtest_get_irq(qts, IRQ_DMAC));
+    g_assert_false(qtest_get_irq(qts, 0));
     ch_enable(qts, 0);
 
     for (i = 0; i < 100 && (qtest_readl(qts, DMAC + DMAC_CHEN) & 1); i++) {
@@ -247,7 +245,7 @@ static void test_dmac_m2m_lli(void)
     qtest_memread(qts, dst, out, len);
     g_assert(memcmp(buf, out, len) == 0);
 
-    g_assert_true(qtest_get_irq(qts, IRQ_DMAC));
+    g_assert_true(qtest_get_irq(qts, 0));
     g_assert_cmphex(qtest_readl(qts, CH(0) + CH_INTSTATUS), ==, INT_DMA_TRF);
     g_assert_cmphex(qtest_readl(qts, DMAC + DMAC_INTSTATUS), ==, 1);
     g_assert_cmphex(qtest_readq(qts, CH(0) + CH_LLP), ==, 0);
@@ -260,13 +258,13 @@ static void test_dmac_m2m_lli(void)
     g_assert_cmphex(ldl_le_p(lli_rb + 0x30), ==, len / 2 / 4);
 
     qtest_writel(qts, CH(0) + CH_INTCLEAR, INT_DMA_TRF);
-    g_assert_false(qtest_get_irq(qts, IRQ_DMAC));
+    g_assert_false(qtest_get_irq(qts, 0));
 
     /* restarting with a consumed (invalid) LLI is an error */
     qtest_writeq(qts, CH(0) + CH_LLP, DMA_RAM + lli);
     ch_enable(qts, 0);
     settle(qts, 2);
-    g_assert_true(qtest_get_irq(qts, IRQ_DMAC));
+    g_assert_true(qtest_get_irq(qts, 0));
     g_assert_cmphex(qtest_readl(qts, CH(0) + CH_INTSTATUS) & INT_ALL_ERR,
                     !=, 0);
     g_assert_cmphex(qtest_readl(qts, DMAC + DMAC_CHEN) & 1, ==, 0);
@@ -275,7 +273,7 @@ static void test_dmac_m2m_lli(void)
 
 static void test_dmac_single_block(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac", "");
     uint32_t pattern[64], out[64];
 
     for (int i = 0; i < 64; i++) {
@@ -300,7 +298,7 @@ static void test_dmac_single_block(void)
 
 static void test_dmac_handshake_suspend_abort(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac", "");
     const uint64_t lli = 0x20000;
 
     /* memory -> I2S2 TX FIFO, paced by handshake 0x24; I2S2 stays idle */
@@ -360,7 +358,7 @@ static void test_dmac_handshake_suspend_abort(void)
 
 static void test_i2s_regs(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac", "");
 
     g_assert_cmphex(qtest_readl(qts, I2S0 + COMP_PARAM_1), ==, 0x092407fe);
     g_assert_cmphex(qtest_readl(qts, I2S1 + COMP_PARAM_1), ==, 0x092407ee);
@@ -440,7 +438,7 @@ static int dmac_cyclic_isr(QTestState *qts)
     uint64_t llp;
     int found = 0;
 
-    if (!qtest_get_irq(qts, IRQ_DMAC)) {
+    if (!qtest_get_irq(qts, 0)) {
         return 0;
     }
     st = qtest_readl(qts, CH(0) + CH_INTSTATUS);
@@ -469,7 +467,7 @@ static void test_i2s_playback(void)
     g_autofree char *args = g_strdup_printf(
         "-audiodev wav,id=snd,path=%s,out.frequency=48000,out.format=s16,"
         "out.channels=2 -global dw-i2s.audiodev=snd", wav);
-    QTestState *qts = tb_init(args);
+    QTestState *qts = rp1_start("dmac", args);
     g_autofree uint32_t *buf = g_new(uint32_t, PERIOD_FRAMES * PERIODS * 2);
     g_autofree gchar *contents = NULL;
     gsize wav_len;
@@ -483,6 +481,13 @@ static void test_i2s_playback(void)
         buf[2 * k + 1] = (uint32_t)(-(BASE + k) << 8) & 0xffffff;
     }
     qtest_memwrite(qts, BUF_ADDR, buf, PERIOD_FRAMES * PERIODS * 8);
+
+    /* clk_i2s = 50 MHz * 30.72 / (5 * 4) / 25 = 48 kHz * 64 */
+    qtest_writel(qts, CLOCKS + PLL_AUDIO_FBDIV_INT, 30);
+    qtest_writel(qts, CLOCKS + PLL_AUDIO_FBDIV_FRAC, 0xb851ec);
+    qtest_writel(qts, CLOCKS + PLL_AUDIO_PRIM, 5 << 16 | 4 << 12);
+    qtest_writel(qts, CLOCKS + CLK_I2S_DIV_INT, 25);
+    qtest_writel(qts, CLOCKS + CLK_I2S_CTRL, 1 << 11 | 1 << 5);
 
     /* dw_i2s_hw_params / prepare / trigger as done by Linux */
     i2s_cyclic_setup(qts, DMA_PERIPH + 0xa0000 + TXDMA, 0x20, true);
@@ -504,7 +509,7 @@ static void test_i2s_playback(void)
         qtest_clock_step(qts, MS / 10);
         periods += dmac_cyclic_isr(qts);
     }
-    out = qom_get_int(qts, "/machine/i2s0", "frames-out");
+    out = qom_get_int(qts, RP1_QOM "/i2s0", "frames-out");
     g_test_message("400 ms: %" PRId64 " frames out, %d periods", out,
                    periods);
     /* 48 kHz * 400 ms = 19200 frames, ~18 periods */
@@ -564,7 +569,7 @@ static void i2s_capture(const char *audiodev)
 {
     g_autofree char *args = g_strdup_printf("%s -global dw-i2s.audiodev=snd",
                                             audiodev);
-    QTestState *qts = tb_init(args);
+    QTestState *qts = rp1_start("dmac", args);
     g_autofree uint32_t *buf = g_new(uint32_t, PERIOD_FRAMES * PERIODS * 2);
     int periods = 0;
     int64_t in;
@@ -590,7 +595,7 @@ static void i2s_capture(const char *audiodev)
         qtest_clock_step(qts, MS);
         periods += dmac_cyclic_isr(qts);
     }
-    in = qom_get_int(qts, "/machine/i2s1", "frames-in");
+    in = qom_get_int(qts, RP1_QOM "/i2s1", "frames-in");
     g_test_message("200 ms: %" PRId64 " frames in, %d periods", in, periods);
     g_assert_cmpint(in, >, 9600 - 2048);
     g_assert_cmpint(in, <=, 9600 + 1024);
@@ -653,7 +658,7 @@ static void spi_init8(QTestState *qts)
 
 static void test_spi_regs(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("spi0", "");
     uint32_t fifo;
 
     g_assert_cmphex(qtest_readl(qts, SPI0 + SSI_VERSION_ID), ==, 0x3430322a);
@@ -683,17 +688,17 @@ static void test_spi_regs(void)
 
     /* TX empty interrupt once enabled and unmasked */
     qtest_writel(qts, SPI0 + CTRLR0, 7 << 16);
-    g_assert_false(qtest_get_irq(qts, IRQ_SPI0));
+    g_assert_false(qtest_get_irq(qts, 0));
     qtest_writel(qts, SPI0 + SSIENR, 1);
-    g_assert_true(qtest_get_irq(qts, IRQ_SPI0));
+    g_assert_true(qtest_get_irq(qts, 0));
     qtest_writel(qts, SPI0 + IMR, 0);
-    g_assert_false(qtest_get_irq(qts, IRQ_SPI0));
+    g_assert_false(qtest_get_irq(qts, 0));
     qtest_quit(qts);
 }
 
 static void test_spi_loopback(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac", "");
     const uint8_t tx[] = { 0x55, 0xaa, 0x01, 0x80, 0xff };
     uint8_t rx[sizeof(tx)];
 
@@ -715,12 +720,14 @@ static void test_spi_loopback(void)
 
 static void test_spi_flash(void)
 {
-    QTestState *qts = tb_init("");
+    QTestState *qts = rp1_start("dmac",
+                                "-device sst25vf016b,bus=rp1-spi0,cs=1");
     const uint8_t rdid[4] = { 0x9f, 0, 0, 0 };
     uint8_t rx[4];
     uint8_t dmabuf[4];
 
     /* PIO, transmit and receive: JEDEC ID of the SST25VF016B on CS1 */
+    qtest_writel(qts, GPIO_CTRL(7), 0);             /* GPIO7 is SPI0 CE1 */
     spi_init8(qts);
     spi_xfer(qts, 2, rdid, rx, 4);
     g_assert_cmphex(rx[1], ==, 0xbf);
@@ -782,223 +789,9 @@ static void test_spi_flash(void)
     qtest_quit(qts);
 }
 
-/* ---------------------------------------------------------------------- */
-/* Pisound                                                                */
-
-/* sound/soc/bcm/pisound.c spi_transfer16() */
-static uint16_t ps_xfer16(QTestState *qts, uint16_t v)
-{
-    uint8_t tx[2] = { v >> 8, v & 0xff }, rx[2];
-
-    spi_xfer(qts, 1, tx, rx, 2);
-    return rx[0] << 8 | rx[1];
-}
-
-static int ps_read_bytes(QTestState *qts, uint8_t *dst, int max)
-{
-    uint16_t rx = ps_xfer16(qts, 0);
-    int n;
-
-    g_assert_cmphex(rx >> 8, !=, 0);
-    n = rx & 0xff;
-    g_assert_cmpint(n, <=, max);
-    for (int i = 0; i < n; i++) {
-        rx = ps_xfer16(qts, 0);
-        g_assert_cmphex(rx >> 8, !=, 0);
-        dst[i] = rx & 0xff;
-    }
-    return n;
-}
-
-static void ps_reset(QTestState *qts)
-{
-    qtest_set_irq_in(qts, "/machine/pisound", "mcu-reset", 0, 0);
-    qtest_set_irq_in(qts, "/machine/pisound", "mcu-reset", 0, 1);
-}
-
-static void test_pisound(void)
-{
-    g_autofree char *tmpdir = g_dir_make_tmp("rp1-pisound-XXXXXX", NULL);
-    g_autofree char *sock = g_strdup_printf("%s/midi", tmpdir);
-    int lfd = qtest_socket_server(sock);
-    g_autofree char *args = g_strdup_printf(
-        "-M hat=pisound -chardev socket,id=midi,path=%s "
-        "-global pisound.chardev=midi", sock);
-    QTestState *qts = tb_init(args);
-    int fd = accept(lfd, NULL, NULL);
-    uint8_t buf[256];
-    uint8_t midi_in[] = { 0x90, 0x3c, 0x7f };
-    uint8_t got[8];
-    int n, ngot;
-    uint16_t rx;
-
-    g_assert_cmpint(fd, >=, 0);
-    close(lfd);
-    spi_init8(qts);
-
-    /* pisnd_spi_gpio_init: reset pulse, then spi_read_info() */
-    ps_reset(qts);
-    rx = ps_xfer16(qts, 0);
-    g_assert_cmphex(rx >> 8, !=, 0);
-    g_assert_cmpint(rx & 0xff, ==, 4);
-    n = ps_read_bytes(qts, buf, 255);           /* firmware version */
-    g_assert_cmpint(n, ==, 2);
-    g_assert_cmphex(buf[0], ==, 0x01);
-    g_assert_cmphex(buf[1], ==, 0x07);
-    n = ps_read_bytes(qts, buf, 255);           /* serial */
-    g_assert_cmpint(n, ==, 10);
-    g_assert(memcmp(buf, "PS-0QEMU01", 10) == 0);
-    n = ps_read_bytes(qts, buf, 255);           /* id */
-    g_assert_cmpint(n, ==, 12);
-    g_assert(memcmp(buf, "QEMUPISSOUND", 12) == 0);
-    n = ps_read_bytes(qts, buf, 255);           /* hardware version */
-    g_assert_cmpint(n, ==, 2);
-    g_assert_cmphex(buf[0], ==, 1);
-    g_assert_cmphex(buf[1], ==, 1);
-
-    /* flash the LEDs */
-    ps_xfer16(qts, 0xf008);
-    g_assert_cmpint(qom_get_int(qts, "/machine/pisound", "led-flashes"),
-                    ==, 1);
-    g_assert_false(qtest_get_irq(qts, LINE_PS_DA));
-
-    /* MIDI out: pisnd_work_handler sends 4-byte transfers */
-    {
-        const uint8_t tx[4] = { 0x0f, 0x80, 0x0f, 0x3c };
-        uint8_t rxb[4];
-
-        spi_xfer(qts, 1, tx, rxb, 4);
-        g_assert_cmphex(rxb[0] | rxb[2], ==, 0);
-        n = 0;
-        while (n < 2) {
-            ssize_t r = read(fd, buf + n, 2 - n);
-
-            g_assert_cmpint(r, >, 0);
-            n += r;
-        }
-        g_assert_cmphex(buf[0], ==, 0x80);
-        g_assert_cmphex(buf[1], ==, 0x3c);
-    }
-
-    /* MIDI in: data_available rises, bytes come back in the RX words */
-    g_assert_cmpint(write(fd, midi_in, sizeof(midi_in)), ==,
-                    sizeof(midi_in));
-    for (int i = 0; i < 1000 && !qtest_get_irq(qts, LINE_PS_DA); i++) {
-        g_usleep(1000);
-        qtest_clock_step(qts, 1000);
-    }
-    g_assert_true(qtest_get_irq(qts, LINE_PS_DA));
-    ngot = 0;
-    while (qtest_get_irq(qts, LINE_PS_DA) && ngot < sizeof(got)) {
-        uint8_t rxb[4];
-
-        spi_xfer(qts, 1, NULL, rxb, 4);
-        for (int i = 0; i < 4; i += 2) {
-            if (rxb[i]) {
-                got[ngot++] = rxb[i + 1];
-            }
-        }
-    }
-    g_assert_cmpint(ngot, ==, sizeof(midi_in));
-    g_assert(memcmp(got, midi_in, sizeof(midi_in)) == 0);
-    g_assert_false(qtest_get_irq(qts, LINE_PS_DA));
-
-    /* button: active low, via QOM */
-    qtest_qom_set_bool(qts, "/machine/pisound", "button", true);
-    g_assert_false(qtest_get_irq(qts, LINE_PS_BUTTON));
-    qtest_qom_set_bool(qts, "/machine/pisound", "button", false);
-    g_assert_true(qtest_get_irq(qts, LINE_PS_BUTTON));
-    qom_set_int(qts, "/machine/pisound", "button-click-ms", 3000);
-    g_assert_false(qtest_get_irq(qts, LINE_PS_BUTTON));
-    g_assert_true(qtest_qom_get_bool(qts, "/machine/pisound", "button"));
-    qtest_clock_step(qts, 2900 * MS);
-    g_assert_false(qtest_get_irq(qts, LINE_PS_BUTTON));
-    qtest_clock_step(qts, 200 * MS);
-    g_assert_true(qtest_get_irq(qts, LINE_PS_BUTTON));
-
-    /* ADC clocks: pisnd_hw_params() OSR patterns */
-    g_assert_cmpint(qom_get_int(qts, "/machine/pisound", "sample-rate"), ==,
-                    48000);
-    qtest_set_irq_in(qts, "/machine/pisound", "adc-reset", 0, 0);
-    g_assert_cmpint(qom_get_int(qts, "/machine/pisound", "sample-rate"), ==,
-                    0);
-    qtest_set_irq_in(qts, "/machine/pisound", "osr", 0, 1);
-    qtest_set_irq_in(qts, "/machine/pisound", "osr", 1, 0);
-    qtest_set_irq_in(qts, "/machine/pisound", "osr", 2, 1);
-    qtest_set_irq_in(qts, "/machine/pisound", "adc-reset", 0, 1);
-    g_assert_cmpint(qom_get_int(qts, "/machine/pisound", "sample-rate"), ==,
-                    96000);
-    qtest_set_irq_in(qts, "/machine/pisound", "adc-reset", 0, 0);
-    qtest_set_irq_in(qts, "/machine/pisound", "osr", 1, 1);
-    qtest_set_irq_in(qts, "/machine/pisound", "adc-reset", 0, 1);
-    g_assert_cmpint(qom_get_int(qts, "/machine/pisound", "sample-rate"), ==,
-                    192000);
-
-    /* MCU held in reset: no answer */
-    qtest_set_irq_in(qts, "/machine/pisound", "mcu-reset", 0, 0);
-    g_assert_cmphex(ps_xfer16(qts, 0), ==, 0);
-    /* and the info block again after reset */
-    qtest_set_irq_in(qts, "/machine/pisound", "mcu-reset", 0, 1);
-    g_assert_cmphex(ps_xfer16(qts, 0) & 0xff, ==, 4);
-
-    close(fd);
-    qtest_quit(qts);
-    unlink(sock);
-    rmdir(tmpdir);
-}
-
-/* I2S1 runs from the Pisound ADC clocks */
-static void test_pisound_i2s_clock(void)
-{
-    QTestState *qts = tb_init("-M hat=pisound -audiodev none,id=snd "
-                              "-global dw-i2s.audiodev=snd");
-    int64_t in0, in1;
-
-    for (int ch = 1; ch < 4; ch++) {
-        qtest_writel(qts, I2S1 + RER0 + 0x40 * ch, 0);
-    }
-    qtest_writel(qts, I2S1 + RCR0, 4);
-    qtest_writel(qts, I2S1 + RFCR0, 3);
-    qtest_writel(qts, I2S1 + IER, 1);
-    qtest_writel(qts, I2S1 + IRER, 1);
-    /* no DMA: the FIFO fills to 16 frames and stops */
-    for (int t = 0; t < 30; t++) {
-        qtest_clock_step(qts, MS);
-    }
-    g_assert_cmpint(qom_get_int(qts, "/machine/i2s1", "frames-in"), ==, 16);
-    /* drain via PIO */
-    for (int i = 0; i < 16; i++) {
-        qtest_readl(qts, I2S1 + 0x20);
-        qtest_readl(qts, I2S1 + 0x24);
-    }
-    for (int t = 0; t < 30; t++) {
-        qtest_clock_step(qts, MS);
-    }
-    in0 = qom_get_int(qts, "/machine/i2s1", "frames-in");
-    g_assert_cmpint(in0, ==, 32);
-
-    /* ADC in reset: clocks stop, nothing more is received */
-    qtest_set_irq_in(qts, "/machine/pisound", "adc-reset", 0, 0);
-    for (int i = 0; i < 16; i++) {
-        qtest_readl(qts, I2S1 + 0x20);
-        qtest_readl(qts, I2S1 + 0x24);
-    }
-    for (int t = 0; t < 30; t++) {
-        qtest_clock_step(qts, MS);
-    }
-    in1 = qom_get_int(qts, "/machine/i2s1", "frames-in");
-    g_assert_cmpint(in1, ==, in0);
-    qtest_quit(qts);
-}
-
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
-
-    if (!qtest_has_machine("rp1-audio-testbench")) {
-        g_test_skip("rp1-audio-testbench machine not available");
-        return g_test_run();
-    }
 
     qtest_add_func("/rp1-audio/dmac/regs", test_dmac_regs);
     qtest_add_func("/rp1-audio/dmac/m2m-lli", test_dmac_m2m_lli);
@@ -1013,8 +806,6 @@ int main(int argc, char **argv)
     qtest_add_func("/rp1-audio/spi/regs", test_spi_regs);
     qtest_add_func("/rp1-audio/spi/loopback", test_spi_loopback);
     qtest_add_func("/rp1-audio/spi/flash-pio-eeprom-dma", test_spi_flash);
-    qtest_add_func("/rp1-audio/pisound/protocol", test_pisound);
-    qtest_add_func("/rp1-audio/pisound/i2s-clock", test_pisound_i2s_clock);
 
     return g_test_run();
 }

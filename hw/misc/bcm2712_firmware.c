@@ -48,7 +48,6 @@
 #include "system/rtc.h"
 #include "system/system.h"
 #include "system/runstate.h"
-#include "hw/misc/rpi_poe_hat.h"
 #include "trace.h"
 
 /* Tags, include/soc/bcm2835/raspberrypi-firmware.h and vcio.c */
@@ -1895,20 +1894,8 @@ static int bcm2712_fw_tag(BCM2712FirmwareState *s, uint32_t tag, TagCtx *t,
     case TAG_GET_POE_HAT_VAL:
     case TAG_SET_POE_HAT_VAL:
     case TAG_SET_POE_HAT_VAL_OLD:
-        /*
-         * { reg, val, ret }: the firmware talks to the PoE HAT's MCU on
-         * the ID pins' I2C; ret is not 0 when nothing answers there
-         */
-        if (!s->poe_hat) {
-            put32(t, 8, 1);
-        } else if (tag == TAG_GET_POE_HAT_VAL) {
-            put32(t, 4, rpi_poe_hat_fw_get(s->poe_hat, id));
-            put32(t, 8, 0);
-        } else {
-            rpi_poe_hat_fw_set(s->poe_hat, id, arg);
-            put32(t, 8, 0);
-        }
-        trace_bcm2712_fw_poe_hat(tag, id, get32(t, 4), get32(t, 8));
+        /* { reg, val, ret }: ret is not 0 when no HAT answers */
+        put32(t, 8, 1);
         return 12;
     case TAG_GET_BOARD_REVISION:
         put32(t, 0, s->board_rev);

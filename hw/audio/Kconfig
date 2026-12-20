@@ -54,8 +54,3 @@ config VIRTIO_SND
 
 config DW_I2S
     bool
-
-config PISOUND
-    bool
-    select SSI
-    select DW_I2S

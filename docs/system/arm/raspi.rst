@@ -84,7 +84,7 @@ two, as an SD card needs. The overlays are those ``config.txt`` would apply:
 The root partition is named by its device because the first boot gives the
 disk a new PARTUUID.
 
-``-M raspi5b,help`` lists the HATs, cameras, displays and Bluetooth devices
+``-M raspi5b,help`` lists the cameras, displays and Bluetooth devices
 that can be attached. Settings of ``config.txt`` that the firmware itself
 acts on are given one per line, for example
 ``-global bcm2712-firmware.config=pciex4_reset=0``.

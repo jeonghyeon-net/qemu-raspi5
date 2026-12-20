@@ -56,7 +56,6 @@ struct BCM2712FirmwareState {
     Bcm2838ThermalState *thermal;
     BCM2712HVSState *hvs;       /* pixel clock for "measure_clock pixel" */
     BCM2835PowerMgtState *powermgt;     /* PM_RSTS for "get_rsts" */
-    struct RPiPoEHatState *poe_hat;     /* GET/SET_POE_HAT_VAL */
     QEMUTimer *rtc_timer;
 
     /* properties */

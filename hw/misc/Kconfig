@@ -311,10 +311,6 @@ config RP2040_GPIO_BRIDGE
     bool
     depends on I2C
 
-config RPI_POE_HAT
-    bool
-    depends on I2C
-
 config RP1
     bool
     select PCI_EXPRESS

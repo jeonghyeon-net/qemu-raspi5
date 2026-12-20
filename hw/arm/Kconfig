@@ -370,13 +370,10 @@ config RASPI5
     select DW_AXI_DMAC # RP1 DMA
     select DW_I2S # RP1 I2S0-2
     select DW_APB_SSI # RP1 SPI0-8
-    select PISOUND # Pisound HAT
     select IMX219 # camera module v2
     select SONY_CCS # camera module 3 (imx708), HQ (imx477), AI (imx500)
     select IMX296 # global shutter camera
     select RP2040_GPIO_BRIDGE # AI camera
-    select RPI_POE_HAT # PoE+ HAT
-    select AT24C # HAT ID EEPROM
     select RP1_CFE # RP1 CSI-2 receivers + PiSP FE
     select PISP_BE # BCM2712 ISP back end
     select RP1_DISPLAY # RP1 DSI/DPI/VEC, 7" Touch Display
@@ -391,16 +388,6 @@ config RASPI5
     select BCM43455_WLAN # Wi-Fi on sdio2
     select BCM2712_V3D # V3D 7.1 GPU
     select BCM2712_HEVC # HEVC decoder
-
-config RP1_AUDIO_TESTBENCH
-    bool
-    default y
-    depends on RASPI5
-    select DW_AXI_DMAC
-    select DW_I2S
-    select DW_APB_SSI
-    select PISOUND
-    select SSI_M25P80
 
 config STM32F100_SOC
     bool

@@ -479,7 +479,6 @@ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 
 bcm2712_fw_tag(uint32_t tag, uint32_t bufsize, int resp) "tag 0x%08x bufsize %u resp %d"
 bcm2712_fw_clock(uint32_t id, uint32_t rate, int on) "clock %u rate %u on %d"
 bcm2712_fw_throttle(int64_t temp, int64_t hz) "temperature %" PRId64 " mC, ARM at most %" PRId64 " Hz"
-bcm2712_fw_poe_hat(uint32_t tag, uint32_t reg, uint32_t val, uint32_t ret) "tag 0x%08x reg %u val 0x%x ret %u"
 bcm2712_fw_power(uint32_t id, int on) "power device %u on %d"
 bcm2712_fw_domain(uint32_t id, int on) "power domain %u on %d"
 bcm2712_fw_rtc(uint32_t reg, uint32_t value) "rtc reg %u <- 0x%x"
@@ -511,10 +510,6 @@ rp1_pio_fw(unsigned op, unsigned arg0, int rc) "op %u arg0 0x%x rc %d"
 rp1_pwm_out(unsigned ch, int64_t ns, int level) "ch%u t %" PRId64 " ns level %d"
 rp1_pwm_channel(unsigned ch, int en, uint32_t ctrl, uint64_t range, uint32_t duty, uint32_t frac) "ch%u en %d ctrl 0x%x range %" PRIu64 " duty %u high %u/65536"
 rp1_fan(uint32_t drive, uint32_t rpm, uint32_t measured) "drive %u/65536 rpm %u measured %u"
-
-# rpi_poe_hat.c
-rpi_poe_hat_write(uint16_t reg, uint8_t val) "reg 0x%04x = 0x%02x"
-rpi_poe_hat_fan(uint8_t duty, uint32_t rpm) "fan duty %u/255, %u rpm"
 
 # rp2040_gpio_bridge.c
 rp2040_bridge_gpio(uint32_t level, uint32_t oe) "levels 0x%06x output enable 0x%06x"

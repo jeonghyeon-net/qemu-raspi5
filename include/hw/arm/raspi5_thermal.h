@@ -39,7 +39,6 @@ struct Raspi5ThermalState {
     BCM2712FirmwareState *fw;   /* ARM clock, VDD_CORE, throttling */
     Bcm2838ThermalState *sensor;        /* the AVS monitor's sensor */
     RP1State *rp1;              /* the fan */
-    struct RPiPoEHatState *poe_hat;     /* ...or a PoE+ HAT's */
 
     /* properties */
     int32_t ambient;            /* m°C */
