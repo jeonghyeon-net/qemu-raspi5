@@ -25,7 +25,7 @@
  * FIFO is written to out-wav (32-bit stereo), and both directions are
  * paced together by the virtual clock: sample exact, for driver tests.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

@@ -6,7 +6,7 @@
  * implementation: 32-bit limbs, NIST fast reduction, Jacobian coordinates.
  * It only ever handles the keys of emulated devices.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

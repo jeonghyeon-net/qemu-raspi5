@@ -1,7 +1,7 @@
 /*
  * Microphone of the virtual Bluetooth headset: a test tone or a WAV file
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

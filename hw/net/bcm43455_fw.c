@@ -15,7 +15,7 @@
  * firmware, which checks it against the passphrase configured for the
  * virtual AP and reports the handshake result with a PSK_SUP event.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

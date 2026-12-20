@@ -9,7 +9,7 @@
  *     frames; what arrives is decoded and written to a WAV file, the
  *     microphone (bt_mic.c) is sent back, paced by a virtual clock timer
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

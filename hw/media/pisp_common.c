@@ -5,7 +5,7 @@
  * the encoder picks, for each 4-pixel sub-block, the quantisation mode
  * that reconstructs it best.
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

@@ -2,7 +2,7 @@
  * Sony IMX708, IMX477 and IMX500 image sensors (Raspberry Pi Camera
  * Module 3, High Quality Camera and AI Camera)
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *

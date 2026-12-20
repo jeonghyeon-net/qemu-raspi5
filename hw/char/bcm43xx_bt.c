@@ -65,7 +65,7 @@
  *                  again); without it keys are derived from the addresses
  *   bonds          the bonds; "clear" forgets them all
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

@@ -1,7 +1,7 @@
 /*
  * Sony IMX219 8 MP image sensor (Raspberry Pi Camera Module 2)
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *

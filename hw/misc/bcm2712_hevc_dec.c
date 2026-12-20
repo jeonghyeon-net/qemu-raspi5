@@ -4,7 +4,7 @@
  *
  * Written from ITU-T H.265 (clauses 6.4, 6.5, 7.3.8, 8.4-8.7, 9.3).
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

@@ -20,7 +20,7 @@
  *     (legacy) and IRK/identity address; LE Secure Connections out of
  *     band pairing with OOB data read from and given to the device
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

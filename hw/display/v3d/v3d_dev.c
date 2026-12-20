@@ -2,7 +2,7 @@
  * Broadcom V3D 7.1 GPU (BCM2712, Raspberry Pi 5): register file, MMU,
  * interrupts and the job worker thread
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *

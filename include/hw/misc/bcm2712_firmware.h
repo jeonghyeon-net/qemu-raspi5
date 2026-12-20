@@ -3,7 +3,7 @@
  *
  * Copyright (c) 2026 A7om (clock table, RTC and gencmd design, from
  *                         rpi5_machine bcm2712_property.c)
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

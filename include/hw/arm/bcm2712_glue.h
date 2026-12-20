@@ -4,7 +4,7 @@
  * the SoC's own GPIOs (SD card detect/power, ACT LED, power button,
  * RP1_RUN).
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

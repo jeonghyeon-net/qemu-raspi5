@@ -2,7 +2,7 @@
  * A2DP sink (AVDTP, SBC, aptX, LDAC, Opus...) and AVRCP target of the
  * virtual Bluetooth speaker
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

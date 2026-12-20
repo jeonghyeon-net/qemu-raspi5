@@ -4,7 +4,7 @@
  * A sensor that streams calls the handler its receiver installed once
  * per frame, with the frame's pixels already unpacked.
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

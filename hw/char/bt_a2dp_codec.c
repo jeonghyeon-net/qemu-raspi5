@@ -23,7 +23,7 @@
  * free decoders are reverse engineered and take their tables from it, and
  * Apache-2.0 code cannot be combined with GPLv2 QEMU.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

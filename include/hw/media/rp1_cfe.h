@@ -2,7 +2,7 @@
  * Raspberry Pi RP1 Camera Front End ("raspberrypi,rp1-cfe"): MIPI CSI-2
  * receiver (DW CSI-2 host + D-PHY), CSI2 DMA and the PiSP Front End
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

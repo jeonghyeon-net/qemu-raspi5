@@ -18,7 +18,7 @@
  * low, while SSIENR=1 and the corresponding SER bit is set) or to a GPIO
  * controller (Linux on the Pi 5 uses cs-gpios).
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

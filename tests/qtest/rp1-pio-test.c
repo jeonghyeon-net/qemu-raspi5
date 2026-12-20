@@ -2,7 +2,7 @@
  * QTest for the RP1 PIO (through the RP1 firmware mailbox, as
  * drivers/misc/rp1-pio.c drives it), PWM and fan models on raspi5b
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

@@ -20,7 +20,7 @@
  * which allows them to be used under the terms of the GNU GPL, version 2
  * or later, as the rest of this file.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

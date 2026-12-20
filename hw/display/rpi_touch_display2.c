@@ -1,7 +1,7 @@
 /*
  * Raspberry Pi Touch Display 2 (5" and 7", 720x1280)
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *

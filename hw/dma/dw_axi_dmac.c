@@ -20,7 +20,7 @@
  * level-sensitive GPIO inputs, burst ("dreq") and single ("dreq-single");
  * see dw_axi_dmac_request().
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

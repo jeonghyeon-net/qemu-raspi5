@@ -8,7 +8,7 @@
  * GATT server, SMP responder).  The controller model owns the links and
  * hands complete L2CAP frames to and from these peers.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

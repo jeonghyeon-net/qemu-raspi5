@@ -2,7 +2,7 @@
  * Raspberry Pi 5: what the EEPROM bootloader/VideoCore firmware does to
  * the device tree before it starts the OS
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *

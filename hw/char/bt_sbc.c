@@ -9,7 +9,7 @@
  * bank, scale factors, the same bit allocation, CRC) is used for the
  * microphone and return channels of the virtual headset.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

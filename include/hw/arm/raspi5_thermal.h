@@ -1,7 +1,7 @@
 /*
  * Raspberry Pi 5 thermal model: SoC, Active Cooler and board
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

@@ -1,7 +1,7 @@
 /*
  * Dongwoon DW9807/DW9817 voice coil motor (lens focus) driver
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

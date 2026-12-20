@@ -1,7 +1,7 @@
 /*
  * SBC (A2DP low complexity subband codec) decoder and encoder
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

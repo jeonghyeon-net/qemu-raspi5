@@ -5,7 +5,7 @@
  * spreads the tiles of a render job over host threads. The thread that
  * runs a batch takes part in it as worker 0.
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

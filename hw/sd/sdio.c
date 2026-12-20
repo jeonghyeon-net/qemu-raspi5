@@ -5,7 +5,7 @@
  * CIS) is implemented here; the I/O functions are implemented by a backend
  * device, see include/hw/sd/sdio.h.
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

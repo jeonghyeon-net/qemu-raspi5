@@ -13,7 +13,7 @@
  *   - AVCTP/AVRCP 1.6 target (category 2, amplifier): unit/subunit info,
  *     pass through, GetCapabilities, absolute volume with notifications
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

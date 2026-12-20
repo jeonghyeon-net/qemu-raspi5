@@ -1,7 +1,7 @@
 /*
  * Synopsys DesignWare APB SSI (DW_apb_ssi) SPI master model
  *
- * Copyright (c) 2026 QEMU raspi5b contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

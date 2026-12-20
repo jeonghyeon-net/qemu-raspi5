@@ -26,7 +26,7 @@
  * DMA through the BCM2712 IOMMU at 0x10_0000_5100 ("iommus" in the DT),
  * whose translating view the SoC passes in the "dma" link.
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

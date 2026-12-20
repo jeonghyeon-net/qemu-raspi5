@@ -1,7 +1,7 @@
 /*
  * Raspberry Pi RP1 display outputs: MIPI DSI (x2), DPI and composite (VEC)
  *
- * Copyright (c) 2026 raspi5b QEMU contributors
+ * Copyright (c) 2026 qemu-raspi5 contributors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
