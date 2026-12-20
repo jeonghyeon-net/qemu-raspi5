@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<p align="center">Run Raspberry Pi 5 software on your computer.</p>
+<p align="center">A Raspberry Pi 5 on your computer.</p>
 
 <p align="center"><b>English</b> · <a href="README.ko.md">한국어</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a></p>
 
-A fork of QEMU 11.2.0 with a Raspberry Pi 5 machine. It boots unmodified Raspberry Pi OS and bare-metal kernels, with the board's own peripherals behind the stock Linux drivers.
+qemu-raspi5 adds a Raspberry Pi 5 machine to QEMU 11.2.0. Raspberry Pi OS and bare-metal kernels boot unmodified, and the board's peripherals work with the standard Linux drivers.
 
 <p align="center">
   <img alt="Raspberry Pi OS desktop running in qemu-raspi5" src="assets/desktop.png" width="800">
@@ -17,7 +17,7 @@ A fork of QEMU 11.2.0 with a Raspberry Pi 5 machine. It boots unmodified Raspber
 
 ## Install
 
-Download the package for your computer and unpack it. The emulator needs nothing else.
+Download the file for your computer and unpack it. There is nothing else to install.
 
 | System | Download |
 |---|---|
@@ -27,22 +27,27 @@ Download the package for your computer and unpack it. The emulator needs nothing
 | Linux (ARM64) | [linux-arm64.tar.gz](https://github.com/jeonghyeon-net/qemu-raspi5/releases/latest/download/qemu-raspi5-linux-arm64.tar.gz) |
 | Windows (x86_64) | [windows-x86_64.zip](https://github.com/jeonghyeon-net/qemu-raspi5/releases/latest/download/qemu-raspi5-windows-x86_64.zip) |
 
-Or from a terminal, here for a Mac with Apple silicon:
+From a terminal (example for a Mac with Apple silicon):
 
 ```sh
 curl -L https://github.com/jeonghyeon-net/qemu-raspi5/releases/latest/download/qemu-raspi5-macos-arm64.tar.gz | tar xz
 cd qemu-raspi5
 ```
 
-On macOS, use the terminal command: macOS blocks unsigned apps downloaded with a browser.
+On macOS, use this command rather than a browser. macOS blocks unsigned apps that a browser downloaded.
 
-On Windows, run the commands below in [WSL](https://learn.microsoft.com/windows/wsl/install) with the Linux package. The Windows package is for running kernels directly.
+On Windows, use the Linux file inside [WSL](https://learn.microsoft.com/windows/wsl/install) to run Raspberry Pi OS. The Windows file is for running your own kernel.
 
 ## Raspberry Pi OS
 
-QEMU starts where the Pi's boot firmware hands over, so the boot files come out of the image first. This needs `mtools` and `dtc` (`brew install mtools dtc xz` or `sudo apt install mtools device-tree-compiler xz-utils`).
+QEMU boots the kernel directly, without the Pi's boot firmware, so the boot files have to be copied out of the OS image first. Install the tools for that:
 
-Download the image and prepare it once:
+```sh
+brew install mtools dtc xz                               # macOS
+sudo apt install mtools device-tree-compiler xz-utils    # Debian, Ubuntu, WSL
+```
+
+Download and prepare the image. This is needed only once:
 
 ```sh
 curl -L https://downloads.raspberrypi.com/raspios_lite_arm64_latest | xz -d > os.img
@@ -57,7 +62,7 @@ mcopy -i os.img@@8M userconf.txt ssh ::
 ./qemu-img resize -f raw os.img 4G
 ```
 
-Boot it, and log in as `pi` / `raspberry`:
+Start it, and log in as `pi` with the password `raspberry`:
 
 ```sh
 ./qemu-system-aarch64 -M raspi5b -m 1G -nographic \
@@ -67,11 +72,11 @@ Boot it, and log in as `pi` / `raspberry`:
     -nic user,hostfwd=tcp:127.0.0.1:2222-:22
 ```
 
-Quit with <kbd>Ctrl</kbd>+<kbd>A</kbd>, then <kbd>X</kbd>. After a kernel update inside the OS, copy the boot files out again with the `mcopy` and `fdtoverlay` commands above.
+To quit, press <kbd>Ctrl</kbd>+<kbd>A</kbd>, then <kbd>X</kbd>. After a kernel update in the OS, copy the boot files out of `os.img` again and rerun `fdtoverlay`.
 
 ### SSH
 
-The image above has SSH turned on. With the emulator running:
+SSH is already enabled in the image prepared above. Connect from another terminal while the emulator is running:
 
 ```sh
 ssh -p 2222 pi@localhost
@@ -79,7 +84,7 @@ ssh -p 2222 pi@localhost
 
 ### Desktop
 
-Use the [desktop image](https://www.raspberrypi.com/software/operating-systems/) with `16G` in the resize step, then boot with a window, keyboard and mouse:
+Prepare the [desktop image](https://www.raspberrypi.com/software/operating-systems/) the same way, but resize it to `16G`. Then start it with a window, keyboard and mouse:
 
 ```sh
 ./qemu-system-aarch64 -M raspi5b -m 4G -serial stdio \
@@ -91,13 +96,13 @@ Use the [desktop image](https://www.raspberrypi.com/software/operating-systems/)
 
 ## Your own kernel
 
-Any kernel image runs as is, whether it is written in Go, C, Rust or assembly. The debug UART is your terminal.
+Kernels written in any language run as they are, be it Go, C, Rust or assembly. The debug UART is connected to the terminal.
 
 ```sh
 ./qemu-system-aarch64 -M raspi5b -m 1G -nographic -kernel kernel_2712.img
 ```
 
-## What is emulated
+## Emulated hardware
 
 <p align="center">
   <picture>
@@ -106,29 +111,29 @@ Any kernel image runs as is, whether it is written in Go, C, Rust or assembly. T
   </picture>
 </p>
 
-Also: hardware HEVC decoding, the firmware mailbox (`vcgencmd`), hardware RNG, watchdog and RTC.
+The HEVC hardware decoder, firmware mailbox (`vcgencmd`), random number generator, watchdog and RTC are emulated as well.
 
-## Add hardware
+## Cameras, displays and Wi-Fi
 
 | Device | Option | Overlay |
 |---|---|---|
 | Camera Module 2 | `-M raspi5b,cam1=imx219` | `imx219` |
 | Touch Display | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
-| Wi-Fi network | `-nic user,model=bcm43455` |  |
+| Wi-Fi | `-nic user,model=bcm43455` | – |
 
-Merge the overlay into `pi5.dtb` with `fdtoverlay`, as above. `-M raspi5b,help` lists every board option.
+Merge the overlay into `pi5.dtb` with `fdtoverlay`, as above. To see all board options, run `./qemu-system-aarch64 -M raspi5b,help`.
 
 ## Limits
 
-- Speed and timing are not those of a real Pi 5. Measure performance on hardware.
-- Wi-Fi and Bluetooth talk to virtual devices, not to real radio.
-- The boot firmware does not run, so `config.txt` is not applied for you.
-- Saving and restoring the machine state (snapshots) is not supported.
-- LDAC audio and the AI Camera's on-sensor inference are missing.
+- Speed and timing differ from a real Pi 5. Measure performance on the real board.
+- Wi-Fi and Bluetooth connect to virtual devices and do not use real radio.
+- The boot firmware does not run, so `config.txt` has no effect.
+- Snapshots (saving and restoring a running machine) are not supported.
+- The Bluetooth LDAC codec and the AI Camera's on-sensor inference are not supported.
 
 ## Build from source
 
-Install the dependencies (macOS shown; see [QEMU's list](https://wiki.qemu.org/Hosts/Linux) for Linux), then build:
+This is for macOS. On Linux, install the packages from [QEMU's list](https://wiki.qemu.org/Hosts/Linux) instead of using `brew`.
 
 ```sh
 brew install ninja pkg-config glib pixman libslirp
@@ -141,12 +146,14 @@ ninja
 
 ## Documentation
 
-- [Raspberry Pi machines](../docs/system/arm/raspi.rst)
+- [Raspberry Pi boards in QEMU](../docs/system/arm/raspi.rst)
 - [Camera](../docs/raspi5b-camera.md)
 - [Displays](../docs/raspi5b-displays.md)
-- [Audio](../docs/raspi5b-audio-integration.md)
+- [Audio, DMA and SPI](../docs/raspi5b-audio.md)
 - [HEVC decoder](../docs/raspi5b-hevc.md)
 
 ## License
 
-GPL-2.0, like QEMU. Not affiliated with the QEMU project or Raspberry Pi Ltd.
+Like QEMU, this project is released under the [GNU General Public License, version 2](../COPYING). Individual files may carry other compatible licenses; see [LICENSE](../LICENSE).
+
+This is an unofficial project, not affiliated with QEMU or Raspberry Pi Ltd. Raspberry Pi is a trademark of Raspberry Pi Ltd.
