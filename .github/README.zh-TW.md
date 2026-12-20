@@ -112,7 +112,6 @@ ssh -p 2222 pi@localhost
 
 | 裝置 | 選項 | 裝置樹覆疊 |
 |---|---|---|
-| Pisound | `-M raspi5b,hat=pisound` | `pisound` |
 | 相機模組 2 | `-M raspi5b,cam1=imx219` | `imx219` |
 | 觸控顯示器 | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
 | Wi-Fi 網路 | `-nic user,model=bcm43455` |  |
@@ -126,7 +125,6 @@ ssh -p 2222 pi@localhost
 - 不執行開機韌體，因此 `config.txt` 不會自動套用。
 - 不支援儲存與還原執行狀態（快照）。
 - 不支援 LDAC 音訊與 AI 相機的感測器端推論。
-- Pisound 未與實體擴充板對照驗證。
 
 ## 從原始碼編譯
 
@@ -146,7 +144,7 @@ ninja
 - [樹莓派機型](../docs/system/arm/raspi.rst)
 - [相機](../docs/raspi5b-camera.md)
 - [顯示](../docs/raspi5b-displays.md)
-- [音訊與 Pisound](../docs/raspi5b-audio-integration.md)
+- [音訊](../docs/raspi5b-audio-integration.md)
 - [HEVC 解碼器](../docs/raspi5b-hevc.md)
 
 ## 授權條款

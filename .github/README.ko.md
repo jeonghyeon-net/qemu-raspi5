@@ -112,7 +112,6 @@ Go, C, Rust, 어셈블리 등 무엇으로 만든 커널 이미지든 그대로 
 
 | 장치 | 옵션 | 오버레이 |
 |---|---|---|
-| Pisound | `-M raspi5b,hat=pisound` | `pisound` |
 | 카메라 모듈 2 | `-M raspi5b,cam1=imx219` | `imx219` |
 | 터치 디스플레이 | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
 | Wi-Fi 네트워크 | `-nic user,model=bcm43455` |  |
@@ -126,7 +125,6 @@ Go, C, Rust, 어셈블리 등 무엇으로 만든 커널 이미지든 그대로 
 - 부팅 펌웨어를 실행하지 않으므로 `config.txt`가 자동으로 적용되지 않습니다.
 - 실행 상태 저장과 복원(스냅샷)은 지원하지 않습니다.
 - LDAC 오디오와 AI 카메라의 센서 내 추론은 지원하지 않습니다.
-- Pisound는 실제 보드와 대조해 검증하지 않았습니다.
 
 ## 소스에서 빌드
 
@@ -146,7 +144,7 @@ ninja
 - [라즈베리파이 머신](../docs/system/arm/raspi.rst)
 - [카메라](../docs/raspi5b-camera.md)
 - [디스플레이](../docs/raspi5b-displays.md)
-- [오디오와 Pisound](../docs/raspi5b-audio-integration.md)
+- [오디오](../docs/raspi5b-audio-integration.md)
 - [HEVC 디코더](../docs/raspi5b-hevc.md)
 
 ## 라이선스

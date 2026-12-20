@@ -112,7 +112,6 @@ Go、C、Rust、アセンブリなど、どの言語で書いたカーネルイ�
 
 | デバイス | オプション | オーバーレイ |
 |---|---|---|
-| Pisound | `-M raspi5b,hat=pisound` | `pisound` |
 | カメラモジュール 2 | `-M raspi5b,cam1=imx219` | `imx219` |
 | タッチディスプレイ | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
 | Wi-Fi ネットワーク | `-nic user,model=bcm43455` |  |
@@ -126,7 +125,6 @@ Go、C、Rust、アセンブリなど、どの言語で書いたカーネルイ�
 - ブートファームウェアは実行されないため、`config.txt` は自動では適用されません。
 - 実行状態の保存と復元（スナップショット）には対応していません。
 - LDAC オーディオと AI カメラのセンサー内推論には対応していません。
-- Pisound は実機のボードと照合した検証を行っていません。
 
 ## ソースからビルド
 
@@ -146,7 +144,7 @@ ninja
 - [Raspberry Pi マシン](../docs/system/arm/raspi.rst)
 - [カメラ](../docs/raspi5b-camera.md)
 - [ディスプレイ](../docs/raspi5b-displays.md)
-- [オーディオと Pisound](../docs/raspi5b-audio-integration.md)
+- [オーディオ](../docs/raspi5b-audio-integration.md)
 - [HEVC デコーダー](../docs/raspi5b-hevc.md)
 
 ## ライセンス

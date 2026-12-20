@@ -112,7 +112,6 @@ ssh -p 2222 pi@localhost
 
 | 设备 | 选项 | 设备树叠加层 |
 |---|---|---|
-| Pisound | `-M raspi5b,hat=pisound` | `pisound` |
 | 摄像头模块 2 | `-M raspi5b,cam1=imx219` | `imx219` |
 | 触摸显示屏 | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
 | Wi-Fi 网络 | `-nic user,model=bcm43455` |  |
@@ -126,7 +125,6 @@ ssh -p 2222 pi@localhost
 - 不运行启动固件，因此 `config.txt` 不会自动生效。
 - 不支持保存和恢复运行状态（快照）。
 - 不支持 LDAC 音频和 AI 摄像头的传感器端推理。
-- Pisound 未与实体扩展板对照验证。
 
 ## 从源码编译
 
@@ -146,7 +144,7 @@ ninja
 - [树莓派机型](../docs/system/arm/raspi.rst)
 - [摄像头](../docs/raspi5b-camera.md)
 - [显示](../docs/raspi5b-displays.md)
-- [音频与 Pisound](../docs/raspi5b-audio-integration.md)
+- [音频](../docs/raspi5b-audio-integration.md)
 - [HEVC 解码器](../docs/raspi5b-hevc.md)
 
 ## 许可证

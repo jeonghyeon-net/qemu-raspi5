@@ -112,7 +112,6 @@ Also: hardware HEVC decoding, the firmware mailbox (`vcgencmd`), hardware RNG, w
 
 | Device | Option | Overlay |
 |---|---|---|
-| Pisound | `-M raspi5b,hat=pisound` | `pisound` |
 | Camera Module 2 | `-M raspi5b,cam1=imx219` | `imx219` |
 | Touch Display | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
 | Wi-Fi network | `-nic user,model=bcm43455` |  |
@@ -126,7 +125,6 @@ Merge the overlay into `pi5.dtb` with `fdtoverlay`, as above. `-M raspi5b,help` 
 - The boot firmware does not run, so `config.txt` is not applied for you.
 - Saving and restoring the machine state (snapshots) is not supported.
 - LDAC audio and the AI Camera's on-sensor inference are missing.
-- Pisound support is not verified against the physical board.
 
 ## Build from source
 
@@ -146,7 +144,7 @@ ninja
 - [Raspberry Pi machines](../docs/system/arm/raspi.rst)
 - [Camera](../docs/raspi5b-camera.md)
 - [Displays](../docs/raspi5b-displays.md)
-- [Audio and Pisound](../docs/raspi5b-audio-integration.md)
+- [Audio](../docs/raspi5b-audio-integration.md)
 - [HEVC decoder](../docs/raspi5b-hevc.md)
 
 ## License
