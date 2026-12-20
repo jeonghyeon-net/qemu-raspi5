@@ -54,6 +54,7 @@ curl -L https://downloads.raspberrypi.com/raspios_lite_arm64_latest | xz -d > os
 
 mcopy -i os.img@@8M ::kernel_2712.img ::initramfs_2712 ::cmdline.txt ::bcm2712-rpi-5-b.dtb \
     ::overlays/bcm2712d0.dtbo ::overlays/vc4-kms-v3d-pi5.dtbo .
+fdtput -r vc4-kms-v3d-pi5.dtbo /__symbols__
 fdtoverlay -i bcm2712-rpi-5-b.dtb -o pi5.dtb bcm2712d0.dtbo vc4-kms-v3d-pi5.dtbo
 
 echo "pi:$(openssl passwd -1 raspberry)" > userconf.txt
@@ -72,7 +73,7 @@ mcopy -i os.img@@8M userconf.txt ssh ::
     -nic user,hostfwd=tcp:127.0.0.1:2222-:22
 ```
 
-若要結束，請先按 <kbd>Ctrl</kbd>+<kbd>A</kbd>，再按 <kbd>X</kbd>。 在系統中更新核心後，請從 `os.img` 重新取出開機檔案，並再次執行 `fdtoverlay`。
+若要結束，請先按 <kbd>Ctrl</kbd>+<kbd>A</kbd>，再按 <kbd>X</kbd>。 在系統中更新核心後，請從 `os.img` 重新取出開機檔案，並重新產生 `pi5.dtb`。
 
 ### SSH
 
@@ -118,10 +119,18 @@ ssh -p 2222 pi@localhost
 | 裝置 | 選項 | 裝置樹覆疊 |
 |---|---|---|
 | 相機模組 2 | `-M raspi5b,cam1=imx219` | `imx219` |
-| 觸控顯示器 | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
+| 觸控顯示器 2（7 吋） | `-M raspi5b,dsi1-panel=touch2-7inch` | `vc4-kms-dsi-ili9881-7inch` |
 | Wi-Fi | `-nic user,model=bcm43455` | – |
 
-與上文相同，使用 `fdtoverlay` 將覆疊合併至 `pi5.dtb`。執行 `./qemu-system-aarch64 -M raspi5b,help` 可查看開發板的所有選項。
+在啟動指令中加入選項，並將覆疊合併至 `pi5.dtb`。以相機模組 2 為例：
+
+```sh
+mcopy -i os.img@@8M ::overlays/imx219.dtbo .
+fdtput -r imx219.dtbo /__symbols__
+fdtoverlay -i pi5.dtb -o pi5.dtb imx219.dtbo
+```
+
+執行 `./qemu-system-aarch64 -M raspi5b,help` 可查看開發板的所有選項。
 
 ## 限制
 

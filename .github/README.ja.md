@@ -54,6 +54,7 @@ curl -L https://downloads.raspberrypi.com/raspios_lite_arm64_latest | xz -d > os
 
 mcopy -i os.img@@8M ::kernel_2712.img ::initramfs_2712 ::cmdline.txt ::bcm2712-rpi-5-b.dtb \
     ::overlays/bcm2712d0.dtbo ::overlays/vc4-kms-v3d-pi5.dtbo .
+fdtput -r vc4-kms-v3d-pi5.dtbo /__symbols__
 fdtoverlay -i bcm2712-rpi-5-b.dtb -o pi5.dtb bcm2712d0.dtbo vc4-kms-v3d-pi5.dtbo
 
 echo "pi:$(openssl passwd -1 raspberry)" > userconf.txt
@@ -72,7 +73,7 @@ mcopy -i os.img@@8M userconf.txt ssh ::
     -nic user,hostfwd=tcp:127.0.0.1:2222-:22
 ```
 
-終了するには、<kbd>Ctrl</kbd>+<kbd>A</kbd> に続けて <kbd>X</kbd> を押します。 OS でカーネルを更新したら、`os.img` から起動ファイルを取り出し直し、`fdtoverlay` も再度実行してください。
+終了するには、<kbd>Ctrl</kbd>+<kbd>A</kbd> に続けて <kbd>X</kbd> を押します。 OS でカーネルを更新したら、`os.img` から起動ファイルを取り出し直し、`pi5.dtb` も作り直してください。
 
 ### SSH
 
@@ -118,10 +119,18 @@ HEVC ハードウェアデコーダー、ファームウェアのメールボッ
 | デバイス | オプション | オーバーレイ |
 |---|---|---|
 | カメラモジュール 2 | `-M raspi5b,cam1=imx219` | `imx219` |
-| タッチディスプレイ | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
+| タッチディスプレイ 2（7 インチ） | `-M raspi5b,dsi1-panel=touch2-7inch` | `vc4-kms-dsi-ili9881-7inch` |
 | Wi-Fi | `-nic user,model=bcm43455` | – |
 
-オーバーレイは、上と同じように `fdtoverlay` で `pi5.dtb` に適用します。ボードの全オプションは `./qemu-system-aarch64 -M raspi5b,help` で確認できます。
+起動コマンドにオプションを追加し、オーバーレイを `pi5.dtb` に適用します。カメラモジュール 2 の場合は次のとおりです。
+
+```sh
+mcopy -i os.img@@8M ::overlays/imx219.dtbo .
+fdtput -r imx219.dtbo /__symbols__
+fdtoverlay -i pi5.dtb -o pi5.dtb imx219.dtbo
+```
+
+ボードの全オプションは `./qemu-system-aarch64 -M raspi5b,help` で確認できます。
 
 ## 制限事項
 

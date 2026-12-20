@@ -54,6 +54,7 @@ curl -L https://downloads.raspberrypi.com/raspios_lite_arm64_latest | xz -d > os
 
 mcopy -i os.img@@8M ::kernel_2712.img ::initramfs_2712 ::cmdline.txt ::bcm2712-rpi-5-b.dtb \
     ::overlays/bcm2712d0.dtbo ::overlays/vc4-kms-v3d-pi5.dtbo .
+fdtput -r vc4-kms-v3d-pi5.dtbo /__symbols__
 fdtoverlay -i bcm2712-rpi-5-b.dtb -o pi5.dtb bcm2712d0.dtbo vc4-kms-v3d-pi5.dtbo
 
 echo "pi:$(openssl passwd -1 raspberry)" > userconf.txt
@@ -72,7 +73,7 @@ Start it, and log in as `pi` with the password `raspberry`:
     -nic user,hostfwd=tcp:127.0.0.1:2222-:22
 ```
 
-To quit, press <kbd>Ctrl</kbd>+<kbd>A</kbd>, then <kbd>X</kbd>. After a kernel update in the OS, copy the boot files out of `os.img` again and rerun `fdtoverlay`.
+To quit, press <kbd>Ctrl</kbd>+<kbd>A</kbd>, then <kbd>X</kbd>. After a kernel update in the OS, copy the boot files out of `os.img` again and rebuild `pi5.dtb`.
 
 ### SSH
 
@@ -118,10 +119,18 @@ The HEVC hardware decoder, firmware mailbox (`vcgencmd`), random number generato
 | Device | Option | Overlay |
 |---|---|---|
 | Camera Module 2 | `-M raspi5b,cam1=imx219` | `imx219` |
-| Touch Display | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
+| Touch Display 2 (7-inch) | `-M raspi5b,dsi1-panel=touch2-7inch` | `vc4-kms-dsi-ili9881-7inch` |
 | Wi-Fi | `-nic user,model=bcm43455` | – |
 
-Merge the overlay into `pi5.dtb` with `fdtoverlay`, as above. To see all board options, run `./qemu-system-aarch64 -M raspi5b,help`.
+Add the option to the command, and merge the overlay into `pi5.dtb`. For Camera Module 2:
+
+```sh
+mcopy -i os.img@@8M ::overlays/imx219.dtbo .
+fdtput -r imx219.dtbo /__symbols__
+fdtoverlay -i pi5.dtb -o pi5.dtb imx219.dtbo
+```
+
+To see all board options, run `./qemu-system-aarch64 -M raspi5b,help`.
 
 ## Limits
 

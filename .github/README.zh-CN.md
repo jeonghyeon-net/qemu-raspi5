@@ -54,6 +54,7 @@ curl -L https://downloads.raspberrypi.com/raspios_lite_arm64_latest | xz -d > os
 
 mcopy -i os.img@@8M ::kernel_2712.img ::initramfs_2712 ::cmdline.txt ::bcm2712-rpi-5-b.dtb \
     ::overlays/bcm2712d0.dtbo ::overlays/vc4-kms-v3d-pi5.dtbo .
+fdtput -r vc4-kms-v3d-pi5.dtbo /__symbols__
 fdtoverlay -i bcm2712-rpi-5-b.dtb -o pi5.dtb bcm2712d0.dtbo vc4-kms-v3d-pi5.dtbo
 
 echo "pi:$(openssl passwd -1 raspberry)" > userconf.txt
@@ -72,7 +73,7 @@ mcopy -i os.img@@8M userconf.txt ssh ::
     -nic user,hostfwd=tcp:127.0.0.1:2222-:22
 ```
 
-要退出，请先按 <kbd>Ctrl</kbd>+<kbd>A</kbd>，再按 <kbd>X</kbd>。 在系统中更新内核后，请从 `os.img` 中重新取出启动文件，并再次运行 `fdtoverlay`。
+要退出，请先按 <kbd>Ctrl</kbd>+<kbd>A</kbd>，再按 <kbd>X</kbd>。 在系统中更新内核后，请从 `os.img` 中重新取出启动文件，并重新生成 `pi5.dtb`。
 
 ### SSH
 
@@ -118,10 +119,18 @@ ssh -p 2222 pi@localhost
 | 设备 | 选项 | 设备树叠加层 |
 |---|---|---|
 | 摄像头模块 2 | `-M raspi5b,cam1=imx219` | `imx219` |
-| 触摸显示屏 | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
+| 触摸显示屏 2（7 英寸） | `-M raspi5b,dsi1-panel=touch2-7inch` | `vc4-kms-dsi-ili9881-7inch` |
 | Wi-Fi | `-nic user,model=bcm43455` | – |
 
-与上文相同，使用 `fdtoverlay` 将叠加层合并到 `pi5.dtb`。运行 `./qemu-system-aarch64 -M raspi5b,help` 可查看开发板的全部选项。
+在启动命令中加入选项，并将叠加层合并到 `pi5.dtb`。以摄像头模块 2 为例：
+
+```sh
+mcopy -i os.img@@8M ::overlays/imx219.dtbo .
+fdtput -r imx219.dtbo /__symbols__
+fdtoverlay -i pi5.dtb -o pi5.dtb imx219.dtbo
+```
+
+运行 `./qemu-system-aarch64 -M raspi5b,help` 可查看开发板的全部选项。
 
 ## 局限
 

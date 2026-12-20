@@ -54,6 +54,7 @@ curl -L https://downloads.raspberrypi.com/raspios_lite_arm64_latest | xz -d > os
 
 mcopy -i os.img@@8M ::kernel_2712.img ::initramfs_2712 ::cmdline.txt ::bcm2712-rpi-5-b.dtb \
     ::overlays/bcm2712d0.dtbo ::overlays/vc4-kms-v3d-pi5.dtbo .
+fdtput -r vc4-kms-v3d-pi5.dtbo /__symbols__
 fdtoverlay -i bcm2712-rpi-5-b.dtb -o pi5.dtb bcm2712d0.dtbo vc4-kms-v3d-pi5.dtbo
 
 echo "pi:$(openssl passwd -1 raspberry)" > userconf.txt
@@ -72,7 +73,7 @@ mcopy -i os.img@@8M userconf.txt ssh ::
     -nic user,hostfwd=tcp:127.0.0.1:2222-:22
 ```
 
-종료하려면 <kbd>Ctrl</kbd>+<kbd>A</kbd>를 누른 다음 <kbd>X</kbd>를 누르세요. OS에서 커널을 업데이트했다면 `os.img`에서 부팅 파일을 다시 꺼내고 `fdtoverlay`도 다시 실행하세요.
+종료하려면 <kbd>Ctrl</kbd>+<kbd>A</kbd>를 누른 다음 <kbd>X</kbd>를 누르세요. OS에서 커널을 업데이트했다면 `os.img`에서 부팅 파일을 다시 꺼내고 `pi5.dtb`도 다시 만드세요.
 
 ### SSH
 
@@ -118,10 +119,18 @@ HEVC 하드웨어 디코더, 펌웨어 메일박스(`vcgencmd`), 난수 생성�
 | 장치 | 옵션 | 오버레이 |
 |---|---|---|
 | 카메라 모듈 2 | `-M raspi5b,cam1=imx219` | `imx219` |
-| 터치 디스플레이 | `-M raspi5b,dsi1-panel=7inch` | `vc4-kms-dsi-7inch` |
+| 터치 디스플레이 2 (7인치) | `-M raspi5b,dsi1-panel=touch2-7inch` | `vc4-kms-dsi-ili9881-7inch` |
 | Wi-Fi | `-nic user,model=bcm43455` | – |
 
-오버레이는 위에서처럼 `fdtoverlay`로 `pi5.dtb`에 합칩니다. 전체 보드 옵션은 `./qemu-system-aarch64 -M raspi5b,help`로 볼 수 있습니다.
+실행 명령에 옵션을 추가하고, 오버레이를 `pi5.dtb`에 합칩니다. 카메라 모듈 2는 이렇게 합니다.
+
+```sh
+mcopy -i os.img@@8M ::overlays/imx219.dtbo .
+fdtput -r imx219.dtbo /__symbols__
+fdtoverlay -i pi5.dtb -o pi5.dtb imx219.dtbo
+```
+
+전체 보드 옵션은 `./qemu-system-aarch64 -M raspi5b,help`로 볼 수 있습니다.
 
 ## 한계
 

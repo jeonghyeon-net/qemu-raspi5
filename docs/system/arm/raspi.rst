@@ -66,12 +66,14 @@ For Raspberry Pi OS, copy the boot files out of the image's first partition,
 which starts at 8 MiB (here with mtools), and grow the image to a power of
 two, as an SD card needs. The overlays are those ``config.txt`` would apply:
 ``bcm2712d0`` for the board's stepping and ``vc4-kms-v3d-pi5`` for graphics.
+Removing the latter's own symbols lets dtc before 1.7.1 merge it.
 
 .. code-block:: bash
 
   $ mcopy -i os.img@@8M ::kernel_2712.img ::initramfs_2712 ::cmdline.txt \
         ::bcm2712-rpi-5-b.dtb ::overlays/bcm2712d0.dtbo \
         ::overlays/vc4-kms-v3d-pi5.dtbo .
+  $ fdtput -r vc4-kms-v3d-pi5.dtbo /__symbols__
   $ fdtoverlay -i bcm2712-rpi-5-b.dtb -o pi5.dtb \
         bcm2712d0.dtbo vc4-kms-v3d-pi5.dtbo
   $ qemu-img resize -f raw os.img 4G
